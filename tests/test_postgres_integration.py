@@ -75,8 +75,19 @@ async def db_engine():
     initialize_database()
 
     # Apply migrations head using the project's alembic config.
+    # Migration 011 requires explicit consolidation mode via -x arguments.
     result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        [
+            sys.executable,
+            "-m",
+            "alembic",
+            "-x",
+            "consolidation_mode=A",
+            "-x",
+            "consolidation_confirm=yes",
+            "upgrade",
+            "head",
+        ],
         cwd=os.path.dirname(os.path.dirname(__file__)),
         env=os.environ.copy(),
         capture_output=True,
@@ -228,6 +239,60 @@ class TestPostgresWorkspaceIsolation:
         assert await other.async_list_documents() == []
         assert await other.async_get_document("doc-x") is None
         assert await other.async_get_document_chunks("doc-x") == []
+
+    async def test_workspace_isolation_both_directions(
+        self, db_engine, clean_tables
+    ):
+        """Documents/chunks in WS_A are invisible to WS_B and vice versa."""
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        store_b = PostgreSQLVectorStore(workspace_id=WS_B)
+
+        await store_a.async_add(
+            _make_records("doc-a", WS_A, [(1, "content A")])
+        )
+        await store_b.async_add(
+            _make_records("doc-b", WS_B, [(1, "content B")])
+        )
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            from sqlalchemy import select
+
+            # WS_A documents only show WS_A chunks.
+            result = await session.execute(
+                select(DocumentChunk).where(
+                    DocumentChunk.workspace_id == WS_A
+                )
+            )
+            chunks_a = result.scalars().all()
+            assert len(chunks_a) == 1
+            assert chunks_a[0].chunk_metadata["page_number"] == 1
+
+            # WS_B documents only show WS_B chunks.
+            result = await session.execute(
+                select(DocumentChunk).where(
+                    DocumentChunk.workspace_id == WS_B
+                )
+            )
+            chunks_b = result.scalars().all()
+            assert len(chunks_b) == 1
+            assert chunks_b[0].chunk_metadata["page_number"] == 1
+
+            # Cross-workspace queries return nothing: WS_A docs exclude doc-b,
+            # WS_B docs exclude doc-a.
+            result = await session.execute(
+                select(Document).where(Document.workspace_id == WS_A)
+            )
+            docs_in_a = result.scalars().all()
+            assert len(docs_in_a) == 1
+            assert docs_in_a[0].doc_id == "doc-a"
+
+            result = await session.execute(
+                select(Document).where(Document.workspace_id == WS_B)
+            )
+            docs_in_b = result.scalars().all()
+            assert len(docs_in_b) == 1
+            assert docs_in_b[0].doc_id == "doc-b"
 
 
 class TestPostgresReIngestion:

@@ -54,8 +54,19 @@ async def db_engine():
     initialize_database()
 
     # Apply migrations head using the project's alembic config.
+    # Migration 011 requires explicit consolidation mode via -x arguments.
     result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        [
+            sys.executable,
+            "-m",
+            "alembic",
+            "-x",
+            "consolidation_mode=A",
+            "-x",
+            "consolidation_confirm=yes",
+            "upgrade",
+            "head",
+        ],
         cwd=os.path.dirname(os.path.dirname(__file__)),
         env=os.environ.copy(),
         capture_output=True,
