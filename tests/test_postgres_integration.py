@@ -98,13 +98,11 @@ async def clean_tables(db_engine):
     async with factory() as session:
         await session.execute(text("DELETE FROM document_chunks"))
         await session.execute(text("DELETE FROM documents"))
-        await session.execute(text("DELETE FROM tenants"))
         await session.commit()
     yield
     async with factory() as session:
         await session.execute(text("DELETE FROM document_chunks"))
         await session.execute(text("DELETE FROM documents"))
-        await session.execute(text("DELETE FROM tenants"))
         await session.commit()
 
 

@@ -77,13 +77,11 @@ async def clean_tables(db_engine):
     async with factory() as session:
         await session.execute(text("DELETE FROM document_chunks"))
         await session.execute(text("DELETE FROM documents"))
-        await session.execute(text("DELETE FROM tenants"))
         await session.commit()
     yield
     async with factory() as session:
         await session.execute(text("DELETE FROM document_chunks"))
         await session.execute(text("DELETE FROM documents"))
-        await session.execute(text("DELETE FROM tenants"))
         await session.commit()
 
 
@@ -181,14 +179,3 @@ class TestAgentSearchWorkspaceIsolation:
         )
 
         assert service.store is store_a
-
-    async def test_workspace_id_precedence_over_tenant_id(self):
-        """WORKSPACE_ID takes precedence over TENANT_ID in resolution."""
-        os.environ["WORKSPACE_ID"] = str(WS_A)
-        os.environ["TENANT_ID"] = str(WS_B)
-        try:
-            resolved = resolve_workspace_id()
-            assert resolved == WS_A
-        finally:
-            os.environ.pop("WORKSPACE_ID", None)
-            os.environ.pop("TENANT_ID", None)
