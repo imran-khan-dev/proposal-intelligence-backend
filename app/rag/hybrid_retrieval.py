@@ -13,7 +13,7 @@ from typing import Any, List, Optional, Sequence
 
 from retrieval_stack.bm25 import BM25Searcher, InvertedIndex, Tokenizer as BM25Tokenizer
 from retrieval_stack.chunking.models import Chunk
-from retrieval_stack.hybrid import HybridSearcher, HybridSearchResult, reciprocal_rank_fusion
+from retrieval_stack.hybrid import HybridSearchResult, reciprocal_rank_fusion
 from retrieval_stack.reranking import Reranker, RerankerProvider, SentenceTransformerCrossEncoder
 
 from app.ai.embeddings import EmbeddingProvider
@@ -77,7 +77,7 @@ class HybridRetrievalService:
         self._bm25_index: Optional[InvertedIndex] = None
         self._bm25_searcher: Optional[BM25Searcher] = None
         self._dense_searcher = None  # Uses PostgreSQL directly
-        self._hybrid_searcher: Optional[HybridSearcher] = None
+
         self._reranker: Optional[Reranker] = None
         self._indexed_workspace_id: Optional[str] = None
         self._indexed_source_type: Optional[str] = None
@@ -116,7 +116,7 @@ class HybridRetrievalService:
             )
             self._bm25_index = None
             self._bm25_searcher = None
-            self._hybrid_searcher = None
+
             return
 
         # Use the store's internal method to get all chunks for the workspace/source_type
@@ -182,13 +182,13 @@ class HybridRetrievalService:
             logger.exception("Failed to fetch chunks for BM25 index: %s", exc)
             self._bm25_index = None
             self._bm25_searcher = None
-            self._hybrid_searcher = None
+
             return
 
         if not records:
             self._bm25_index = InvertedIndex(tokenizer=self._bm25_tokenizer)
             self._bm25_searcher = BM25Searcher(self._bm25_index)
-            self._hybrid_searcher = None  # No BM25 data, hybrid not possible
+  # No BM25 data, hybrid not possible
             return
 
         # Build BM25 index from records
@@ -197,12 +197,7 @@ class HybridRetrievalService:
         self._bm25_index.build(chunks)
         self._bm25_searcher = BM25Searcher(self._bm25_index)
 
-        # Create hybrid searcher (dense search will use PostgreSQL directly)
-        self._hybrid_searcher = HybridSearcher(
-            bm25_searcher=self._bm25_searcher,
-            dense_searcher=None,  # We'll handle dense search via PostgreSQL
-            rrf_k=60,
-        )
+
 
         self._indexed_workspace_id = workspace_id
         self._indexed_source_type = source_type
@@ -479,7 +474,7 @@ class HybridRetrievalService:
             )
             self._bm25_index = None
             self._bm25_searcher = None
-            self._hybrid_searcher = None
+
             return
 
         import uuid
@@ -524,18 +519,14 @@ class HybridRetrievalService:
         if not records:
             self._bm25_index = InvertedIndex(tokenizer=self._bm25_tokenizer)
             self._bm25_searcher = BM25Searcher(self._bm25_index)
-            self._hybrid_searcher = None
+
             return
 
         chunks_rs = [_vector_record_to_chunk(r) for r in records]
         self._bm25_index = InvertedIndex(tokenizer=self._bm25_tokenizer)
         self._bm25_index.build(chunks_rs)
         self._bm25_searcher = BM25Searcher(self._bm25_index)
-        self._hybrid_searcher = HybridSearcher(
-            bm25_searcher=self._bm25_searcher,
-            dense_searcher=None,
-            rrf_k=60,
-        )
+
 
         self._indexed_workspace_id = workspace_id
         self._indexed_source_type = source_type
@@ -551,7 +542,6 @@ class HybridRetrievalService:
         """Invalidate the cached BM25 index, forcing rebuild on next search."""
         self._bm25_index = None
         self._bm25_searcher = None
-        self._hybrid_searcher = None
         self._indexed_workspace_id = None
         self._indexed_source_type = None
 
@@ -664,3 +654,136 @@ def create_hybrid_retrieval_service(
         reranker_provider=reranker_provider,
         cache_bm25_index=cache_bm25_index,
     )
+
+
+# --- Backward-compatible retrieval entry points (moved from app.rag.retrieve) ---
+
+def retrieve(
+    query: str,
+    embedder: EmbeddingProvider,
+    store: VectorStore,
+    top_k: int = 5,
+    source_type: Optional[str] = None,
+    use_hybrid: bool = True,
+    enable_reranking: bool = False,
+) -> List[SearchResult]:
+    """Retrieve relevant chunks for a query using hybrid search when available.
+
+    Thin orchestration over :class:`HybridRetrievalService` with a dense-only
+    fallback. Workspace id is extracted from the store when available.
+    """
+    if not query or not query.strip():
+        raise ValueError("Query must not be empty")
+
+    if top_k <= 0:
+        raise ValueError("top_k must be positive")
+
+    # Try hybrid search if requested and available
+    if use_hybrid:
+        workspace_id = None
+        if hasattr(store, "_workspace_id_str"):
+            workspace_id = store._workspace_id_str
+        elif hasattr(store, "_workspace_id"):
+            workspace_id = str(store._workspace_id)
+
+        hybrid_service = get_or_create_hybrid_service(
+            embedder=embedder,
+            store=store,
+            workspace_id=workspace_id,
+            source_type=source_type,
+            enable_reranking=enable_reranking,
+        )
+        if hybrid_service is not None:
+            try:
+                return hybrid_service.search_hybrid(
+                    query=query,
+                    k=top_k,
+                    workspace_id=workspace_id,
+                    source_type=source_type,
+                    bm25_top_k=20,
+                    dense_top_k=20,
+                    hybrid_top_k=20,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Hybrid search failed, falling back to dense-only: %s", exc)
+
+    # Fallback to original dense-only vector search
+    try:
+        query_embeddings = embedder.embed([query])
+    except Exception as exc:
+        raise RuntimeError(f"Query embedding failed: {exc}") from exc
+
+    if not query_embeddings:
+        raise RuntimeError("Embedding provider returned no embeddings")
+
+    query_embedding = query_embeddings[0]
+
+    return store.search(query_embedding, k=top_k, source_type=source_type)
+
+
+async def async_retrieve(
+    query: str,
+    embedder: EmbeddingProvider,
+    store: VectorStore,
+    top_k: int = 5,
+    source_type: Optional[str] = None,
+    use_hybrid: bool = True,
+    enable_reranking: bool = False,
+) -> List[SearchResult]:
+    """Async version of retrieve using hybrid search when available."""
+    if not query or not query.strip():
+        raise ValueError("Query must not be empty")
+
+    if top_k <= 0:
+        raise ValueError("top_k must be positive")
+
+    # Try hybrid search if requested and available
+    if use_hybrid:
+        workspace_id = None
+        if hasattr(store, "_workspace_id_str"):
+            workspace_id = store._workspace_id_str
+        elif hasattr(store, "_workspace_id"):
+            workspace_id = str(store._workspace_id)
+
+        hybrid_service = get_or_create_hybrid_service(
+            embedder=embedder,
+            store=store,
+            workspace_id=workspace_id,
+            source_type=source_type,
+            enable_reranking=enable_reranking,
+        )
+        if hybrid_service is not None:
+            try:
+                return await hybrid_service.async_search_hybrid(
+                    query=query,
+                    k=top_k,
+                    workspace_id=workspace_id,
+                    source_type=source_type,
+                    bm25_top_k=20,
+                    dense_top_k=20,
+                    hybrid_top_k=20,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Async hybrid search failed, falling back to dense-only: %s", exc
+                )
+
+    # Fallback to original dense-only vector search
+    try:
+        import asyncio
+
+        query_embeddings = await asyncio.to_thread(embedder.embed, [query])
+    except Exception as exc:
+        raise RuntimeError(f"Query embedding failed: {exc}") from exc
+
+    if not query_embeddings:
+        raise RuntimeError("Embedding provider returned no embeddings")
+
+    query_embedding = query_embeddings[0]
+
+    if hasattr(store, "async_search"):
+        return await store.async_search(query_embedding, k=top_k, source_type=source_type)
+    else:
+        import asyncio
+
+        return await asyncio.to_thread(store.search, query_embedding, top_k, source_type)
