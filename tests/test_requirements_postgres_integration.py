@@ -54,8 +54,20 @@ async def db_engine():
     os.environ["DATABASE_URL"] = TEST_DATABASE_URL
     initialize_database()
 
+    # Apply migrations head using the project's alembic config.
+    # Migration 011 requires explicit consolidation mode via -x arguments.
     result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        [
+            sys.executable,
+            "-m",
+            "alembic",
+            "-x",
+            "consolidation_mode=A",
+            "-x",
+            "consolidation_confirm=yes",
+            "upgrade",
+            "head",
+        ],
         cwd=os.path.dirname(os.path.dirname(__file__)),
         env=os.environ.copy(),
         capture_output=True,
@@ -78,7 +90,6 @@ async def clean_tables(db_engine):
         await session.execute(text("DELETE FROM extraction_runs"))
         await session.execute(text("DELETE FROM document_chunks"))
         await session.execute(text("DELETE FROM documents"))
-        await session.execute(text("DELETE FROM tenants"))
         await session.commit()
     yield
     async with factory() as session:
@@ -86,7 +97,6 @@ async def clean_tables(db_engine):
         await session.execute(text("DELETE FROM extraction_runs"))
         await session.execute(text("DELETE FROM document_chunks"))
         await session.execute(text("DELETE FROM documents"))
-        await session.execute(text("DELETE FROM tenants"))
         await session.commit()
 
 

@@ -6,9 +6,9 @@ resolved server-side via :func:`app.core.workspace.resolve_workspace_id` and
 never trusted from client input.
 
 Workspace IDs are resolved as :class:`uuid.UUID` values (matching the
-``workspace_id`` database column type).  Explicit ``WORKSPACE_ID`` or
-``TENANT_ID`` must be valid UUIDs; invalid configuration fails early.
-When neither is configured, a fixed deterministic UUID is used.
+``workspace_id`` database column type).  Explicit ``WORKSPACE_ID`` must be
+a valid UUID; invalid configuration fails early.
+When not configured, a fixed deterministic UUID is used.
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ class TestWorkspaceResolver:
                     os.environ[key] = value
 
     def test_default_when_no_env(self):
-        with self._env(WORKSPACE_ID=None, TENANT_ID=None):
+        with self._env(WORKSPACE_ID=None):
             result = resolve_workspace_id()
         assert isinstance(result, uuid.UUID)
         assert result == uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
@@ -78,27 +78,8 @@ class TestWorkspaceResolver:
         assert isinstance(result, uuid.UUID)
         assert result == uuid.UUID("550e8400-e29b-41d4-a716-446655440009")
 
-    def test_from_tenant_id_env_fallback(self):
-        with self._env(WORKSPACE_ID=None, TENANT_ID="550e8400-e29b-41d4-a716-446655440003"):
-            result = resolve_workspace_id()
-        assert isinstance(result, uuid.UUID)
-        assert result == uuid.UUID("550e8400-e29b-41d4-a716-446655440003")
-
-    def test_workspace_id_takes_precedence_over_tenant_id(self):
-        with self._env(
-            WORKSPACE_ID="550e8400-e29b-41d4-a716-446655440009",
-            TENANT_ID="550e8400-e29b-41d4-a716-446655440003",
-        ):
-            result = resolve_workspace_id()
-        assert result == uuid.UUID("550e8400-e29b-41d4-a716-446655440009")
-
     def test_invalid_workspace_id_raises(self):
         with self._env(WORKSPACE_ID="not-a-uuid"):
-            with pytest.raises(ValueError, match="must be a valid UUID"):
-                resolve_workspace_id()
-
-    def test_invalid_tenant_id_raises(self):
-        with self._env(WORKSPACE_ID=None, TENANT_ID="not-a-uuid"):
             with pytest.raises(ValueError, match="must be a valid UUID"):
                 resolve_workspace_id()
 

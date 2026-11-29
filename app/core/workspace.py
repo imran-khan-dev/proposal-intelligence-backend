@@ -1,4 +1,4 @@
-"""Centralized workspace resolution for the single-tenant MVP.
+"""Centralized workspace resolution for the single-workspace application.
 
 Workspace identity is resolved from server configuration, never from
 client-supplied input.  This prevents a client from selecting another
@@ -6,8 +6,7 @@ workspace by changing a query parameter or header.
 
 Resolution order:
   1. ``WORKSPACE_ID`` environment variable (must be a valid UUID)
-  2. ``TENANT_ID`` environment variable (legacy alias; must be a valid UUID)
-  3. Fixed deterministic UUID (single-tenant default)
+  2. Fixed deterministic UUID (single-workspace default)
 
 Explicit configuration that is not a valid UUID fails early with a clear
 error instead of being silently converted into a different workspace.
@@ -42,19 +41,14 @@ def resolve_workspace_id() -> uuid.UUID:
     ``workspace_id``.
 
     Returns:
-        A valid UUID.  Explicit ``WORKSPACE_ID`` or ``TENANT_ID`` must be
-        valid UUIDs; otherwise a fixed deterministic default is used.
+        A valid UUID.  Explicit ``WORKSPACE_ID`` must be a valid UUID;
+        otherwise a fixed deterministic default is used.
 
     Raises:
-        ValueError: If ``WORKSPACE_ID`` or ``TENANT_ID`` is set but is not
-            a valid UUID.
+        ValueError: If ``WORKSPACE_ID`` is set but is not a valid UUID.
     """
     try:
         return _parse_uuid_env("WORKSPACE_ID")
-    except KeyError:
-        pass
-    try:
-        return _parse_uuid_env("TENANT_ID")
     except KeyError:
         pass
     return _FIXED_DEFAULT

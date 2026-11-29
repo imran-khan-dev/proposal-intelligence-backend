@@ -15,7 +15,7 @@ from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstr
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.tenant import Base
+from app.models.base import Base
 
 if TYPE_CHECKING:
     from app.models.requirement import Requirement

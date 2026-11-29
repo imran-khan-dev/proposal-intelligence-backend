@@ -6,11 +6,11 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 
-from sqlalchemy import DateTime, ForeignKey, String, UniqueConstraint, func
+from sqlalchemy import DateTime, String, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.tenant import Base
+from app.models.base import Base
 
 if TYPE_CHECKING:
     from app.models.document_chunk import DocumentChunk
@@ -26,15 +26,9 @@ class Document(Base):
         primary_key=True,
         default=uuid.uuid4,
     )
-    tenant_id: Mapped[uuid.UUID] = mapped_column(
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("tenants.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
-    )
-    workspace_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True),
-        nullable=True,
         index=True,
     )
     doc_id: Mapped[str] = mapped_column(
@@ -68,10 +62,6 @@ class Document(Base):
     )
 
     # Relationships
-    tenant: Mapped["Tenant"] = relationship(
-        "Tenant",
-        back_populates="documents",
-    )
     chunks: Mapped[list["DocumentChunk"]] = relationship(
         "DocumentChunk",
         back_populates="document",
@@ -79,10 +69,5 @@ class Document(Base):
         lazy="selectin",
     )
 
-    # Unique constraint: one document per tenant with same doc_id
-    __table_args__ = (
-        UniqueConstraint("tenant_id", "doc_id", name="uq_documents_tenant_doc_id"),
-    )
-
     def __repr__(self) -> str:
-        return f"<Document(id={self.id}, tenant_id={self.tenant_id}, doc_id={self.doc_id})>"
+        return f"<Document(id={self.id}, workspace_id={self.workspace_id}, doc_id={self.doc_id})>"

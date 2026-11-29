@@ -12,7 +12,6 @@ from app.core.database import get_async_session_factory, is_database_initialized
 from app.core.workspace import resolve_workspace_id
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
-from app.models.tenant import Tenant
 from app.rag.store import SearchResult, VectorRecord, VectorStore
 
 
@@ -102,19 +101,6 @@ class PostgreSQLVectorStore(VectorStore):
         self._dimension = EXPECTED_DIMENSION
         self._session_factory = get_async_session_factory()
 
-    async def _get_or_create_tenant(self, session) -> Tenant:
-        """Get or create the tenant (workspace) for this store."""
-        stmt = select(Tenant).where(Tenant.id == self._workspace_id)
-        result = await session.execute(stmt)
-        tenant = result.scalar_one_or_none()
-
-        if tenant is None:
-            tenant = Tenant(id=self._workspace_id, name=self._workspace_id_str)
-            session.add(tenant)
-            await session.flush()
-
-        return tenant
-
     async def _get_or_create_document(
         self, session, doc_id: str, source_type: str = "rfp"
     ) -> Document:
@@ -130,7 +116,6 @@ class PostgreSQLVectorStore(VectorStore):
             document = Document(
                 workspace_id=self._workspace_id,
                 doc_id=doc_id,
-                tenant_id=self._workspace_id,
                 source_type=source_type,
             )
             session.add(document)
@@ -189,7 +174,6 @@ class PostgreSQLVectorStore(VectorStore):
             records_by_doc[doc_id].append(record)
 
         async with self._session_factory() as session:
-            await self._get_or_create_tenant(session)
 
             for doc_id, doc_records in records_by_doc.items():
                 # Source type is a document-level property; take it from the
