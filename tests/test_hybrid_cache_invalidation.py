@@ -22,7 +22,7 @@ from app.core.database import (
 )
 from app.rag.hybrid_retrieval import HybridRetrievalService, get_or_create_hybrid_service, invalidate_hybrid_cache, _service_cache
 from app.rag.ingest import async_ingest_document
-from app.rag.retrieve import async_retrieve
+from app.rag.hybrid_retrieval import async_retrieve
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 
 pytestmark = pytest.mark.integration

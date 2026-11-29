@@ -4,7 +4,7 @@ from typing import Any
 import asyncio
 
 from app.ai.embeddings import EmbeddingProvider
-from app.rag.retrieve import async_retrieve
+from app.rag.hybrid_retrieval import async_retrieve
 from app.rag.store import VectorStore
 
 

@@ -14,7 +14,7 @@ from typing import List, Optional
 from app.ai.embeddings import EmbeddingProvider
 from app.ai.embedding_factory import get_embedding_provider
 from app.core.workspace import resolve_workspace_id
-from app.rag.retrieve import retrieve, async_retrieve
+from app.rag.hybrid_retrieval import retrieve, async_retrieve
 from app.rag.store import SearchResult, VectorStore
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore

@@ -52,53 +52,7 @@ class TextChunk:
     metadata: Optional[dict] = None
 
 
-# ---------------------------------------------------------------------------
-# Legacy chunker (preserved unchanged for backward compatibility)
-# ---------------------------------------------------------------------------
 
-def chunk_text(text: str, chunk_size: int = 800, overlap: int = 100) -> List[str]:
-    """Split text into overlapping chunks.
-
-    Args:
-        text: The input text to chunk.
-        chunk_size: Maximum size of each chunk in characters. Must be positive.
-        overlap: Number of characters to overlap between consecutive chunks.
-            Must be non-negative and less than chunk_size.
-
-    Returns:
-        A list of text chunks. Empty list if input is empty or whitespace-only.
-
-    Raises:
-        ValueError: If chunk_size is not positive, or overlap is negative,
-            or overlap >= chunk_size.
-    """
-    if not text or not text.strip():
-        return []
-
-    if chunk_size <= 0:
-        raise ValueError("chunk_size must be positive")
-    if overlap < 0:
-        raise ValueError("overlap must be non-negative")
-    if overlap >= chunk_size:
-        raise ValueError("overlap must be less than chunk_size")
-
-    if len(text) <= chunk_size:
-        return [text]
-
-    chunks: List[str] = []
-    start = 0
-
-    while start < len(text):
-        end = min(start + chunk_size, len(text))
-        chunk = text[start:end]
-        chunks.append(chunk)
-
-        if end == len(text):
-            break
-
-        start = end - overlap
-
-    return chunks
 
 
 # ---------------------------------------------------------------------------
