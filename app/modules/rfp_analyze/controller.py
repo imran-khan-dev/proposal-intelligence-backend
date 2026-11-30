@@ -47,6 +47,7 @@ async def analyze_rfp_controller(file: UploadFile) -> RFPAnalysis:
         try:
             return analyze_rfp(temp_path)
         except Exception as exc:
+            print("error", exc)
             from app.ai.error_handling import handle_ai_exception
             raise handle_ai_exception(exc)
 

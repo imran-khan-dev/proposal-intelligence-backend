@@ -6,8 +6,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import io
 
 from app.modules.rfp_analyze.controller import analyze_rfp_controller
-from app.modules.agent.controller import run_agent_controller
-from app.modules.agent.schema import AgentRunRequest
 
 def create_mock_request():
     mock_request = MagicMock()

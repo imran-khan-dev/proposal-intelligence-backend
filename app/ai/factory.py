@@ -46,18 +46,6 @@ if _rfp_ai_max_tokens_env is not None:
 else:
     _rfp_ai_max_tokens = None
 
-# Read and validate AGENT_AI_MAX_TOKENS
-_agent_ai_max_tokens_env = os.environ.get("AGENT_AI_MAX_TOKENS")
-if _agent_ai_max_tokens_env is not None:
-    try:
-        _agent_ai_max_tokens = int(_agent_ai_max_tokens_env)
-        if _agent_ai_max_tokens <= 0:
-            raise ValueError
-    except ValueError:
-        raise RuntimeError("AGENT_AI_MAX_TOKENS must be a positive integer")
-else:
-    _agent_ai_max_tokens = None
-
 
 def _create_ai_provider_from_env(prefix: str = "", timeout: Optional[float] = None, max_retries: Optional[int] = None, max_tokens: Optional[int] = None) -> AIProvider:
     """Create a new AI provider instance from environment variables.
@@ -319,9 +307,4 @@ def get_provider() -> AIProvider:
 def get_rfp_provider() -> AIProvider:
     """Get AI provider for RFP analysis, checking RFP_AI_PROVIDER first."""
     return _create_ai_provider_from_env("RFP", timeout=_ai_timeout, max_retries=_ai_max_retries, max_tokens=_rfp_ai_max_tokens)
-
-
-def get_agent_provider() -> AIProvider:
-    """Get AI provider for agent calls, checking AGENT_AI_PROVIDER first."""
-    return _create_ai_provider_from_env("AGENT", timeout=_ai_timeout, max_retries=_ai_max_retries, max_tokens=_agent_ai_max_tokens)
 

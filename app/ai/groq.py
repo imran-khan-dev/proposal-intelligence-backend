@@ -41,6 +41,9 @@ class GroqProvider(AIProvider):
         user_text: str,
         response_model: Type[T],
     ) -> T:
+        
+        print("reached generate")
+        
         request_kwargs = {
             "model": self._model,
             "messages": [
@@ -52,15 +55,23 @@ class GroqProvider(AIProvider):
         if self._max_tokens is not None:
             request_kwargs["max_tokens"] = self._max_tokens
             
+        # print("kawrgs", request_kwargs)
+     
         completion = self._client.chat.completions.create(**request_kwargs)
+        print('completion', completion)
 
         raw = completion.choices[0].message.content
+        
+        
         if not raw:
             raise RuntimeError("Groq returned empty response")
 
         try:
-            return response_model.model_validate_json(raw)
+            result = response_model.model_validate_json(raw)
+            print('result')
+            return result
         except Exception as exc:
+            print('error2', exc)
             raise RuntimeError(
                 f"Failed to validate Groq response as "
                 f"{response_model.__name__}: {exc}"
