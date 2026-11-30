@@ -21,6 +21,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from fastapi import HTTPException
+from pathlib import Path
 from sqlalchemy import select, text
 
 from app.core.database import (
@@ -53,7 +55,22 @@ from app.modules.documents.controller import (
     trash_document_controller,
     permanently_delete_document_controller,
 )
-from app.modules.documents.service import async_permanently_delete_document, async_restore_document, async_trash_document
+from app.modules.documents.service import (
+    async_list_documents,
+    async_permanently_delete_document,
+    async_restore_document,
+    async_trash_document,
+)
+from app.modules.rfp_analyze.controller import (
+    get_rfp_controller,
+    list_rfps_controller,
+    upload_rfp_controller,
+)
+from app.modules.rfp_analyze.service import (
+    async_get_rfp,
+    async_list_rfps,
+    async_upload_rfp,
+)
 from app.rag.store import VectorRecord
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 
@@ -2105,3 +2122,265 @@ class TestPostgresDocumentPermanentDelete:
             chunks = (await session.execute(stmt)).scalars().all()
             assert len(chunks) == 1
             assert chunks[0].text == "preserved after restore"
+
+
+class TestRfpUploadListDetail:
+    """RFP upload, list, and detail integration tests."""
+
+    async def _make_upload_file_mock(
+        self, filename: str, content: bytes, content_type: str
+    ):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        mock = MagicMock(spec=__import__("fastapi").UploadFile)
+        mock.filename = filename
+        mock.content_type = content_type
+        mock.read = AsyncMock(return_value=content)
+        mock.close = AsyncMock()
+        return mock
+
+    async def test_successful_upload_creates_document_and_rfp(
+        self, db_engine, clean_tables
+    ):
+        """Uploading a PDF creates a Document (source_type="rfp") and an Rfp row
+        in the same workspace."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["RFP requirement: SAML 2.0 SSO"]])
+
+        result = await async_upload_rfp(
+            file_content=pdf_bytes,
+            filename="rfp.pdf",
+            workspace_id=WS_A,
+        )
+
+        assert result["status"] == "uploaded"
+        assert result["processing_status"] == "pending"
+        assert result["workspace_id"] == str(WS_A)
+        assert result["chunk_count"] >= 1
+
+        # Verify Document row exists with source_type="rfp"
+        factory = get_async_session_factory()
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "rfp",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.source_type == "rfp"
+            assert doc.lifecycle_status == "active"
+
+            # Verify Rfp row exists and links to the Document
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp is not None
+            assert rfp.document_id == doc.id
+            assert rfp.status == "uploaded"
+            assert rfp.processing_status == "pending"
+
+    async def test_upload_failure_rolls_back_database(
+        self, db_engine, clean_tables
+    ):
+        """Uploading a PDF with no extractable text leaves no Document or Rfp row."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        # Valid PDF structure but one page with no text lines
+        pdf_bytes = build_pdf([[]])
+
+        with pytest.raises(ValueError, match="No extractable text"):
+            await async_upload_rfp(
+                file_content=pdf_bytes,
+                filename="empty.pdf",
+                workspace_id=WS_A,
+            )
+
+        # Verify no Document or Rfp row was created
+        factory = get_async_session_factory()
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "empty",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is None
+
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp is None
+
+    async def test_list_returns_only_workspace_rfps(
+        self, db_engine, clean_tables
+    ):
+        """Listing RFPs returns only the requested workspace's non-trashed RFPs."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["RFP content for workspace A"]])
+
+        # Upload one RFP in WS_A
+        await async_upload_rfp(
+            file_content=pdf_bytes,
+            filename="rfp-a.pdf",
+            workspace_id=WS_A,
+        )
+
+        # Upload another RFP in WS_B
+        await async_upload_rfp(
+            file_content=pdf_bytes,
+            filename="rfp-b.pdf",
+            workspace_id=WS_B,
+        )
+
+        # List WS_A RFPs
+        ws_a_rfps = await async_list_rfps(WS_A)
+        assert len(ws_a_rfps) == 1
+        assert ws_a_rfps[0]["workspace_id"] == str(WS_A)
+        assert ws_a_rfps[0]["doc_id"] == "rfp-a"
+
+        # List WS_B RFPs
+        ws_b_rfps = await async_list_rfps(WS_B)
+        assert len(ws_b_rfps) == 1
+        assert ws_b_rfps[0]["workspace_id"] == str(WS_B)
+        assert ws_b_rfps[0]["doc_id"] == "rfp-b"
+
+    async def test_detail_returns_correct_rfp(
+        self, db_engine, clean_tables
+    ):
+        """Detail retrieval returns the correct RFP for the requesting workspace."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["RFP detail test content"]])
+
+        result = await async_upload_rfp(
+            file_content=pdf_bytes,
+            filename="detail-test.pdf",
+            workspace_id=WS_A,
+        )
+
+        detail = await async_get_rfp(uuid.UUID(result["rfp_id"]), WS_A)
+        assert detail is not None
+        assert detail["rfp_id"] == result["rfp_id"]
+        assert detail["doc_id"] == "detail-test"
+        assert detail["status"] == "uploaded"
+        assert detail["workspace_id"] == str(WS_A)
+
+    async def test_detail_missing_returns_none(
+        self, db_engine, clean_tables
+    ):
+        """Detail retrieval returns None for a missing RFP ID."""
+        result = await async_get_rfp(uuid.uuid4(), WS_A)
+        assert result is None
+
+    async def test_detail_cross_workspace_returns_none(
+        self, db_engine, clean_tables
+    ):
+        """Detail retrieval returns None for an RFP in another workspace."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["Cross workspace RFP content"]])
+
+        result = await async_upload_rfp(
+            file_content=pdf_bytes,
+            filename="cross-ws.pdf",
+            workspace_id=WS_A,
+        )
+
+        # WS_B tries to access WS_A's RFP by ID - should return None
+        detail = await async_get_rfp(uuid.UUID(result["rfp_id"]), WS_B)
+        assert detail is None
+
+    async def test_controller_detail_missing_returns_404(
+        self, db_engine, clean_tables
+    ):
+        """Controller returns 404 for missing RFP."""
+        with pytest.raises(HTTPException) as exc_info:
+            await get_rfp_controller(str(uuid.uuid4()), workspace_id=WS_A)
+        assert exc_info.value.status_code == 404
+
+    async def test_controller_detail_cross_workspace_returns_404(
+        self, db_engine, clean_tables
+    ):
+        """Controller returns 404 for cross-workspace RFP access."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["Cross workspace RFP content"]])
+
+        upload_result = await async_upload_rfp(
+            file_content=pdf_bytes,
+            filename="cross-ws.pdf",
+            workspace_id=WS_A,
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_rfp_controller(
+                upload_result["rfp_id"], workspace_id=WS_B
+            )
+        assert exc_info.value.status_code == 404
+
+    async def test_controller_upload_success(self, db_engine, clean_tables):
+        """Controller upload_rfp_controller creates Document + Rfp via service."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["Controller upload test content"]])
+
+        file = await self._make_upload_file_mock(
+            "controller-test.pdf", pdf_bytes, "application/pdf"
+        )
+        result = await upload_rfp_controller(
+            file, workspace_id=WS_A
+        )
+
+        assert result.status == "uploaded"
+        assert result.processing_status == "pending"
+        assert result.workspace_id == str(WS_A)
+        assert result.chunk_count >= 1
+        assert result.doc_id == "controller-test"
+
+    async def test_rfp_content_excluded_from_company_evidence(
+        self, db_engine, clean_tables
+    ):
+        """Uploaded RFP chunks are never returned by company evidence search."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["RFP requirement about SAML 2.0"]])
+
+        await async_upload_rfp(
+            file_content=pdf_bytes,
+            filename="evidence-test.pdf",
+            workspace_id=WS_A,
+        )
+
+        # Company evidence search should not return RFP content
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        results = await store.async_search([0.1] * 384, k=5)
+        assert results == []
+
+        # Company document listing should not include the RFP
+        docs = await async_list_documents(store, workspace_id=str(WS_A))
+        assert docs == []
+
+    async def test_upload_with_empty_filename_uses_document_fallback(
+        self, db_engine, clean_tables
+    ):
+        """Upload with a filename lacking a stem falls back to "document" doc_id."""
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["Fallback doc_id test"]])
+
+        result = await async_upload_rfp(
+            file_content=pdf_bytes,
+            filename=".pdf",
+            workspace_id=WS_A,
+        )
+
+        assert result["doc_id"] == "document"

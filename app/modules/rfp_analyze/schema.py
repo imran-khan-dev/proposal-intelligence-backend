@@ -1,6 +1,7 @@
-from typing import Optional
+from datetime import datetime
+from typing import List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class RFPAnalysis(BaseModel):
@@ -12,3 +13,55 @@ class RFPAnalysis(BaseModel):
     deliverables: list[str] = []
     evaluation_criteria: list[str] = []
     submission_requirements: list[str] = []
+
+
+class RfpResponse(BaseModel):
+    """Response body for RFP detail retrieval."""
+
+    rfp_id: str = Field(..., description="RFP identifier")
+    doc_id: str = Field(..., description="Backing document ID")
+    title: Optional[str] = Field(None, description="RFP title")
+    issuing_organization: Optional[str] = Field(
+        None, description="Issuing organization"
+    )
+    status: str = Field(..., description="RFP lifecycle status")
+    processing_status: str = Field(
+        ..., description="Analysis pipeline status"
+    )
+    trashed_at: Optional[datetime] = Field(
+        None, description="UTC timestamp when the RFP was trashed"
+    )
+    retention_expires_at: Optional[datetime] = Field(
+        None, description="UTC timestamp when trash retention expires"
+    )
+    permanently_deleted_at: Optional[datetime] = Field(
+        None, description="UTC timestamp when the RFP was permanently deleted"
+    )
+    workspace_id: Optional[str] = Field(
+        None, description="Workspace the RFP belongs to"
+    )
+
+
+class RfpListResponse(BaseModel):
+    """Response body for GET /api/rfp."""
+
+    rfps: List[RfpResponse] = Field(
+        default_factory=list, description="RFPs in the requested workspace"
+    )
+
+
+class RfpUploadResponse(BaseModel):
+    """Response body for POST /api/rfp."""
+
+    rfp_id: str = Field(..., description="RFP identifier")
+    doc_id: str = Field(..., description="Backing document ID")
+    status: str = Field(..., description="RFP lifecycle status")
+    processing_status: str = Field(
+        ..., description="Analysis pipeline status"
+    )
+    chunk_count: int = Field(
+        ..., description="Number of chunks ingested into the vector store"
+    )
+    workspace_id: Optional[str] = Field(
+        None, description="Workspace the RFP belongs to"
+    )

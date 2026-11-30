@@ -1,7 +1,25 @@
 import os
+import uuid
+from datetime import datetime, timezone
+from typing import List, Optional
+
 from pypdf import PdfReader
+from sqlalchemy import select
 
 from app.ai.factory import get_rfp_provider
+from app.ai.embeddings import EmbeddingProvider
+from app.core.database import get_async_session_factory
+from app.core.workspace import workspace_id_str
+from app.models.document import Document
+from app.models.rfp import Rfp
+from app.modules.documents.service import (
+    async_ingest_document_from_text,
+    derive_doc_id,
+)
+from app.rag.hybrid_retrieval import invalidate_hybrid_cache
+from app.rag.store import VectorRecord, VectorStore
+from app.rag.store_factory import get_vector_store
+from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 from app.modules.rfp_analyze.schema import RFPAnalysis
 
 SYSTEM_PROMPT = """You are an expert analyst specializing in Request for Proposal (RFP) documents.
@@ -56,5 +74,212 @@ def analyze_text(rfp_text: str) -> RFPAnalysis:
 def analyze_rfp(file_path: str) -> RFPAnalysis:
     """Extract text from a PDF and analyze it with the configured AI provider."""
     pdf_text = extract_pdf_text(file_path)
-        
+
     return analyze_text(pdf_text)
+
+
+# ---------------------------------------------------------------------------
+# RFP resource management (upload / list / get)
+# ---------------------------------------------------------------------------
+
+async def async_upload_rfp(
+    file_content: bytes,
+    filename: str,
+    workspace_id: uuid.UUID,
+) -> dict:
+    """Upload an RFP, creating a backing Document + Rfp row and ingesting chunks.
+
+    The Document is created with ``source_type="rfp"`` so RFP content is never
+    treated as company evidence.  The Rfp row is the first-class lifecycle
+    owner; the Document is subordinate.
+
+    The Document and Rfp rows are created in a single database transaction.
+    Chunks are ingested into the vector store after the rows are flushed.
+    If ingestion fails, the database transaction is rolled back and any
+    partially written vector-store chunks are cleaned up, avoiding orphaned
+    records.
+
+    Args:
+        file_content: Raw PDF file bytes.
+        filename: Original filename, used to derive the document ID.
+        workspace_id: Workspace UUID the RFP belongs to.
+
+    Returns:
+        A dict with rfp_id, doc_id, status, processing_status, chunk_count,
+        and workspace_id.
+
+    Raises:
+        ValueError: If the PDF has no pages or no extractable text.
+        RuntimeError: If embedding or vector-store ingestion fails.
+    """
+    doc_id = derive_doc_id(filename)
+    ws_str = workspace_id_str(workspace_id)
+
+    # --- Extract pages from PDF ---
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
+        tmp_path = tmp_file.name
+        tmp_file.write(file_content)
+
+    try:
+        from app.rag.ingest import build_normalized_text, extract_pdf_pages
+
+        pages = extract_pdf_pages(tmp_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+    text = build_normalized_text(pages)
+    if not text or not text.strip():
+        raise ValueError("No extractable text found in PDF")
+
+    factory = get_async_session_factory()
+    async with factory() as session:
+        # --- Create Document row (subordinate, source_type="rfp") ---
+        document = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+        )
+        session.add(document)
+        await session.flush()
+        await session.refresh(document)
+
+        # --- Create Rfp row (lifecycle owner) ---
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=document.id,
+            title=None,
+            issuing_organization=None,
+            status="uploaded",
+            processing_status="pending",
+            analysis_metadata={},
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+
+        # --- Ingest chunks into the vector store ---
+        store = get_vector_store()
+        if isinstance(store, PostgreSQLVectorStore):
+            store = PostgreSQLVectorStore(workspace_id=workspace_id)
+
+        from app.ai.embedding_factory import get_embedding_provider
+
+        embedder = get_embedding_provider()
+
+        try:
+            chunk_count = await async_ingest_document_from_text(
+                text=text,
+                doc_id=doc_id,
+                store=store,
+                embedder=embedder,
+                pages=pages,
+                source_filename=filename,
+                workspace_id=ws_str,
+                source_type="rfp",
+            )
+        except Exception:
+            # Ingestion failed: rollback DB to avoid orphaned Document/Rfp,
+            # and clean up any vector-store chunks that may have been added.
+            await session.rollback()
+            try:
+                await store.async_delete_by_metadata(
+                    {"doc_id": doc_id, "workspace_id": ws_str}
+                )
+            except Exception:
+                pass
+            raise
+
+        await session.commit()
+
+    return {
+        "rfp_id": str(rfp.id),
+        "doc_id": doc_id,
+        "status": rfp.status,
+        "processing_status": rfp.processing_status,
+        "chunk_count": chunk_count,
+        "workspace_id": ws_str,
+    }
+
+
+async def async_list_rfps(workspace_id: uuid.UUID) -> List[dict]:
+    """List non-trashed, non-permanently-deleted RFPs for a workspace.
+
+    Only RFPs with ``status != "trashed"`` and ``permanently_deleted_at IS NULL``
+    are returned, so trashed RFPs are invisible to the listing.
+    """
+    from sqlalchemy.orm import selectinload
+
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = (
+            select(Rfp)
+            .options(selectinload(Rfp.document))
+            .where(
+                Rfp.workspace_id == workspace_id,
+                Rfp.status != "trashed",
+                Rfp.permanently_deleted_at.is_(None),
+            )
+            .order_by(Rfp.created_at.desc())
+        )
+        result = await session.execute(stmt)
+        rfps = result.scalars().all()
+
+    return [
+        {
+            "rfp_id": str(rfp.id),
+            "doc_id": rfp.document.doc_id if rfp.document else "",
+            "title": rfp.title,
+            "issuing_organization": rfp.issuing_organization,
+            "status": rfp.status,
+            "processing_status": rfp.processing_status,
+            "trashed_at": rfp.trashed_at,
+            "retention_expires_at": rfp.retention_expires_at,
+            "permanently_deleted_at": rfp.permanently_deleted_at,
+            "workspace_id": str(rfp.workspace_id),
+        }
+        for rfp in rfps
+    ]
+
+
+async def async_get_rfp(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> Optional[dict]:
+    """Get RFP detail, workspace-scoped.
+
+    Returns None when no RFP matches the given ID in the requested workspace,
+    without revealing whether the RFP exists in another workspace.
+    """
+    from sqlalchemy.orm import selectinload
+
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = (
+            select(Rfp)
+            .options(selectinload(Rfp.document))
+            .where(
+                Rfp.id == rfp_id,
+                Rfp.workspace_id == workspace_id,
+            )
+        )
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+
+    if rfp is None:
+        return None
+
+    return {
+        "rfp_id": str(rfp.id),
+        "doc_id": rfp.document.doc_id if rfp.document else "",
+        "title": rfp.title,
+        "issuing_organization": rfp.issuing_organization,
+        "status": rfp.status,
+        "processing_status": rfp.processing_status,
+        "trashed_at": rfp.trashed_at,
+        "retention_expires_at": rfp.retention_expires_at,
+        "permanently_deleted_at": rfp.permanently_deleted_at,
+        "workspace_id": str(rfp.workspace_id),
+    }
