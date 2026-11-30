@@ -55,12 +55,16 @@ class Document(Base):
         server_default=func.now(),
         nullable=False,
     )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
+    lifecycle_status: Mapped[str] = mapped_column(
+        String(32),
         nullable=False,
+        default="active",
+        server_default="active",
+        index=True,
     )
+    trashed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    retention_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    permanently_deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Relationships
     chunks: Mapped[list["DocumentChunk"]] = relationship(
