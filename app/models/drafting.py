@@ -46,6 +46,13 @@ class EvidenceRetrievalRun(Base):
         nullable=False,
         index=True,
     )
+    # Optional link to parent evaluation run
+    evaluation_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("evaluation_runs.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     # The search query used for retrieval
     query_text: Mapped[str] = mapped_column(
         String,
@@ -218,6 +225,13 @@ class DraftGenerationRun(Base):
         UUID(as_uuid=True),
         ForeignKey("requirements.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
+    )
+    # Optional link to parent evaluation run
+    evaluation_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("evaluation_runs.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
     )
     retrieval_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(
