@@ -1,3 +1,4 @@
+import logging
 import os
 import uuid
 from datetime import datetime, timezone
@@ -21,6 +22,8 @@ from app.rag.store import VectorRecord, VectorStore
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 from app.modules.rfp_analyze.schema import RFPAnalysis
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are an expert analyst specializing in Request for Proposal (RFP) documents.
 
@@ -192,7 +195,26 @@ async def async_upload_rfp(
                 pass
             raise
 
-        await session.commit()
+        try:
+            await session.commit()
+        except Exception as commit_exc:
+            # Vector-store chunks were written but the database transaction
+            # failed to commit. Roll back the (already-failed) transaction and
+            # attempt best-effort cleanup of the vector-store chunks so they
+            # don't become orphans without a backing Document/Rfp row.
+            await session.rollback()
+            try:
+                await store.async_delete_by_metadata(
+                    {"doc_id": doc_id, "workspace_id": ws_str}
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to clean up vector-store chunks for doc_id=%s workspace_id=%s "
+                    "after database commit failure",
+                    doc_id,
+                    ws_str,
+                )
+            raise
 
     return {
         "rfp_id": str(rfp.id),

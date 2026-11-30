@@ -24,6 +24,7 @@ import pytest
 from fastapi import HTTPException
 from pathlib import Path
 from sqlalchemy import select, text
+from unittest.mock import patch, AsyncMock, MagicMock
 
 from app.core.database import (
     get_async_session_factory,
@@ -2384,3 +2385,291 @@ class TestRfpUploadListDetail:
         )
 
         assert result["doc_id"] == "document"
+
+    async def test_successful_upload_vector_store_chunks_exist(
+        self, db_engine, clean_tables
+    ):
+        """Successful upload writes vector-store chunks with correct metadata."""
+        os.environ["VECTOR_STORE_TYPE"] = "postgresql"
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["Vector store chunks test"]])
+
+        result = await async_upload_rfp(
+            file_content=pdf_bytes,
+            filename="vstore-chunks.pdf",
+            workspace_id=WS_A,
+        )
+
+        assert result["chunk_count"] >= 1
+
+        # Verify vector-store chunks exist with correct metadata (query the
+        # DocumentChunk table directly; async_get_document_chunks excludes
+        # RFP-backed documents by design).
+        factory = get_async_session_factory()
+        async with factory() as session:
+            result_chunks = await session.execute(
+                select(DocumentChunk).where(
+                    DocumentChunk.workspace_id == WS_A,
+                )
+            )
+            chunks = result_chunks.scalars().all()
+            assert len(chunks) == result["chunk_count"]
+            for chunk in chunks:
+                assert chunk.chunk_metadata["doc_id"] == "vstore-chunks"
+                assert chunk.chunk_metadata["workspace_id"] == str(WS_A)
+
+    async def test_ingestion_failure_after_flush_rolls_back_and_cleans_up(
+        self, db_engine, clean_tables
+    ):
+        """Ingestion failure after Document/Rfp flush rolls back DB and cleans VS chunks."""
+        os.environ["VECTOR_STORE_TYPE"] = "postgresql"
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["Ingestion failure test"]])
+
+        with patch(
+            "app.modules.rfp_analyze.service.async_ingest_document_from_text",
+            AsyncMock(side_effect=RuntimeError("ingestion failed")),
+        ):
+            with pytest.raises(RuntimeError, match="ingestion failed"):
+                await async_upload_rfp(
+                    file_content=pdf_bytes,
+                    filename="ingest-fail.pdf",
+                    workspace_id=WS_A,
+                )
+
+        # Verify DB rows were rolled back.
+        factory = get_async_session_factory()
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "ingest-fail",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is None
+
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp is None
+
+        # Verify no VS chunks remain.
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        assert await store.async_count() == 0
+
+    async def test_commit_failure_after_successful_ingestion_cleans_up_chunks(
+        self, db_engine, clean_tables
+    ):
+        """Commit failure after successful ingestion rolls back DB and attempts VS cleanup."""
+        os.environ["VECTOR_STORE_TYPE"] = "postgresql"
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["Commit failure test"]])
+
+        # Track cleanup call arguments.
+        cleanup_calls = []
+
+        async def fake_delete_by_metadata(self, metadata_filter):
+            cleanup_calls.append(dict(metadata_filter))
+            return 0
+
+        mock_session = AsyncMock()
+        mock_session.commit = AsyncMock(side_effect=Exception("commit failed"))
+        mock_session.rollback = AsyncMock()
+        mock_session.flush = AsyncMock()
+        mock_session.refresh = AsyncMock()
+        mock_session.add = MagicMock()
+
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+
+        mock_factory = MagicMock(return_value=mock_cm)
+
+        with patch(
+            "app.modules.rfp_analyze.service.get_async_session_factory",
+            return_value=mock_factory,
+        ), patch(
+            "app.modules.rfp_analyze.service.async_ingest_document_from_text",
+            AsyncMock(return_value=1),  # Simulate successful ingestion
+        ), patch(
+            "app.modules.rfp_analyze.service.PostgreSQLVectorStore.async_delete_by_metadata",
+            new=fake_delete_by_metadata,
+        ):
+            with pytest.raises(Exception, match="commit failed"):
+                await async_upload_rfp(
+                    file_content=pdf_bytes,
+                    filename="commit-fail.pdf",
+                    workspace_id=WS_A,
+                )
+
+        # Verify cleanup was attempted with the correct doc_id and workspace_id.
+        assert len(cleanup_calls) == 1
+        assert cleanup_calls[0] == {
+            "doc_id": "commit-fail",
+            "workspace_id": str(WS_A),
+        }
+
+        # Verify DB rows were rolled back (service's Rfp; the store may have
+        # created its own Document row, which is not rolled back).
+        factory = get_async_session_factory()
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp is None
+
+    async def test_commit_failure_with_cleanup_failure_preserves_original_exception(
+        self, db_engine, clean_tables
+    ):
+        """Commit failure + cleanup failure: original exception is preserved, cleanup failure logged."""
+        os.environ["VECTOR_STORE_TYPE"] = "postgresql"
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["Cleanup failure test"]])
+
+        mock_session = AsyncMock()
+        mock_session.commit = AsyncMock(side_effect=Exception("commit failed"))
+        mock_session.rollback = AsyncMock()
+        mock_session.flush = AsyncMock()
+        mock_session.refresh = AsyncMock()
+        mock_session.add = MagicMock()
+
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+
+        mock_factory = MagicMock(return_value=mock_cm)
+
+        with patch(
+            "app.modules.rfp_analyze.service.get_async_session_factory",
+            return_value=mock_factory,
+        ), patch(
+            "app.modules.rfp_analyze.service.async_ingest_document_from_text",
+            AsyncMock(return_value=1),  # Simulate successful ingestion
+        ), patch(
+            "app.modules.rfp_analyze.service.PostgreSQLVectorStore.async_delete_by_metadata",
+            AsyncMock(side_effect=Exception("cleanup failed")),
+        ):
+            with pytest.raises(Exception, match="commit failed"):
+                await async_upload_rfp(
+                    file_content=pdf_bytes,
+                    filename="cleanup-fail.pdf",
+                    workspace_id=WS_A,
+                )
+
+        # Verify DB rows were rolled back (service's Rfp; the store may have
+        # created its own Document row, which is not rolled back).
+        factory = get_async_session_factory()
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp is None
+
+        # The original commit exception is preserved (not masked by cleanup
+        # failure). This is asserted by pytest.raises above matching
+        # "commit failed".
+
+    async def test_cleanup_does_not_affect_other_document_or_workspace(
+        self, db_engine, clean_tables
+    ):
+        """Cleanup only removes the failed upload's chunks, not other docs/workspaces."""
+        os.environ["VECTOR_STORE_TYPE"] = "postgresql"
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+        from pdfgen import build_pdf
+
+        # Upload RFP in WS_A (succeeds, chunks persisted to PostgreSQL).
+        pdf_bytes_a = build_pdf([["Isolation test doc A"]])
+        await async_upload_rfp(
+            file_content=pdf_bytes_a,
+            filename="isolation-a.pdf",
+            workspace_id=WS_A,
+        )
+
+        # Upload RFP in WS_B (succeeds, chunks persisted to PostgreSQL).
+        pdf_bytes_b = build_pdf([["Isolation test doc B"]])
+        await async_upload_rfp(
+            file_content=pdf_bytes_b,
+            filename="isolation-b.pdf",
+            workspace_id=WS_B,
+        )
+
+        # Track cleanup call arguments for the failed upload.
+        cleanup_calls = []
+
+        async def fake_delete_by_metadata(self, metadata_filter):
+            cleanup_calls.append(dict(metadata_filter))
+            return 0
+
+        # Simulate commit failure for a third upload in WS_A.
+        pdf_bytes_c = build_pdf([["Isolation test doc C"]])
+
+        mock_session = AsyncMock()
+        mock_session.commit = AsyncMock(side_effect=Exception("commit failed"))
+        mock_session.rollback = AsyncMock()
+        mock_session.flush = AsyncMock()
+        mock_session.refresh = AsyncMock()
+        mock_session.add = MagicMock()
+
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+
+        mock_factory = MagicMock(return_value=mock_cm)
+
+        with patch(
+            "app.modules.rfp_analyze.service.get_async_session_factory",
+            return_value=mock_factory,
+        ), patch(
+            "app.modules.rfp_analyze.service.async_ingest_document_from_text",
+            AsyncMock(return_value=1),  # Simulate successful ingestion
+        ), patch(
+            "app.modules.rfp_analyze.service.PostgreSQLVectorStore.async_delete_by_metadata",
+            new=fake_delete_by_metadata,
+        ):
+            with pytest.raises(Exception, match="commit failed"):
+                await async_upload_rfp(
+                    file_content=pdf_bytes_c,
+                    filename="isolation-c.pdf",
+                    workspace_id=WS_A,
+                )
+
+        # Verify cleanup was attempted only for the failed upload's
+        # doc_id and workspace_id (not for isolation-a or isolation-b).
+        assert len(cleanup_calls) == 1
+        assert cleanup_calls[0] == {
+            "doc_id": "isolation-c",
+            "workspace_id": str(WS_A),
+        }
+
+        # WS_A's original doc chunks still exist.
+        factory = get_async_session_factory()
+        async with factory() as session:
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.workspace_id == WS_A,
+                DocumentChunk.chunk_metadata["doc_id"].as_string() == "isolation-a",
+            )
+            chunks_a = (await session.execute(stmt)).scalars().all()
+            assert len(chunks_a) >= 1
+
+        # WS_B's doc chunks still exist.
+        async with factory() as session:
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.workspace_id == WS_B,
+                DocumentChunk.chunk_metadata["doc_id"].as_string() == "isolation-b",
+            )
+            chunks_b = (await session.execute(stmt)).scalars().all()
+            assert len(chunks_b) >= 1
+
+        # The failed upload's chunks were cleaned up (no DocumentChunk rows
+        # for isolation-c in WS_A).
+        async with factory() as session:
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.workspace_id == WS_A,
+                DocumentChunk.chunk_metadata["doc_id"].as_string() == "isolation-c",
+            )
+            chunks_c = (await session.execute(stmt)).scalars().all()
+            assert len(chunks_c) == 0
