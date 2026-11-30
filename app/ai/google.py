@@ -135,6 +135,7 @@ class GoogleProvider(AIProvider):
         self._max_tokens = max_tokens
         self._conversations: dict[str, _Conversation] = {}
         self._lock = threading.Lock()
+  
     def generate_structured(self, system_prompt: str, user_text: str, response_model: Type[T]) -> T:
         schema = response_model.model_json_schema()
         response_format = {

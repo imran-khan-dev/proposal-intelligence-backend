@@ -18,7 +18,7 @@ Rules:
   - deliverables: Tangible outputs, documents, or work products the responder must produce.
   - evaluation_criteria: Specific scoring factors, rubrics, or criteria the evaluator will use to grade submissions.
   - submission_requirements: Procedural requirements for submitting the proposal (format, file types, contact information, submission portal, etc.).
-- Return only a single JSON object matching the requested schema. No additional commentary or explanation."""
+- Return only a single json object matching the requested schema. No additional commentary or explanation."""
 
 
 def extract_pdf_text(file_path: str) -> str:
@@ -45,11 +45,8 @@ def analyze_text(rfp_text: str) -> RFPAnalysis:
     """Send RFP text to the configured AI provider and return a structured RFPAnalysis."""
     provider = get_rfp_provider()
 
-    print(f"Model AI: {provider}")
-
-
     user_content = f"Analyze the following RFP document:\n\n{rfp_text}"
-
+    
     return provider.generate_structured(
         system_prompt=SYSTEM_PROMPT,
         user_text=user_content,
@@ -59,4 +56,5 @@ def analyze_text(rfp_text: str) -> RFPAnalysis:
 def analyze_rfp(file_path: str) -> RFPAnalysis:
     """Extract text from a PDF and analyze it with the configured AI provider."""
     pdf_text = extract_pdf_text(file_path)
+        
     return analyze_text(pdf_text)
