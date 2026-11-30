@@ -61,6 +61,29 @@ class Document(Base):
         onupdate=func.now(),
         nullable=False,
     )
+    # Document lifecycle status. Defaults to ``"active"`` so newly ingested
+    # documents are immediately discoverable. Soft-delete timestamps record
+    # when a document was trashed, when its retention expires, and when it was
+    # permanently deleted.
+    lifecycle_status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="active",
+        server_default="active",
+        index=True,
+    )
+    trashed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    retention_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    permanently_deleted_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     # Relationships
     chunks: Mapped[list["DocumentChunk"]] = relationship(

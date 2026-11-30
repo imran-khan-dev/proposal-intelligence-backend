@@ -18,8 +18,10 @@ import subprocess
 import sys
 import uuid
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from app.core.database import (
     get_async_session_factory,
@@ -29,7 +31,7 @@ from app.core.database import (
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.extraction_run import ExtractionRun
-from app.models.requirement import Requirement
+from app.models.rfp import Rfp
 from app.modules.drafting.assessment import ComplianceStatus
 from app.modules.drafting.generation import (
     EvidenceCitation,
@@ -45,6 +47,13 @@ from app.modules.drafting.verification import (
     CitationVerificationResult,
     verify_citations,
 )
+from app.modules.documents.controller import (
+    list_documents_controller,
+    restore_document_controller,
+    trash_document_controller,
+    permanently_delete_document_controller,
+)
+from app.modules.documents.service import async_permanently_delete_document, async_restore_document, async_trash_document
 from app.rag.store import VectorRecord
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 
@@ -117,7 +126,7 @@ async def clean_tables(db_engine):
         await session.commit()
 
 
-def _make_records(doc_id, workspace_id, pages):
+def _make_records(doc_id, workspace_id, pages, source_type="rfp"):
     records = []
     ws_str = str(workspace_id)
     for i, (page_number, text) in enumerate(pages):
@@ -134,6 +143,7 @@ def _make_records(doc_id, workspace_id, pages):
                     "character_end": len(text),
                     "source_filename": f"{doc_id}.txt",
                     "workspace_id": ws_str,
+                    "source_type": source_type,
                 },
             )
         )
@@ -148,10 +158,10 @@ class TestPostgresWorkspaceIsolation:
         store_ws_b = PostgreSQLVectorStore(workspace_id=WS_B)
 
         await store_ws_a.async_add(
-            _make_records("doc-a", WS_A, [(1, "workspace a content")])
+            _make_records("doc-a", WS_A, [(1, "workspace a content")], source_type="company_knowledge")
         )
         await store_ws_b.async_add(
-            _make_records("doc-b", WS_B, [(1, "workspace b content")])
+            _make_records("doc-b", WS_B, [(1, "workspace b content")], source_type="company_knowledge")
         )
 
         # Search in workspace-a must not return workspace-b's chunk.
@@ -213,7 +223,9 @@ class TestPostgresWorkspaceIsolation:
             (1, "Requirement one text here."),
             (2, "Requirement two text here."),
         ]
-        await store.async_add(_make_records("doc-x", WS_A, pages))
+        await store.async_add(
+            _make_records("doc-x", WS_A, pages, source_type="company_knowledge")
+        )
 
         docs = await store.async_list_documents(workspace_id=WS_A)
         assert len(docs) == 1
@@ -301,12 +313,12 @@ class TestPostgresReIngestion:
     ):
         store = PostgreSQLVectorStore(workspace_id=WS_A)
         await store.async_add(
-            _make_records("doc-a", WS_A, [(1, "first version")])
+            _make_records("doc-a", WS_A, [(1, "first version")], source_type="company_knowledge")
         )
         assert await store.async_count() == 1
 
         await store.async_add(
-            _make_records("doc-a", WS_A, [(1, "second version"), (2, "more")])
+            _make_records("doc-a", WS_A, [(1, "second version"), (2, "more")], source_type="company_knowledge")
         )
         assert await store.async_count() == 2
 
@@ -362,16 +374,21 @@ class TestPostgresSourceTypeFilter:
 
         query = [0.1] * 384
 
-        # With the company-knowledge filter, only A's company doc is returned.
+        # async_search defaults to company_knowledge documents only;
+        # RFP-backed documents are never returned.
         company = await store_a.async_search(
             query, k=5, source_type="company_knowledge"
         )
         assert [r.record.metadata["doc_id"] for r in company] == ["a-comp"]
 
-        # Without the filter, A's RFP doc is also present (proves the filter is
-        # what excludes it, not workspace scoping alone).
+        # Without the explicit filter, only company_knowledge docs are returned
+        # (the base query enforces source_type == "company_knowledge").
         all_a = await store_a.async_search(query, k=5)
-        assert {r.record.metadata["doc_id"] for r in all_a} == {"a-rfp", "a-comp"}
+        assert [r.record.metadata["doc_id"] for r in all_a] == ["a-comp"]
+        assert all(
+            r.record.metadata["source_type"] == "company_knowledge"
+            for r in all_a
+        )
 
         # Workspace B's company doc never leaks into A, even with the filter.
         company_b = await store_b.async_search(
@@ -381,6 +398,226 @@ class TestPostgresSourceTypeFilter:
         assert all(
             r.record.metadata["workspace_id"] == str(WS_B) for r in company_b
         )
+
+
+class TestPostgresActiveCompanyBoundaries:
+    """Company evidence retrieval must only return chunks from active,
+    non-RFP-backed, company_knowledge documents in the requested workspace.
+    """
+
+    async def _create_company_doc(
+        self, session, doc_id: str, workspace_id: uuid.UUID,
+        lifecycle_status: str = "active",
+    ) -> uuid.UUID:
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="company_knowledge",
+            lifecycle_status=lifecycle_status,
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        return doc.id
+
+    async def _create_rfp_backed_doc(
+        self, session, doc_id: str, workspace_id: uuid.UUID,
+    ) -> uuid.UUID:
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="company_knowledge",
+            lifecycle_status="active",
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            title="Test RFP",
+        )
+        session.add(rfp)
+        await session.flush()
+        return doc.id
+
+    async def _add_chunk(
+        self, session, document_id: uuid.UUID, doc_id: str,
+        workspace_id: uuid.UUID, text: str, chunk_index: int = 0,
+    ) -> None:
+        chunk = DocumentChunk(
+            document_id=document_id,
+            workspace_id=workspace_id,
+            chunk_index=chunk_index,
+            text=text,
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+
+    async def test_active_company_document_is_searchable(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_id = await self._create_company_doc(
+                session, "doc-comp-active", WS_A
+            )
+            await self._add_chunk(
+                session, doc_id, "doc-comp-active", WS_A, "company capability text"
+            )
+            await session.commit()
+
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        results = await store.async_search([0.1] * 384, k=5)
+        assert [r.record.metadata["doc_id"] for r in results] == [
+            "doc-comp-active"
+        ]
+
+    async def test_trashed_company_document_is_excluded(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_id = await self._create_company_doc(
+                session, "doc-comp-trashed", WS_A,
+                lifecycle_status="trashed",
+            )
+            await self._add_chunk(
+                session, doc_id, "doc-comp-trashed", WS_A, "trashed company text"
+            )
+            await session.commit()
+
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        results = await store.async_search([0.1] * 384, k=5)
+        assert results == []
+
+    async def test_rfp_backed_document_is_excluded(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_id = await self._create_rfp_backed_doc(
+                session, "doc-rfp-backed", WS_A
+            )
+            await self._add_chunk(
+                session, doc_id, "doc-rfp-backed", WS_A, "rfp backed company text"
+            )
+            await session.commit()
+
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        results = await store.async_search([0.1] * 384, k=5)
+        assert results == []
+
+    async def test_rfp_source_document_is_excluded(
+        self, db_engine, clean_tables
+    ):
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        await store.async_add(
+            _make_records(
+                "doc-rfp-source", WS_A,
+                [(1, "rfp source text")], source_type="rfp",
+            )
+        )
+
+        results = await store.async_search([0.1] * 384, k=5)
+        assert results == []
+
+    async def test_chunks_not_retrievable_for_trashed_or_rfp_backed(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            trashed_id = await self._create_company_doc(
+                session, "doc-trashed-chunks", WS_A,
+                lifecycle_status="trashed",
+            )
+            await self._add_chunk(
+                session, trashed_id, "doc-trashed-chunks", WS_A,
+                "trashed chunk text"
+            )
+
+            rfp_id = await self._create_rfp_backed_doc(
+                session, "doc-rfp-chunks", WS_A
+            )
+            await self._add_chunk(
+                session, rfp_id, "doc-rfp-chunks", WS_A, "rfp chunk text"
+            )
+            await session.commit()
+
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        assert await store.async_get_document_chunks("doc-trashed-chunks") == []
+        assert await store.async_get_document_chunks("doc-rfp-chunks") == []
+
+    async def test_workspace_isolation_remains_intact(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_a_id = await self._create_company_doc(
+                session, "doc-a-boundary", WS_A
+            )
+            await self._add_chunk(
+                session, doc_a_id, "doc-a-boundary", WS_A,
+                "workspace a company text"
+            )
+
+            doc_b_id = await self._create_company_doc(
+                session, "doc-b-boundary", WS_B
+            )
+            await self._add_chunk(
+                session, doc_b_id, "doc-b-boundary", WS_B,
+                "workspace b company text"
+            )
+            await session.commit()
+
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        store_b = PostgreSQLVectorStore(workspace_id=WS_B)
+
+        results_a = await store_a.async_search([0.1] * 384, k=5)
+        assert [r.record.metadata["doc_id"] for r in results_a] == [
+            "doc-a-boundary"
+        ]
+
+        results_b = await store_b.async_search([0.1] * 384, k=5)
+        assert [r.record.metadata["doc_id"] for r in results_b] == [
+            "doc-b-boundary"
+        ]
+
+    async def test_search_source_type_filter_still_works(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_id = await self._create_company_doc(
+                session, "doc-filter-test", WS_A
+            )
+            await self._add_chunk(
+                session, doc_id, "doc-filter-test", WS_A,
+                "company text for filtering"
+            )
+            await session.commit()
+
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+
+        # Explicit company_knowledge filter returns the doc.
+        results = await store.async_search(
+            [0.1] * 384, k=5, source_type="company_knowledge"
+        )
+        assert [r.record.metadata["doc_id"] for r in results] == [
+            "doc-filter-test"
+        ]
+
+        # Explicit rfp filter returns nothing (base already restricts to
+        # company_knowledge).
+        results = await store.async_search(
+            [0.1] * 384, k=5, source_type="rfp"
+        )
+        assert results == []
 
 
 class _FixedEmbedder:
@@ -647,6 +884,1224 @@ class TestHumanReviewPersistenceIntegration:
             await repo.update_edited_answer(
                 workspace_id=WS_B,
                 run_id=draft_run_id,
-                edited_answer="Cross-workspace edit",
+                edited_answer="x",
             )
 
+
+class TestPostgresDocumentTrash:
+    """Trash operation for company documents."""
+
+    async def _create_company_doc_in_db(
+        self, session, doc_id: str, workspace_id: uuid.UUID,
+        lifecycle_status: str = "active",
+        source_type: str = "company_knowledge",
+    ) -> uuid.UUID:
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type=source_type,
+            lifecycle_status=lifecycle_status,
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        return doc.id
+
+    async def _add_chunk_in_db(
+        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
+        doc_id: str, text: str, chunk_index: int = 0,
+    ) -> None:
+        chunk = DocumentChunk(
+            document_id=document_id,
+            workspace_id=workspace_id,
+            chunk_index=chunk_index,
+            text=text,
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+
+    async def test_active_company_document_is_trashed(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-to-trash", WS_A
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-to-trash",
+                "company content to be trashed"
+            )
+            await session.commit()
+
+        result = await async_trash_document("doc-to-trash", WS_A)
+        assert result is not None
+        assert result["trashed"] is True
+        assert result["lifecycle_status"] == "trashed"
+        assert result["trashed_at"] is not None
+        assert result["retention_expires_at"] is not None
+        assert result["doc_id"] == "doc-to-trash"
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-to-trash",
+            )
+            doc_result = await session.execute(stmt)
+            doc = doc_result.scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+            assert doc.trashed_at is not None
+            assert doc.retention_expires_at is not None
+            delta = doc.retention_expires_at - doc.trashed_at
+            assert abs(delta.total_seconds() - 30 * 24 * 3600) < 5
+
+        async with factory() as session:
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 1
+
+    async def test_lifecycle_status_changes_to_trashed(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            await self._create_company_doc_in_db(
+                session, "doc-status-check", WS_A
+            )
+            await session.commit()
+
+        result = await async_trash_document("doc-status-check", WS_A)
+        assert result is not None
+        assert result["trashed"] is True
+        assert result["lifecycle_status"] == "trashed"
+
+    async def test_trashed_at_is_populated(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            await self._create_company_doc_in_db(
+                session, "doc-trashed-at", WS_A
+            )
+            await session.commit()
+
+        before = datetime.now(timezone.utc)
+        result = await async_trash_document("doc-trashed-at", WS_A)
+        after = datetime.now(timezone.utc)
+
+        assert result is not None
+        assert result["trashed_at"] is not None
+        assert before <= result["trashed_at"] <= after
+
+    async def test_retention_expires_at_is_30_days_after_trashed_at(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            await self._create_company_doc_in_db(
+                session, "doc-retention", WS_A
+            )
+            await session.commit()
+
+        result = await async_trash_document("doc-retention", WS_A)
+        assert result is not None
+        assert result["retention_expires_at"] is not None
+        delta = result["retention_expires_at"] - result["trashed_at"]
+        expected = timedelta(days=30)
+        assert abs(delta.total_seconds() - expected.total_seconds()) < 5
+
+    async def test_document_and_chunks_remain_stored(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-preserve", WS_A
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-preserve",
+                "preserved content"
+            )
+            await session.commit()
+
+        await async_trash_document("doc-preserve", WS_A)
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-preserve",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 1
+            assert chunks[0].text == "preserved content"
+
+    async def test_missing_document_is_handled(
+        self, db_engine, clean_tables
+    ):
+        result = await async_trash_document("does-not-exist", WS_A)
+        assert result is None
+
+    async def test_cross_workspace_trash_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            await self._create_company_doc_in_db(
+                session, "doc-cross-ws", WS_A
+            )
+            await session.commit()
+
+        result = await async_trash_document("doc-cross-ws", WS_B)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-cross-ws",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "active"
+
+    async def test_rfp_backed_document_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-rfp-backed", WS_A, source_type="rfp"
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-rfp-backed",
+                "rfp content"
+            )
+            await session.commit()
+
+        result = await async_trash_document("doc-rfp-backed", WS_A)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-rfp-backed",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "active"
+
+    async def test_already_trashed_document_retention_not_reset(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            original_trashed_at = datetime.now(timezone.utc)
+            original_retention = original_trashed_at + timedelta(days=30)
+
+            doc = Document(
+                workspace_id=WS_A,
+                doc_id="doc-already-trashed",
+                source_type="company_knowledge",
+                lifecycle_status="trashed",
+                trashed_at=original_trashed_at,
+                retention_expires_at=original_retention,
+            )
+            session.add(doc)
+            await session.commit()
+
+        result = await async_trash_document("doc-already-trashed", WS_A)
+        assert result is not None
+        assert result["trashed"] is False
+        assert result["lifecycle_status"] == "trashed"
+        assert result["trashed_at"] == original_trashed_at
+        assert result["retention_expires_at"] == original_retention
+
+    async def test_transaction_committed(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            await self._create_company_doc_in_db(
+                session, "doc-commit", WS_A
+            )
+            await session.commit()
+
+        await async_trash_document("doc-commit", WS_A)
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-commit",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+    async def test_company_knowledge_doc_with_associated_rfp_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        """A company_knowledge document backed by an Rfp row must not be
+        trashed, and its lifecycle timestamps must remain unchanged."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-rfp-backed-company", WS_A
+            )
+            # Attach an Rfp row to this company_knowledge document.
+            rfp = Rfp(
+                workspace_id=WS_A,
+                document_id=doc_db_id,
+                title="Test RFP",
+                status="uploaded",
+            )
+            session.add(rfp)
+            await session.commit()
+
+        result = await async_trash_document("doc-rfp-backed-company", WS_A)
+
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-rfp-backed-company",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "active"
+            assert doc.trashed_at is None
+            assert doc.retention_expires_at is None
+
+            # Confirm the Rfp association still exists.
+            stmt = select(Rfp).where(Rfp.document_id == doc_db_id)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row is not None
+
+    async def test_endpoint_trash_preserves_document_and_chunks(
+        self, db_engine, clean_tables
+    ):
+        """Calling the controller endpoint (real service) preserves the
+        document record and its chunks after a successful trash."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-preserve-endpoint", WS_A
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-preserve-endpoint",
+                "preserved content"
+            )
+            await session.commit()
+
+        result = await trash_document_controller(
+            "doc-preserve-endpoint", workspace_id=WS_A
+        )
+
+        assert result is not None
+        assert result.trashed is True
+        assert result.lifecycle_status == "trashed"
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-preserve-endpoint",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 1
+            assert chunks[0].text == "preserved content"
+
+
+class TestPostgresDocumentRestore:
+    """Restore operation for trashed company documents."""
+
+    async def _create_company_doc_in_db(
+        self, session, doc_id: str, workspace_id: uuid.UUID,
+        lifecycle_status: str = "active",
+        source_type: str = "company_knowledge",
+    ) -> uuid.UUID:
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type=source_type,
+            lifecycle_status=lifecycle_status,
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        return doc.id
+
+    async def _add_chunk_in_db(
+        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
+        doc_id: str, text: str, chunk_index: int = 0,
+    ) -> None:
+        chunk = DocumentChunk(
+            document_id=document_id,
+            workspace_id=workspace_id,
+            chunk_index=chunk_index,
+            text=text,
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+
+    async def test_trashed_company_document_is_restored(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-to-restore", WS_A,
+                lifecycle_status="trashed",
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-to-restore",
+                "trashed company content"
+            )
+            await session.commit()
+
+        result = await async_restore_document("doc-to-restore", WS_A)
+        assert result is not None
+        assert result["restored"] is True
+        assert result["lifecycle_status"] == "active"
+        assert result["trashed_at"] is None
+        assert result["retention_expires_at"] is None
+        assert result["doc_id"] == "doc-to-restore"
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-to-restore",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "active"
+            assert doc.trashed_at is None
+            assert doc.retention_expires_at is None
+
+    async def test_lifecycle_timestamps_are_cleared(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        trashed_at = datetime.now(timezone.utc) - timedelta(days=1)
+        retention_expires_at = trashed_at + timedelta(days=30)
+
+        async with factory() as session:
+            doc = Document(
+                workspace_id=WS_A,
+                doc_id="doc-clear-timestamps",
+                source_type="company_knowledge",
+                lifecycle_status="trashed",
+                trashed_at=trashed_at,
+                retention_expires_at=retention_expires_at,
+            )
+            session.add(doc)
+            await session.commit()
+
+        result = await async_restore_document("doc-clear-timestamps", WS_A)
+        assert result is not None
+        assert result["restored"] is True
+        assert result["trashed_at"] is None
+        assert result["retention_expires_at"] is None
+
+    async def test_document_and_chunks_remain_stored(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-restore-preserve", WS_A,
+                lifecycle_status="trashed",
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-restore-preserve",
+                "preserved after restore"
+            )
+            await session.commit()
+
+        await async_restore_document("doc-restore-preserve", WS_A)
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-restore-preserve",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "active"
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 1
+            assert chunks[0].text == "preserved after restore"
+
+
+class TestDocumentReadPathFixes:
+    """Tests for document read-path workspace UUID conversion and listing boundary fixes."""
+
+    async def _create_doc(
+        self, session, doc_id: str, workspace_id: uuid.UUID,
+        lifecycle_status: str = "active",
+        source_type: str = "company_knowledge",
+    ) -> uuid.UUID:
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type=source_type,
+            lifecycle_status=lifecycle_status,
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        return doc.id
+
+    async def _add_chunk(
+        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
+        doc_id: str, text: str, chunk_index: int = 0,
+    ) -> None:
+        chunk = DocumentChunk(
+            document_id=document_id,
+            workspace_id=workspace_id,
+            chunk_index=chunk_index,
+            text=text,
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+
+    async def test_uuid_object_input_returns_correct_workspace_documents(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_a_id = await self._create_doc(session, "doc-a", WS_A)
+            await self._add_chunk(
+                session, doc_a_id, WS_A, "doc-a", "content a", chunk_index=0
+            )
+            doc_b_id = await self._create_doc(session, "doc-b", WS_B)
+            await self._add_chunk(
+                session, doc_b_id, WS_B, "doc-b", "content b", chunk_index=0
+            )
+            await session.commit()
+
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        docs = await store_a.async_list_documents(workspace_id=WS_A)
+        assert [d["doc_id"] for d in docs] == ["doc-a"]
+
+    async def test_uuid_string_input_returns_same_documents(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_a_id = await self._create_doc(session, "doc-a", WS_A)
+            await self._add_chunk(
+                session, doc_a_id, WS_A, "doc-a", "content a", chunk_index=0
+            )
+            await session.commit()
+
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        docs_uuid = await store_a.async_list_documents(workspace_id=WS_A)
+        docs_str = await store_a.async_list_documents(workspace_id=str(WS_A))
+        assert [d["doc_id"] for d in docs_uuid] == ["doc-a"]
+        assert [d["doc_id"] for d in docs_str] == ["doc-a"]
+
+    async def test_uuid_string_input_through_controller_path(
+        self, db_engine, clean_tables
+    ):
+        os.environ["VECTOR_STORE_TYPE"] = "postgresql"
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_doc(session, "doc-controller", WS_A)
+            await self._add_chunk(
+                session, doc_db_id, WS_A, "doc-controller", "controller content"
+            )
+            await session.commit()
+
+        resp = await list_documents_controller(workspace_id=str(WS_A))
+        doc_ids = [d.doc_id for d in resp.documents]
+        assert "doc-controller" in doc_ids
+
+    async def test_another_workspace_documents_inaccessible(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_a_id = await self._create_doc(session, "doc-a", WS_A)
+            await self._add_chunk(
+                session, doc_a_id, WS_A, "doc-a", "content a", chunk_index=0
+            )
+            doc_b_id = await self._create_doc(session, "doc-b", WS_B)
+            await self._add_chunk(
+                session, doc_b_id, WS_B, "doc-b", "content b", chunk_index=0
+            )
+            await session.commit()
+
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        docs = await store_a.async_list_documents(workspace_id=str(WS_A))
+        assert [d["doc_id"] for d in docs] == ["doc-a"]
+        assert all(d["doc_id"] != "doc-b" for d in docs)
+
+    async def test_get_document_chunks_handles_uuid_strings(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_doc(session, "doc-chunks", WS_A)
+            await self._add_chunk(
+                session, doc_db_id, WS_A, "doc-chunks", "chunk text",
+                chunk_index=0,
+            )
+            await session.commit()
+
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        chunks_uuid = await store_a.async_get_document_chunks(
+            "doc-chunks", workspace_id=WS_A
+        )
+        chunks_str = await store_a.async_get_document_chunks(
+            "doc-chunks", workspace_id=str(WS_A)
+        )
+        assert len(chunks_uuid) == 1
+        assert len(chunks_str) == 1
+        assert chunks_str[0]["text"] == "chunk text"
+
+    async def test_active_company_knowledge_document_appears(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_id = await self._create_doc(session, "doc-comp", WS_A)
+            await self._add_chunk(
+                session, doc_id, WS_A, "doc-comp", "company content", chunk_index=0
+            )
+            await session.commit()
+
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        docs = await store_a.async_list_documents(workspace_id=WS_A)
+        assert [d["doc_id"] for d in docs] == ["doc-comp"]
+
+    async def test_active_rfp_source_without_rfp_row_does_not_appear(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_id = await self._create_doc(
+                session, "doc-rfp-source", WS_A,
+                source_type="rfp",
+            )
+            await self._add_chunk(
+                session, doc_id, WS_A, "doc-rfp-source", "rfp content", chunk_index=0
+            )
+            await session.commit()
+
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        docs = await store_a.async_list_documents(workspace_id=WS_A)
+        assert docs == []
+
+    async def test_active_rfp_backed_company_document_does_not_appear(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_doc(
+                session, "doc-rfp-backed", WS_A,
+                source_type="company_knowledge",
+            )
+            await self._add_chunk(
+                session, doc_db_id, WS_A, "doc-rfp-backed",
+                "rfp backed company text", chunk_index=0
+            )
+            rfp = Rfp(
+                workspace_id=WS_A,
+                document_id=doc_db_id,
+                title="Test RFP",
+            )
+            session.add(rfp)
+            await session.commit()
+
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        docs = await store_a.async_list_documents(workspace_id=WS_A)
+        assert docs == []
+
+    async def test_trashed_company_document_does_not_appear(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_id = await self._create_doc(
+                session, "doc-trashed", WS_A,
+                lifecycle_status="trashed",
+            )
+            await self._add_chunk(
+                session, doc_id, WS_A, "doc-trashed", "trashed content", chunk_index=0
+            )
+            await session.commit()
+
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        docs = await store_a.async_list_documents(workspace_id=WS_A)
+        assert docs == []
+
+    async def test_another_workspace_document_does_not_appear(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_a_id = await self._create_doc(session, "doc-a", WS_A)
+            await self._add_chunk(
+                session, doc_a_id, WS_A, "doc-a", "content a", chunk_index=0
+            )
+            doc_b_id = await self._create_doc(session, "doc-b", WS_B)
+            await self._add_chunk(
+                session, doc_b_id, WS_B, "doc-b", "content b", chunk_index=0
+            )
+            await session.commit()
+
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        docs = await store_a.async_list_documents(workspace_id=WS_A)
+        assert [d["doc_id"] for d in docs] == ["doc-a"]
+
+    async def test_endpoint_permanent_delete_removes_document_and_chunks(
+        self, db_engine, clean_tables
+    ):
+        """Calling the controller endpoint (real service) removes the
+        document record and its chunks from the database."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-perm-delete-endpoint", WS_A,
+                lifecycle_status="trashed",
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-perm-delete-endpoint",
+                "content to be permanently deleted"
+            )
+            await session.commit()
+
+        result = await permanently_delete_document_controller(
+            "doc-perm-delete-endpoint", workspace_id=WS_A
+        )
+
+        assert result is not None
+        assert result.deleted is True
+        assert result.doc_id == "doc-perm-delete-endpoint"
+        assert result.workspace_id == str(WS_A)
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-perm-delete-endpoint",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is None
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 0
+
+
+class TestPostgresDocumentPermanentDelete:
+    """Permanent deletion operation for trashed company documents."""
+
+    async def _create_company_doc_in_db(
+        self, session, doc_id: str, workspace_id: uuid.UUID,
+        lifecycle_status: str = "active",
+        source_type: str = "company_knowledge",
+    ) -> uuid.UUID:
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type=source_type,
+            lifecycle_status=lifecycle_status,
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        return doc.id
+
+    async def _add_chunk_in_db(
+        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
+        doc_id: str, text: str, chunk_index: int = 0,
+    ) -> None:
+        chunk = DocumentChunk(
+            document_id=document_id,
+            workspace_id=workspace_id,
+            chunk_index=chunk_index,
+            text=text,
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+
+    async def test_trashed_company_document_is_permanently_deleted(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-to-delete", WS_A,
+                lifecycle_status="trashed",
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-to-delete",
+                "content to be permanently deleted"
+            )
+            await session.commit()
+
+        result = await async_permanently_delete_document("doc-to-delete", WS_A)
+        assert result is not None
+        assert result["deleted"] is True
+        assert result["doc_id"] == "doc-to-delete"
+        assert result["workspace_id"] == str(WS_A)
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-to-delete",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is None
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 0
+
+    async def test_active_document_cannot_be_permanently_deleted(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            await self._create_company_doc_in_db(
+                session, "doc-active-delete", WS_A,
+                lifecycle_status="active",
+            )
+            await session.commit()
+
+        result = await async_permanently_delete_document("doc-active-delete", WS_A)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-active-delete",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "active"
+
+    async def test_missing_document_is_handled(
+        self, db_engine, clean_tables
+    ):
+        result = await async_permanently_delete_document("does-not-exist", WS_A)
+        assert result is None
+
+    async def test_cross_workspace_deletion_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            await self._create_company_doc_in_db(
+                session, "doc-cross-ws-delete", WS_A,
+                lifecycle_status="trashed",
+            )
+            await session.commit()
+
+        result = await async_permanently_delete_document("doc-cross-ws-delete", WS_B)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-cross-ws-delete",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+    async def test_rfp_source_document_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-rfp-source-delete", WS_A,
+                lifecycle_status="trashed",
+                source_type="rfp",
+            )
+            await session.commit()
+
+        result = await async_permanently_delete_document("doc-rfp-source-delete", WS_A)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-rfp-source-delete",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+    async def test_company_knowledge_doc_with_associated_rfp_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        """A company_knowledge document backed by an Rfp row must not be
+        permanently deleted, and its lifecycle timestamps must remain unchanged."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-rfp-backed-delete", WS_A,
+                lifecycle_status="trashed",
+            )
+            rfp = Rfp(
+                workspace_id=WS_A,
+                document_id=doc_db_id,
+                title="Test RFP",
+                status="uploaded",
+            )
+            session.add(rfp)
+            await session.commit()
+
+        result = await async_permanently_delete_document("doc-rfp-backed-delete", WS_A)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-rfp-backed-delete",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+            stmt = select(Rfp).where(Rfp.document_id == doc_db_id)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row is not None
+
+    async def test_chunks_are_deleted(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-chunks-delete", WS_A,
+                lifecycle_status="trashed",
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-chunks-delete", "chunk one"
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-chunks-delete", "chunk two",
+                chunk_index=1,
+            )
+            await session.commit()
+
+        await async_permanently_delete_document("doc-chunks-delete", WS_A)
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-chunks-delete",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is None
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 0
+
+    async def test_repeated_deletion_is_handled_predictably(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            await self._create_company_doc_in_db(
+                session, "doc-repeat-delete", WS_A,
+                lifecycle_status="trashed",
+            )
+            await session.commit()
+
+        # First deletion succeeds.
+        result1 = await async_permanently_delete_document("doc-repeat-delete", WS_A)
+        assert result1 is not None
+        assert result1["deleted"] is True
+
+        # Second deletion returns None (document already gone).
+        result2 = await async_permanently_delete_document("doc-repeat-delete", WS_A)
+        assert result2 is None
+
+    async def test_missing_document_is_handled(
+        self, db_engine, clean_tables
+    ):
+        result = await async_restore_document("does-not-exist", WS_A)
+        assert result is None
+
+    async def test_cross_workspace_restore_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            await self._create_company_doc_in_db(
+                session, "doc-cross-ws-restore", WS_A,
+                lifecycle_status="trashed",
+            )
+            await session.commit()
+
+        result = await async_restore_document("doc-cross-ws-restore", WS_B)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-cross-ws-restore",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+    async def test_rfp_source_document_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-rfp-source-restore", WS_A,
+                lifecycle_status="trashed",
+                source_type="rfp",
+            )
+            await session.commit()
+
+        result = await async_restore_document("doc-rfp-source-restore", WS_A)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-rfp-source-restore",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+    async def test_rfp_backed_document_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-rfp-backed-restore", WS_A,
+                lifecycle_status="trashed",
+            )
+            rfp = Rfp(
+                workspace_id=WS_A,
+                document_id=doc_db_id,
+                title="Test RFP",
+                status="uploaded",
+            )
+            session.add(rfp)
+            await session.commit()
+
+        result = await async_restore_document("doc-rfp-backed-restore", WS_A)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-rfp-backed-restore",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+    async def test_already_active_document_is_idempotent(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-already-active", WS_A,
+                lifecycle_status="active",
+            )
+            await session.commit()
+
+        result = await async_restore_document("doc-already-active", WS_A)
+        assert result is not None
+        assert result["restored"] is False
+        assert result["lifecycle_status"] == "active"
+        assert result["trashed_at"] is None
+        assert result["retention_expires_at"] is None
+
+    async def test_permanently_deleted_document_cannot_be_restored(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        permanently_deleted_at = datetime.now(timezone.utc)
+
+        async with factory() as session:
+            doc = Document(
+                workspace_id=WS_A,
+                doc_id="doc-permanently-deleted",
+                source_type="company_knowledge",
+                lifecycle_status="trashed",
+                trashed_at=permanently_deleted_at,
+                retention_expires_at=permanently_deleted_at + timedelta(days=30),
+                permanently_deleted_at=permanently_deleted_at,
+            )
+            session.add(doc)
+            await session.commit()
+
+        result = await async_restore_document(
+            "doc-permanently-deleted", WS_A
+        )
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-permanently-deleted",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+            assert doc.permanently_deleted_at == permanently_deleted_at
+
+    async def test_transaction_committed(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            await self._create_company_doc_in_db(
+                session, "doc-restore-commit", WS_A,
+                lifecycle_status="trashed",
+            )
+            await session.commit()
+
+        await async_restore_document("doc-restore-commit", WS_A)
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-restore-commit",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "active"
+
+    async def test_active_document_with_permanently_deleted_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        """An active document with permanently_deleted_at populated must not
+        be restored or modified (inconsistent lifecycle state)."""
+        factory = get_async_session_factory()
+        permanently_deleted_at = datetime.now(timezone.utc)
+
+        async with factory() as session:
+            doc = Document(
+                workspace_id=WS_A,
+                doc_id="doc-active-permanently-deleted",
+                source_type="company_knowledge",
+                lifecycle_status="active",
+                trashed_at=None,
+                retention_expires_at=None,
+                permanently_deleted_at=permanently_deleted_at,
+            )
+            session.add(doc)
+            await session.commit()
+
+        result = await async_restore_document(
+            "doc-active-permanently-deleted", WS_A
+        )
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-active-permanently-deleted",
+            )
+        doc = (await session.execute(stmt)).scalar_one_or_none()
+        assert doc is not None
+        assert doc.lifecycle_status == "active"
+        assert doc.permanently_deleted_at == permanently_deleted_at
+
+    async def test_endpoint_restore_preserves_document_and_chunks(
+        self, db_engine, clean_tables
+    ):
+        """Calling the controller endpoint (real service) preserves the
+        document record and its chunks after a successful restore."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id = await self._create_company_doc_in_db(
+                session, "doc-restore-endpoint", WS_A,
+                lifecycle_status="trashed",
+            )
+            await self._add_chunk_in_db(
+                session, doc_db_id, WS_A, "doc-restore-endpoint",
+                "preserved after restore"
+            )
+            await session.commit()
+
+        result = await restore_document_controller(
+            "doc-restore-endpoint", workspace_id=WS_A
+        )
+
+        assert result is not None
+        assert result.restored is True
+        assert result.lifecycle_status == "active"
+        assert result.trashed_at is None
+        assert result.retention_expires_at is None
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-restore-endpoint",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "active"
+            assert doc.trashed_at is None
+            assert doc.retention_expires_at is None
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 1
+            assert chunks[0].text == "preserved after restore"

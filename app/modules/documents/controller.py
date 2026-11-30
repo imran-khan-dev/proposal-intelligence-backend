@@ -13,6 +13,9 @@ from app.modules.documents.schema import (
     ChunkListResponse,
     DocumentIngestResponse,
     DocumentListResponse,
+    DocumentPermanentDeleteResponse,
+    DocumentRestoreResponse,
+    DocumentTrashResponse,
 )
 from app.modules.documents.service import (
     SUPPORTED_EXTENSIONS,
@@ -20,6 +23,9 @@ from app.modules.documents.service import (
     async_get_document_chunks,
     async_ingest_document_from_text,
     async_list_documents,
+    async_permanently_delete_document,
+    async_restore_document,
+    async_trash_document,
     derive_doc_id,
     read_text_content,
 )
@@ -272,3 +278,103 @@ async def get_document_chunks_controller(
         ) from exc
 
     return ChunkListResponse(doc_id=doc_id, chunks=chunks)
+
+
+async def trash_document_controller(
+    doc_id: str, workspace_id: Optional[str] = None
+) -> DocumentTrashResponse:
+    """Trash an active company document in the resolved workspace."""
+    ws_uuid = _resolve_workspace_id(workspace_id)
+
+    try:
+        result = await async_trash_document(doc_id, ws_uuid)
+    except Exception as exc:
+        logger.exception("Unexpected error trashing document")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to trash document: {exc}",
+        ) from exc
+
+    if result is None:
+        # Document not found or ineligible (wrong workspace, RFP-backed,
+        # or not company_knowledge). Return 404 without leaking which
+        # condition applied.
+        raise HTTPException(
+            status_code=404,
+            detail=f"Document '{doc_id}' not found",
+        )
+
+    return DocumentTrashResponse(
+        doc_id=result["doc_id"],
+        trashed=result["trashed"],
+        lifecycle_status=result["lifecycle_status"],
+        trashed_at=result["trashed_at"],
+        retention_expires_at=result["retention_expires_at"],
+        workspace_id=result["workspace_id"],
+    )
+
+
+async def restore_document_controller(
+    doc_id: str, workspace_id: Optional[str] = None
+) -> DocumentRestoreResponse:
+    """Restore a trashed company document in the resolved workspace."""
+    ws_uuid = _resolve_workspace_id(workspace_id)
+
+    try:
+        result = await async_restore_document(doc_id, ws_uuid)
+    except Exception as exc:
+        logger.exception("Unexpected error restoring document")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to restore document: {exc}",
+        ) from exc
+
+    if result is None:
+        # Document not found or ineligible (wrong workspace, RFP-backed,
+        # permanently deleted, or not company_knowledge). Return 404 without
+        # leaking which condition applied.
+        raise HTTPException(
+            status_code=404,
+            detail=f"Document '{doc_id}' not found",
+        )
+
+    return DocumentRestoreResponse(
+        doc_id=result["doc_id"],
+        restored=result["restored"],
+        lifecycle_status=result["lifecycle_status"],
+        trashed_at=result["trashed_at"],
+        retention_expires_at=result["retention_expires_at"],
+        permanently_deleted_at=result["permanently_deleted_at"],
+        workspace_id=result["workspace_id"],
+    )
+
+
+async def permanently_delete_document_controller(
+    doc_id: str, workspace_id: Optional[str] = None
+) -> DocumentPermanentDeleteResponse:
+    """Permanently delete a trashed company document in the resolved workspace."""
+    ws_uuid = _resolve_workspace_id(workspace_id)
+
+    try:
+        result = await async_permanently_delete_document(doc_id, ws_uuid)
+    except Exception as exc:
+        logger.exception("Unexpected error permanently deleting document")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to permanently delete document: {exc}",
+        ) from exc
+
+    if result is None:
+        # Document not found or ineligible (wrong workspace, not trashed,
+        # not company_knowledge, or RFP-backed). Return 404 without leaking
+        # which condition applied.
+        raise HTTPException(
+            status_code=404,
+            detail=f"Document '{doc_id}' not found",
+        )
+
+    return DocumentPermanentDeleteResponse(
+        doc_id=result["doc_id"],
+        deleted=result["deleted"],
+        workspace_id=result["workspace_id"],
+    )
