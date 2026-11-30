@@ -8,10 +8,17 @@ Supported extensions: ``.pdf``, ``.txt``, ``.md``.
 
 from __future__ import annotations
 
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
+from sqlalchemy import select
+
 from app.ai.embeddings import EmbeddingProvider
+from app.core.database import get_async_session_factory
+from app.models.document import Document
+from app.models.rfp import Rfp
 from app.rag.ingest import (
     TextChunk,
     async_ingest_document,
@@ -305,3 +312,244 @@ async def async_get_document_chunks(
     raise NotImplementedError(
         f"Store {type(store).__name__} does not support async_get_document_chunks()."
     )
+
+
+# ---------------------------------------------------------------------------
+# Document lifecycle operations
+# ---------------------------------------------------------------------------
+
+
+async def async_trash_document(
+    doc_id: str,
+    workspace_id: uuid.UUID,
+) -> Optional[dict]:
+    """Trash an active company document.
+
+    Sets ``lifecycle_status`` to ``"trashed"``, records ``trashed_at`` as the
+    current UTC time, and sets ``retention_expires_at`` to 30 days after
+    ``trashed_at``.  The document record and its chunks are preserved.
+
+    Only active ``company_knowledge`` documents can be trashed through this
+    operation.  RFP-backed documents, documents belonging to another
+    workspace, and already-trashed documents are not modified.
+
+    Args:
+        doc_id: Document ID to trash.
+        workspace_id: Workspace UUID the document belongs to.
+
+    Returns:
+        A dict with document lifecycle info when the document exists, or
+        ``None`` when no document matches ``doc_id`` in ``workspace_id``.
+        The dict includes a ``trashed`` key: ``True`` when the document was
+        newly trashed, ``False`` when it was already trashed (retention
+        period is not reset).
+    """
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = select(Document).where(
+            Document.workspace_id == workspace_id,
+            Document.doc_id == doc_id,
+        )
+        result = await session.execute(stmt)
+        document = result.scalar_one_or_none()
+
+        if document is None:
+            return None
+
+        # Only company_knowledge documents can be trashed via this operation.
+        if document.source_type != "company_knowledge":
+            return None
+
+        # Reject documents associated with an Rfp, regardless of source_type.
+        rfp_stmt = select(Rfp.document_id).where(
+            Rfp.document_id == document.id,
+            Rfp.document_id.is_not(None),
+        )
+        rfp_result = await session.execute(rfp_stmt)
+        if rfp_result.scalar_one_or_none() is not None:
+            return None
+
+        now = datetime.now(timezone.utc)
+
+        if document.lifecycle_status == "trashed":
+            # Already trashed: do not reset the retention period.
+            await session.refresh(document)
+            return {
+                "doc_id": document.doc_id,
+                "trashed": False,
+                "lifecycle_status": document.lifecycle_status,
+                "trashed_at": document.trashed_at,
+                "retention_expires_at": document.retention_expires_at,
+                "workspace_id": str(document.workspace_id),
+            }
+
+        document.lifecycle_status = "trashed"
+        document.trashed_at = now
+        document.retention_expires_at = now + timedelta(days=30)
+
+        await session.commit()
+        await session.refresh(document)
+
+        return {
+            "doc_id": document.doc_id,
+            "trashed": True,
+            "lifecycle_status": document.lifecycle_status,
+            "trashed_at": document.trashed_at,
+            "retention_expires_at": document.retention_expires_at,
+            "workspace_id": str(document.workspace_id),
+        }
+
+
+async def async_restore_document(
+    doc_id: str,
+    workspace_id: uuid.UUID,
+) -> Optional[dict]:
+    """Restore a trashed company document to active.
+
+    Sets ``lifecycle_status`` to ``"active"`` and clears ``trashed_at`` and
+    ``retention_expires_at``.  ``permanently_deleted_at`` is preserved as-is;
+    a permanently deleted document cannot be restored.  The document record,
+    its chunks, and its stored file are preserved.
+
+    Only trashed ``company_knowledge`` documents that are not associated with
+    an ``Rfp`` and belong to the requested workspace can be restored.
+
+    Args:
+        doc_id: Document ID to restore.
+        workspace_id: Workspace UUID the document belongs to.
+
+    Returns:
+        A dict with document lifecycle info when the document exists, or
+        ``None`` when no document matches ``doc_id`` in ``workspace_id``.
+        The dict includes a ``restored`` key: ``True`` when the document was
+        newly restored, ``False`` when it was already active (no unrelated
+        fields changed).
+    """
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = select(Document).where(
+            Document.workspace_id == workspace_id,
+            Document.doc_id == doc_id,
+        )
+        result = await session.execute(stmt)
+        document = result.scalar_one_or_none()
+
+        if document is None:
+            return None
+
+        # Only company_knowledge documents can be restored via this operation.
+        if document.source_type != "company_knowledge":
+            return None
+
+        # Reject documents associated with an Rfp, regardless of source_type.
+        rfp_stmt = select(Rfp.document_id).where(
+            Rfp.document_id == document.id,
+            Rfp.document_id.is_not(None),
+        )
+        rfp_result = await session.execute(rfp_stmt)
+        if rfp_result.scalar_one_or_none() is not None:
+            return None
+
+        # Permanently deleted documents cannot be restored.
+        if document.permanently_deleted_at is not None:
+            return None
+
+        if document.lifecycle_status == "active":
+            # Already active: idempotent, no unrelated fields changed.
+            await session.refresh(document)
+            return {
+                "doc_id": document.doc_id,
+                "restored": False,
+                "lifecycle_status": document.lifecycle_status,
+                "trashed_at": document.trashed_at,
+                "retention_expires_at": document.retention_expires_at,
+                "permanently_deleted_at": document.permanently_deleted_at,
+                "workspace_id": str(document.workspace_id),
+            }
+
+        document.lifecycle_status = "active"
+        document.trashed_at = None
+        document.retention_expires_at = None
+
+        await session.commit()
+        await session.refresh(document)
+
+        return {
+            "doc_id": document.doc_id,
+            "restored": True,
+            "lifecycle_status": document.lifecycle_status,
+            "trashed_at": document.trashed_at,
+            "retention_expires_at": document.retention_expires_at,
+            "permanently_deleted_at": document.permanently_deleted_at,
+            "workspace_id": str(document.workspace_id),
+        }
+
+
+async def async_permanently_delete_document(
+    doc_id: str,
+    workspace_id: uuid.UUID,
+) -> Optional[dict]:
+    """Permanently delete a trashed company document.
+
+    Removes the document record and its associated chunks.  The document must
+    be in ``trashed`` lifecycle status and must not be associated with an
+    ``Rfp``.  The document's workspace must match ``workspace_id``.
+
+    There is no persistent file-storage abstraction in this codebase: uploaded
+    files are read into memory, processed into chunks and embeddings, and
+    stored in the vector store; original file bytes are not persisted to disk.
+    Temp files created during PDF extraction are cleaned up during ingestion.
+    Consequently, no physical file deletion is part of this operation.
+
+    Database deletion is performed within a single async session.  Chunks are
+    removed via the ORM cascade (``cascade="all, delete-orphan"``) and the
+    database-level ``ondelete="CASCADE"`` foreign key on
+    ``document_chunks.document_id``.  If the commit fails, the session is
+    rolled back, preventing partial deletion.
+
+    Args:
+        doc_id: Document ID to permanently delete.
+        workspace_id: Workspace UUID the document belongs to.
+
+    Returns:
+        A dict with ``doc_id`` and ``deleted=True`` when the document was
+        successfully deleted, or ``None`` when the document is missing or
+        ineligible (wrong workspace, not trashed, not company_knowledge, or
+        RFP-backed).
+    """
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = select(Document).where(
+            Document.workspace_id == workspace_id,
+            Document.doc_id == doc_id,
+        )
+        result = await session.execute(stmt)
+        document = result.scalar_one_or_none()
+
+        if document is None:
+            return None
+
+        # Only trashed company_knowledge documents can be permanently deleted.
+        if document.lifecycle_status != "trashed":
+            return None
+
+        if document.source_type != "company_knowledge":
+            return None
+
+        # Reject documents associated with an Rfp, regardless of source_type.
+        rfp_stmt = select(Rfp.document_id).where(
+            Rfp.document_id == document.id,
+            Rfp.document_id.is_not(None),
+        )
+        rfp_result = await session.execute(rfp_stmt)
+        if rfp_result.scalar_one_or_none() is not None:
+            return None
+
+        await session.delete(document)
+        await session.commit()
+
+        return {
+            "doc_id": doc_id,
+            "deleted": True,
+            "workspace_id": str(workspace_id),
+        }

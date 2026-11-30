@@ -12,6 +12,7 @@ from app.core.database import get_async_session_factory, is_database_initialized
 from app.core.workspace import resolve_workspace_id
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
+from app.models.rfp import Rfp
 from app.rag.store import SearchResult, VectorRecord, VectorStore
 
 
@@ -233,7 +234,16 @@ class PostgreSQLVectorStore(VectorStore):
                     ).label("similarity"),
                 )
                 .join(Document, DocumentChunk.document_id == Document.id)
-                .where(Document.workspace_id == self._workspace_id)
+                .where(
+                    Document.workspace_id == self._workspace_id,
+                    Document.lifecycle_status == "active",
+                    Document.source_type == "company_knowledge",
+                    ~Document.id.in_(
+                        select(Rfp.document_id).where(
+                            Rfp.document_id.is_not(None)
+                        )
+                    ),
+                )
             )
             if source_type is not None:
                 stmt = stmt.where(Document.source_type == source_type)
@@ -355,17 +365,23 @@ class PostgreSQLVectorStore(VectorStore):
         """List ingested documents in this workspace."""
         target_workspace = self._workspace_id
         if workspace_id is not None:
-            target_workspace = (
-                uuid.uuid5(uuid.NAMESPACE_DNS, str(workspace_id))
-                if not isinstance(workspace_id, uuid.UUID)
-                else workspace_id
-            )
+            if isinstance(workspace_id, uuid.UUID):
+                target_workspace = workspace_id
+            else:
+                target_workspace = uuid.UUID(workspace_id)
 
         async with self._session_factory() as session:
             stmt = (
                 select(DocumentChunk)
                 .join(Document, DocumentChunk.document_id == Document.id)
-                .where(Document.workspace_id == target_workspace)
+                .where(
+                    Document.workspace_id == target_workspace,
+                    Document.lifecycle_status == "active",
+                    Document.source_type == "company_knowledge",
+                    ~Document.id.in_(
+                        select(Rfp.document_id).where(Rfp.document_id.is_not(None))
+                    ),
+                )
                 .order_by(DocumentChunk.chunk_index)
             )
             result = await session.execute(stmt)
@@ -389,11 +405,10 @@ class PostgreSQLVectorStore(VectorStore):
         """Get all chunks for a document with their source references."""
         target_workspace = self._workspace_id
         if workspace_id is not None:
-            target_workspace = (
-                uuid.uuid5(uuid.NAMESPACE_DNS, str(workspace_id))
-                if not isinstance(workspace_id, uuid.UUID)
-                else workspace_id
-            )
+            if isinstance(workspace_id, uuid.UUID):
+                target_workspace = workspace_id
+            else:
+                target_workspace = uuid.UUID(workspace_id)
 
         async with self._session_factory() as session:
             stmt = (
@@ -402,6 +417,13 @@ class PostgreSQLVectorStore(VectorStore):
                 .where(
                     Document.workspace_id == target_workspace,
                     Document.doc_id == doc_id,
+                    Document.lifecycle_status == "active",
+                    Document.source_type == "company_knowledge",
+                    ~Document.id.in_(
+                        select(Rfp.document_id).where(
+                            Rfp.document_id.is_not(None)
+                        )
+                    ),
                 )
                 .order_by(DocumentChunk.chunk_index)
             )

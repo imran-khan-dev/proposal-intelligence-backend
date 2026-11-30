@@ -23,6 +23,9 @@ from app.modules.documents.controller import (
     get_document_controller,
     ingest_document_controller,
     list_documents_controller,
+    permanently_delete_document_controller,
+    restore_document_controller,
+    trash_document_controller,
 )
 
 
@@ -229,3 +232,288 @@ class TestGetDocumentChunksController:
         assert len(resp.chunks) == 1
         assert resp.chunks[0].chunk_id == "doc-a_chunk_0"
         assert resp.chunks[0].page_number == 1
+
+
+class TestTrashDocumentController:
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_trash_success(self):
+        expected = {
+            "doc_id": "doc-a",
+            "trashed": True,
+            "lifecycle_status": "trashed",
+            "trashed_at": "2026-01-01T00:00:00+00:00",
+            "retention_expires_at": "2026-01-31T00:00:00+00:00",
+            "workspace_id": TEST_WS_STR,
+        }
+        with patch(
+            "app.modules.documents.controller.async_trash_document",
+            new=AsyncMock(return_value=expected),
+        ):
+            resp = self._run(
+                trash_document_controller("doc-a", workspace_id=TEST_WS_STR)
+            )
+
+        assert resp.doc_id == "doc-a"
+        assert resp.trashed is True
+        assert resp.lifecycle_status == "trashed"
+        assert resp.workspace_id == TEST_WS_STR
+
+    def test_trash_not_found(self):
+        with patch(
+            "app.modules.documents.controller.async_trash_document",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(trash_document_controller("missing", workspace_id=TEST_WS_STR))
+        assert exc_info.value.status_code == 404
+
+    def test_trash_rfp_backed_company_document(self):
+        # A company_knowledge document backed by an Rfp row causes the service
+        # to return None (ineligible). The endpoint returns 404 without
+        # exposing *why* the document was rejected.
+        with patch(
+            "app.modules.documents.controller.async_trash_document",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(trash_document_controller("doc-a", workspace_id=TEST_WS_STR))
+        assert exc_info.value.status_code == 404
+        detail = str(exc_info.value.detail).lower()
+        assert "rfp" not in detail
+        assert "ineligible" not in detail
+        assert "not eligible" not in detail
+
+    def test_trash_cross_workspace(self):
+        # Service returns None for wrong workspace (ineligible), same as not found.
+        with patch(
+            "app.modules.documents.controller.async_trash_document",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(trash_document_controller("doc-a", workspace_id=TEST_WS_B_STR))
+        assert exc_info.value.status_code == 404
+
+    def test_trash_already_trashed(self):
+        expected = {
+            "doc_id": "doc-a",
+            "trashed": False,
+            "lifecycle_status": "trashed",
+            "trashed_at": "2026-01-01T00:00:00+00:00",
+            "retention_expires_at": "2026-01-31T00:00:00+00:00",
+            "workspace_id": TEST_WS_STR,
+        }
+        with patch(
+            "app.modules.documents.controller.async_trash_document",
+            new=AsyncMock(return_value=expected),
+        ):
+            resp = self._run(
+                trash_document_controller("doc-a", workspace_id=TEST_WS_STR)
+            )
+
+        assert resp.doc_id == "doc-a"
+        assert resp.trashed is False
+        assert resp.lifecycle_status == "trashed"
+
+    def test_trash_service_error(self):
+        with patch(
+            "app.modules.documents.controller.async_trash_document",
+            new=AsyncMock(side_effect=RuntimeError("db down")),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(trash_document_controller("doc-a", workspace_id=TEST_WS_STR))
+        assert exc_info.value.status_code == 500
+
+
+class TestRestoreDocumentController:
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_restore_success(self):
+        expected = {
+            "doc_id": "doc-a",
+            "restored": True,
+            "lifecycle_status": "active",
+            "trashed_at": None,
+            "retention_expires_at": None,
+            "permanently_deleted_at": None,
+            "workspace_id": TEST_WS_STR,
+        }
+        with patch(
+            "app.modules.documents.controller.async_restore_document",
+            new=AsyncMock(return_value=expected),
+        ):
+            resp = self._run(
+                restore_document_controller("doc-a", workspace_id=TEST_WS_STR)
+            )
+
+        assert resp.doc_id == "doc-a"
+        assert resp.restored is True
+        assert resp.lifecycle_status == "active"
+        assert resp.workspace_id == TEST_WS_STR
+
+    def test_restore_already_active(self):
+        expected = {
+            "doc_id": "doc-a",
+            "restored": False,
+            "lifecycle_status": "active",
+            "trashed_at": None,
+            "retention_expires_at": None,
+            "permanently_deleted_at": None,
+            "workspace_id": TEST_WS_STR,
+        }
+        with patch(
+            "app.modules.documents.controller.async_restore_document",
+            new=AsyncMock(return_value=expected),
+        ):
+            resp = self._run(
+                restore_document_controller("doc-a", workspace_id=TEST_WS_STR)
+            )
+
+        assert resp.doc_id == "doc-a"
+        assert resp.restored is False
+        assert resp.lifecycle_status == "active"
+
+    def test_restore_not_found(self):
+        with patch(
+            "app.modules.documents.controller.async_restore_document",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(
+                    restore_document_controller("missing", workspace_id=TEST_WS_STR)
+                )
+        assert exc_info.value.status_code == 404
+
+    def test_restore_cross_workspace(self):
+        with patch(
+            "app.modules.documents.controller.async_restore_document",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(
+                    restore_document_controller(
+                        "doc-a", workspace_id=TEST_WS_B_STR
+                    )
+                )
+        assert exc_info.value.status_code == 404
+
+    def test_restore_rfp_backed_company_document(self):
+        with patch(
+            "app.modules.documents.controller.async_restore_document",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(
+                    restore_document_controller(
+                        "doc-a", workspace_id=TEST_WS_STR
+                    )
+                )
+        assert exc_info.value.status_code == 404
+        detail = str(exc_info.value.detail).lower()
+        assert "rfp" not in detail
+        assert "ineligible" not in detail
+
+    def test_restore_permanently_deleted_document(self):
+        with patch(
+            "app.modules.documents.controller.async_restore_document",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(
+                    restore_document_controller(
+                        "doc-permanently-deleted", workspace_id=TEST_WS_STR
+                    )
+                )
+        assert exc_info.value.status_code == 404
+
+    def test_restore_service_error(self):
+        with patch(
+            "app.modules.documents.controller.async_restore_document",
+            new=AsyncMock(side_effect=RuntimeError("db down")),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(
+                    restore_document_controller("doc-a", workspace_id=TEST_WS_STR)
+                )
+        assert exc_info.value.status_code == 500
+
+
+class TestPermanentlyDeleteDocumentController:
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_permanent_delete_success(self):
+        expected = {
+            "doc_id": "doc-a",
+            "deleted": True,
+            "workspace_id": TEST_WS_STR,
+        }
+        with patch(
+            "app.modules.documents.controller.async_permanently_delete_document",
+            new=AsyncMock(return_value=expected),
+        ):
+            resp = self._run(
+                permanently_delete_document_controller(
+                    "doc-a", workspace_id=TEST_WS_STR
+                )
+            )
+
+        assert resp.doc_id == "doc-a"
+        assert resp.deleted is True
+        assert resp.workspace_id == TEST_WS_STR
+
+    def test_permanent_delete_not_found(self):
+        with patch(
+            "app.modules.documents.controller.async_permanently_delete_document",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(
+                    permanently_delete_document_controller(
+                        "missing", workspace_id=TEST_WS_STR
+                    )
+                )
+        assert exc_info.value.status_code == 404
+
+    def test_permanent_delete_cross_workspace(self):
+        with patch(
+            "app.modules.documents.controller.async_permanently_delete_document",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(
+                    permanently_delete_document_controller(
+                        "doc-a", workspace_id=TEST_WS_B_STR
+                    )
+                )
+        assert exc_info.value.status_code == 404
+
+    def test_permanent_delete_rfp_backed_document(self):
+        with patch(
+            "app.modules.documents.controller.async_permanently_delete_document",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(
+                    permanently_delete_document_controller(
+                        "doc-a", workspace_id=TEST_WS_STR
+                    )
+                )
+        assert exc_info.value.status_code == 404
+        detail = str(exc_info.value.detail).lower()
+        assert "rfp" not in detail
+
+    def test_permanent_delete_service_error(self):
+        with patch(
+            "app.modules.documents.controller.async_permanently_delete_document",
+            new=AsyncMock(side_effect=RuntimeError("db down")),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                self._run(
+                    permanently_delete_document_controller(
+                        "doc-a", workspace_id=TEST_WS_STR
+                    )
+                )
+        assert exc_info.value.status_code == 500
