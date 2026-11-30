@@ -41,5 +41,6 @@ class Rfp(Base):
 
     document: Mapped[Optional["Document"]] = relationship("Document", back_populates="rfp", lazy="selectin")
 
-    def __repr__(self) -> str:
-        return f"<Rfp(id={self.id}, title={self.title})>"
+    def sync_document_lifecycle(self, status: str) -> None:
+        if self.document is not None:
+            self.document.lifecycle_status = status
