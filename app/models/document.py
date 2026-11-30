@@ -14,6 +14,7 @@ from app.models.base import Base
 
 if TYPE_CHECKING:
     from app.models.document_chunk import DocumentChunk
+    from app.models.rfp import Rfp
 
 
 class Document(Base):
@@ -67,6 +68,11 @@ class Document(Base):
         back_populates="document",
         cascade="all, delete-orphan",
         lazy="selectin",
+    )
+    rfp: Mapped[Optional["Rfp"]] = relationship(
+        "Rfp",
+        back_populates="document",
+        uselist=False,
     )
 
     def __repr__(self) -> str:

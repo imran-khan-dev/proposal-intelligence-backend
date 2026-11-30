@@ -1,6 +1,8 @@
 """Models package for Proposal Intelligence."""
 
 from app.models.base import Base
+from app.models.rfp import Rfp
+from app.models.evaluation_run import EvaluationRun
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.extraction_run import ExtractionRun
@@ -17,6 +19,8 @@ __all__ = [
     "DocumentChunk",
     "ExtractionRun",
     "Requirement",
+    "Rfp",
+    "EvaluationRun",
     "EvidenceRetrievalRun",
     "EvidenceRecord",
     "DraftGenerationRun",
