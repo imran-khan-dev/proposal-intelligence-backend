@@ -23,6 +23,7 @@ from app.modules.rfp_analyze.service import (
     async_trash_rfp,
     async_upload_rfp,
     analyze_rfp,
+    async_analyze_rfp_by_id,
 )
 
 ALLOWED_CONTENT_TYPES = {"application/pdf"}
@@ -87,6 +88,49 @@ async def analyze_rfp_controller(file: UploadFile) -> RFPAnalysis:
 
         if temp_path and os.path.exists(temp_path):
             os.unlink(temp_path)
+
+
+async def analyze_rfp_by_id_controller(
+    rfp_id: str, workspace_id: Optional[str] = None
+) -> RFPAnalysis:
+    """Analyze an existing RFP by ID using its backing Document.
+
+    The workspace is resolved server-side; clients cannot select a workspace.
+    """
+    ws_uuid = _resolve_workspace_id(workspace_id)
+
+    try:
+        rfp_uuid = uuid.UUID(rfp_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(
+            status_code=404,
+            detail=f"RFP '{rfp_id}' not found",
+        ) from None
+
+    try:
+        result = await async_analyze_rfp_by_id(rfp_uuid, ws_uuid)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        from app.ai.error_handling import handle_ai_exception
+
+        raise handle_ai_exception(exc)
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"RFP '{rfp_id}' not found",
+        )
+
+    return result
 
 
 async def upload_rfp_controller(

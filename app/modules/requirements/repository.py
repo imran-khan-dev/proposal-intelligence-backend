@@ -35,7 +35,10 @@ class RequirementRepository(ABC):
 
     @abstractmethod
     async def create_run(
-        self, workspace_id: uuid.UUID, doc_id: str
+        self,
+        workspace_id: uuid.UUID,
+        doc_id: str,
+        rfp_id: Optional[uuid.UUID] = None,
     ) -> ExtractionRunRecord:
         """Create a pending run and return its record."""
         ...
@@ -48,6 +51,7 @@ class RequirementRepository(ABC):
         doc_id: str,
         requirements: List[ExtractedRequirement],
         document_id: Optional[uuid.UUID] = None,
+        rfp_id: Optional[uuid.UUID] = None,
     ) -> None:
         """Persist requirements for a run (replacing any prior rows)."""
         ...
@@ -95,6 +99,7 @@ def _run_to_record(run: ExtractionRun) -> ExtractionRunRecord:
     return ExtractionRunRecord(
         run_id=str(run.id),
         doc_id=run.doc_id,
+        rfp_id=str(run.rfp_id) if run.rfp_id is not None else None,
         status=run.status,
         requirement_count=run.requirement_count,
         errors=list(run.errors or []),
@@ -138,7 +143,10 @@ class PostgresRequirementRepository(RequirementRepository):
         return document.id if document is not None else None
 
     async def create_run(
-        self, workspace_id: uuid.UUID, doc_id: str
+        self,
+        workspace_id: uuid.UUID,
+        doc_id: str,
+        rfp_id: Optional[uuid.UUID] = None,
     ) -> ExtractionRunRecord:
         async with self._session_factory() as session:
             document_id = await self._resolve_document_id(
@@ -146,6 +154,7 @@ class PostgresRequirementRepository(RequirementRepository):
             )
             run = ExtractionRun(
                 workspace_id=workspace_id,
+                rfp_id=rfp_id,
                 document_id=document_id,
                 doc_id=doc_id,
                 status="running",
@@ -164,6 +173,7 @@ class PostgresRequirementRepository(RequirementRepository):
         doc_id: str,
         requirements: List[ExtractedRequirement],
         document_id: Optional[uuid.UUID] = None,
+        rfp_id: Optional[uuid.UUID] = None,
     ) -> None:
         run_uuid = uuid.UUID(run_id)
         async with self._session_factory() as session:
@@ -181,6 +191,7 @@ class PostgresRequirementRepository(RequirementRepository):
                 session.add(
                     Requirement(
                         workspace_id=workspace_id,
+                        rfp_id=rfp_id,
                         document_id=document_id,
                         run_id=run_uuid,
                         requirement_key=req.requirement_key,
@@ -313,21 +324,27 @@ class InMemoryRequirementRepository(RequirementRepository):
         self._runs: dict[str, ExtractionRunRecord] = {}
         self._run_order: List[str] = []
         self._run_workspaces: dict[str, uuid.UUID] = {}
+        self._run_rfp_ids: dict[str, Optional[uuid.UUID]] = {}
         self._requirements: dict[str, List[RequirementRecord]] = {}
 
     async def create_run(
-        self, workspace_id: uuid.UUID, doc_id: str
+        self,
+        workspace_id: uuid.UUID,
+        doc_id: str,
+        rfp_id: Optional[uuid.UUID] = None,
     ) -> ExtractionRunRecord:
         run_id = str(uuid.uuid4())
         record = ExtractionRunRecord(
             run_id=run_id,
             doc_id=doc_id,
+            rfp_id=str(rfp_id) if rfp_id is not None else None,
             status="running",
             requirement_count=0,
             errors=[],
         )
         self._runs[run_id] = record
         self._run_workspaces[run_id] = workspace_id
+        self._run_rfp_ids[run_id] = rfp_id
         self._run_order.append(run_id)
         return record
 
@@ -338,6 +355,7 @@ class InMemoryRequirementRepository(RequirementRepository):
         doc_id: str,
         requirements: List[ExtractedRequirement],
         document_id: Optional[uuid.UUID] = None,
+        rfp_id: Optional[uuid.UUID] = None,
     ) -> None:
         self._requirements[run_id] = [
             RequirementRecord(

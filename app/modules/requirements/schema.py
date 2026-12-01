@@ -105,6 +105,7 @@ class ExtractionRunRecord(BaseModel):
 
     run_id: str
     doc_id: str
+    rfp_id: Optional[str] = None
     status: str
     requirement_count: int
     errors: List[str] = Field(default_factory=list)

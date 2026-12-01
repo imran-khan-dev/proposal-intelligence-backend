@@ -4,6 +4,7 @@ from fastapi import APIRouter, File, UploadFile
 
 from app.core.workspace import resolve_workspace_id
 from app.modules.rfp_analyze.controller import (
+    analyze_rfp_by_id_controller,
     analyze_rfp_controller,
     get_rfp_controller,
     list_rfps_controller,
@@ -63,6 +64,19 @@ async def analyze_rfp_route(
 ) -> RFPAnalysis:
     """Analyze an uploaded RFP PDF and return structured results."""
     return await analyze_rfp_controller(file)
+
+
+@router.post("/{rfp_id}/analyze", response_model=RFPAnalysis)
+async def analyze_rfp_by_id_route(
+    rfp_id: str,
+    workspace_id: Optional[str] = None,
+) -> RFPAnalysis:
+    """Analyze an existing RFP by ID using its backing Document.
+
+    The workspace is resolved server-side; clients cannot select a workspace.
+    """
+    workspace_id = resolve_workspace_id()
+    return await analyze_rfp_by_id_controller(rfp_id, workspace_id=workspace_id)
 
 
 @router.delete("/{rfp_id}", response_model=RfpTrashResponse)

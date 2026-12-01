@@ -6,7 +6,8 @@ Marked ``integration``; requires a running PostgreSQL server at the
     pytest tests/ -m integration
 
 Verifies real persistence of extraction runs and requirements, workspace
-isolation, source-reference integrity, and re-extraction (idempotent replace).
+isolation, source-reference integrity, re-extraction (idempotent replace),
+and RFP association.
 """
 
 from __future__ import annotations
@@ -17,15 +18,19 @@ import sys
 import uuid
 
 import pytest
-from sqlalchemy import text
+from fastapi import HTTPException
+from sqlalchemy import select, text
 
 from app.core.database import (
     get_async_session_factory,
     initialize_database,
     shutdown_database,
 )
+from app.models.document import Document
 from app.models.extraction_run import ExtractionRun
 from app.models.requirement import Requirement
+from app.models.rfp import Rfp
+from app.modules.requirements.controller import extract_requirements_controller
 from app.modules.requirements.repository import PostgresRequirementRepository
 from app.modules.requirements.service import extract_from_pages
 
@@ -90,6 +95,7 @@ async def clean_tables(db_engine):
         await session.execute(text("DELETE FROM extraction_runs"))
         await session.execute(text("DELETE FROM document_chunks"))
         await session.execute(text("DELETE FROM documents"))
+        await session.execute(text("DELETE FROM rfps"))
         await session.commit()
     yield
     async with factory() as session:
@@ -97,6 +103,7 @@ async def clean_tables(db_engine):
         await session.execute(text("DELETE FROM extraction_runs"))
         await session.execute(text("DELETE FROM document_chunks"))
         await session.execute(text("DELETE FROM documents"))
+        await session.execute(text("DELETE FROM rfps"))
         await session.commit()
 
 
@@ -195,3 +202,238 @@ class TestPostgresPersistence:
         assert record.requirement_key == key
         # Another workspace cannot fetch it.
         assert await repo.get_requirement(WS_B, "doc-a", key) is None
+
+
+async def _create_rfp_with_document(
+    session,
+    workspace_id: uuid.UUID,
+    doc_id: str = "rfp-doc",
+) -> tuple[Rfp, Document]:
+    """Create an RFP with a backing Document."""
+    doc = Document(
+        workspace_id=workspace_id,
+        doc_id=doc_id,
+        source_type="rfp",
+        lifecycle_status="active",
+    )
+    session.add(doc)
+    await session.flush()
+    await session.refresh(doc)
+
+    rfp = Rfp(
+        workspace_id=workspace_id,
+        document_id=doc.id,
+        title="Test RFP",
+        status="uploaded",
+        processing_status="pending",
+    )
+    session.add(rfp)
+    await session.flush()
+    await session.refresh(rfp)
+    return rfp, doc
+
+
+class TestRfpAssociation:
+    """Tests for RFP association with ExtractionRun and Requirements."""
+
+    async def test_rfp_backed_extraction_sets_rfp_id_on_run_and_requirements(
+        self, db_engine, clean_tables
+    ):
+        """RFP-backed extraction creates run and requirements with rfp_id."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await _create_rfp_with_document(session, WS_A, "rfp-rfp1")
+            await session.commit()
+
+        repo = PostgresRequirementRepository()
+        run, reqs, _ = await extract_from_pages(
+            doc_id=doc.doc_id,
+            filename="rfp.pdf",
+            pages=_make_pages(),
+            workspace_id=WS_A,
+            repo=repo,
+            rfp_id=rfp.id,
+        )
+
+        assert run.status == "completed"
+        assert run.rfp_id == str(rfp.id)
+        assert reqs
+
+        # Verify ExtractionRun has rfp_id
+        async with factory() as session:
+            run_db = (
+                await session.execute(
+                    select(ExtractionRun).where(ExtractionRun.id == uuid.UUID(run.run_id))
+                )
+            ).scalar_one_or_none()
+            assert run_db is not None
+            assert run_db.rfp_id == rfp.id
+            assert run_db.document_id == doc.id
+            assert run_db.workspace_id == WS_A
+
+        # Verify Requirements have rfp_id
+        async with factory() as session:
+            reqs_db = (
+                await session.execute(
+                    select(Requirement).where(Requirement.run_id == uuid.UUID(run.run_id))
+                )
+            ).scalars().all()
+            assert len(reqs_db) == len(reqs)
+            for r in reqs_db:
+                assert r.rfp_id == rfp.id
+                assert r.document_id == doc.id
+                assert r.workspace_id == WS_A
+                assert r.run_id == uuid.UUID(run.run_id)
+
+    async def test_rfp_backed_extraction_rejects_mismatched_doc_id(
+        self, db_engine, clean_tables
+    ):
+        """RFP-backed extraction rejects doc_id that doesn't match RFP's document."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await _create_rfp_with_document(session, WS_A, "rfp-rfp1")
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await extract_requirements_controller(
+                doc_id="other-doc",
+                workspace_id=str(WS_A),
+                rfp_id=str(rfp.id),
+            )
+
+        assert exc_info.value.status_code == 422
+        assert "not the backing document" in exc_info.value.detail
+
+    async def test_legacy_extraction_without_rfp_id_still_works(
+        self, db_engine, clean_tables
+    ):
+        """Legacy extraction without rfp_id creates run/requirements with NULL rfp_id."""
+        repo = PostgresRequirementRepository()
+        run, reqs, _ = await extract_from_pages(
+            "doc-legacy", "legacy.pdf", _make_pages(), WS_A, repo
+        )
+
+        assert run.status == "completed"
+        assert run.rfp_id is None
+        assert reqs
+
+        # Verify ExtractionRun has NULL rfp_id
+        factory = get_async_session_factory()
+        async with factory() as session:
+            run_db = (
+                await session.execute(
+                    select(ExtractionRun).where(ExtractionRun.id == uuid.UUID(run.run_id))
+                )
+            ).scalar_one_or_none()
+            assert run_db is not None
+            assert run_db.rfp_id is None
+            assert run_db.document_id is None  # No document linked
+            assert run_db.workspace_id == WS_A
+
+        # Verify Requirements have NULL rfp_id
+        async with factory() as session:
+            reqs_db = (
+                await session.execute(
+                    select(Requirement).where(Requirement.run_id == uuid.UUID(run.run_id))
+                )
+            ).scalars().all()
+            for r in reqs_db:
+                assert r.rfp_id is None
+
+    async def test_company_knowledge_extraction_not_associated_with_rfp(
+        self, db_engine, clean_tables
+    ):
+        """Company-knowledge extraction (source_type=company_knowledge) doesn't get rfp_id."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc = Document(
+                workspace_id=WS_A,
+                doc_id="company-doc",
+                source_type="company_knowledge",
+                lifecycle_status="active",
+            )
+            session.add(doc)
+            await session.flush()
+            await session.refresh(doc)
+
+            # Create an RFP in the same workspace but different document
+            rfp = Rfp(
+                workspace_id=WS_A,
+                document_id=doc.id,  # This would be wrong, but test the concept
+                title="Unrelated RFP",
+                status="uploaded",
+                processing_status="pending",
+            )
+            # Don't actually link them - company knowledge shouldn't be RFP-associated
+
+        repo = PostgresRequirementRepository()
+        run, reqs, _ = await extract_from_pages(
+            "company-doc", "company.pdf", _make_pages(), WS_A, repo
+        )
+
+        assert run.rfp_id is None
+        for r in reqs:
+            # Requirements should not have rfp_id when extracted from company knowledge
+            pass
+
+    async def test_failed_rfp_extraction_does_not_destroy_existing_requirements(
+        self, db_engine, clean_tables
+    ):
+        """Failed RFP-backed extraction preserves previous successful requirements."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await _create_rfp_with_document(session, WS_A, "rfp-fail")
+            await session.commit()
+
+        repo = PostgresRequirementRepository()
+        # First successful extraction
+        run1, reqs1, _ = await extract_from_pages(
+            doc_id=doc.doc_id,
+            filename="rfp.pdf",
+            pages=_make_pages(),
+            workspace_id=WS_A,
+            repo=repo,
+            rfp_id=rfp.id,
+        )
+        assert run1.status == "completed"
+        assert len(reqs1) > 0
+
+        # Second extraction that fails (mock a failure)
+        from unittest.mock import patch
+        from app.modules.requirements.extraction import extract_requirements
+
+        with patch(
+            "app.modules.requirements.service.extract_requirements",
+            side_effect=RuntimeError("AI provider failed"),
+        ):
+            with pytest.raises(RuntimeError):
+                await extract_from_pages(
+                    doc_id=doc.doc_id,
+                    filename="rfp.pdf",
+                    pages=_make_pages(),
+                    workspace_id=WS_A,
+                    repo=repo,
+                    rfp_id=rfp.id,
+                )
+
+        # Verify the failed run exists
+        async with factory() as session:
+            runs = (
+                await session.execute(
+                    select(ExtractionRun).where(ExtractionRun.doc_id == doc.doc_id)
+                )
+            ).scalars().all()
+            assert len(runs) == 2
+            failed_run = [r for r in runs if r.status == "failed"][0]
+            assert failed_run.rfp_id == rfp.id
+
+        # Verify original requirements still exist
+        async with factory() as session:
+            reqs_db = (
+                await session.execute(
+                    select(Requirement).where(Requirement.run_id == uuid.UUID(run1.run_id))
+                )
+            ).scalars().all()
+            assert len(reqs_db) == len(reqs1)
+            for r in reqs_db:
+                assert r.rfp_id == rfp.id

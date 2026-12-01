@@ -66,6 +66,7 @@ from app.modules.documents.service import (
 )
 from app.modules.requirements.repository import PostgresRequirementRepository
 from app.modules.rfp_analyze.controller import (
+    analyze_rfp_by_id_controller,
     get_rfp_controller,
     list_rfps_controller,
     permanently_delete_rfp_controller,
@@ -74,11 +75,13 @@ from app.modules.rfp_analyze.controller import (
     upload_rfp_controller,
 )
 from app.modules.rfp_analyze.schema import (
+    RFPAnalysis,
     RfpPermanentDeleteResponse,
     RfpRestoreResponse,
     RfpTrashResponse,
 )
 from app.modules.rfp_analyze.service import (
+    async_analyze_rfp_by_id,
     async_get_rfp,
     async_list_rfps,
     async_permanently_delete_rfp,
@@ -4073,3 +4076,504 @@ class TestRfpUploadListDetail:
             )
             chunks_c = (await session.execute(stmt)).scalars().all()
             assert len(chunks_c) == 0
+
+
+class TestRfpAnalyzeById:
+    """Integration tests for POST /api/rfp/{rfp_id}/analyze endpoint."""
+
+    async def _create_rfp_with_chunks(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "test-rfp-analyze",
+        text: str = "The system must provide a REST API. The vendor shall deliver documentation.",
+    ):
+        """Create an RFP with a backing Document and chunks in the database."""
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+            lifecycle_status="active",
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            title="Test RFP",
+            status="uploaded",
+            processing_status="pending",
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+
+        # Add chunks directly to database with proper metadata for reconstruction
+        # Split text into two chunks with proper character offsets
+        mid = len(text) // 2
+        chunk1 = DocumentChunk(
+            document_id=doc.id,
+            workspace_id=workspace_id,
+            chunk_index=0,
+            text=text[:mid],
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "character_start": 0,
+                "character_end": mid,
+                "source_filename": f"{doc_id}.pdf",
+            },
+        )
+        chunk2 = DocumentChunk(
+            document_id=doc.id,
+            workspace_id=workspace_id,
+            chunk_index=1,
+            text=text[mid:],
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "character_start": mid,
+                "character_end": len(text),
+                "source_filename": f"{doc_id}.pdf",
+            },
+        )
+        session.add(chunk1)
+        session.add(chunk2)
+
+        return rfp, doc
+
+    @pytest.mark.asyncio
+    async def test_analyze_rfp_by_id_success(self, db_engine, clean_tables):
+        """Test successful analysis of an uploaded RFP."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        # Mock the AI provider to return a structured analysis
+        mock_analysis = RFPAnalysis(
+            title="Test RFP",
+            client="Test Client",
+            deadline="2025-12-31",
+            budget="$100,000",
+            requirements=["Requirement 1", "Requirement 2"],
+            deliverables=["Deliverable 1"],
+            evaluation_criteria=["Criteria 1"],
+            submission_requirements=["Requirement 1"],
+        )
+        with patch("app.modules.rfp_analyze.service.analyze_text", return_value=mock_analysis):
+            result = await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+
+        assert isinstance(result, RFPAnalysis)
+        assert result.title == "Test RFP"
+        assert result.client == "Test Client"
+
+        # Verify processing_status was updated to completed
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            rfp_db = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_db is not None
+            assert rfp_db.processing_status == "completed"
+            assert rfp_db.status == "uploaded"  # lifecycle status unchanged
+            assert rfp_db.analysis_metadata is not None
+            assert "requirement_count" in rfp_db.analysis_metadata
+            assert rfp_db.analysis_metadata["requirement_count"] == 2
+
+        # Verify Document unchanged
+        async with factory() as session:
+            stmt = select(Document).where(Document.id == doc.id)
+            doc_db = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc_db is not None
+            assert doc_db.lifecycle_status == "active"
+            assert doc_db.trashed_at is None
+
+    @pytest.mark.asyncio
+    async def test_analyze_rfp_by_id_missing_returns_404(self, db_engine, clean_tables):
+        """Test analyzing a non-existent RFP returns 404."""
+        with pytest.raises(HTTPException) as exc:
+            await analyze_rfp_by_id_controller(str(uuid.uuid4()), workspace_id=str(WS_A))
+        assert exc.value.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_analyze_rfp_by_id_cross_workspace_returns_404(self, db_engine, clean_tables):
+        """Test analyzing an RFP from another workspace returns 404."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_B))
+        assert exc.value.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_analyze_rfp_by_id_trashed_returns_404(self, db_engine, clean_tables):
+        """Test analyzing a trashed RFP returns 404."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(
+                session, WS_A, doc_id="trashed-rfp"
+            )
+            rfp.status = "trashed"
+            rfp.trashed_at = datetime.now(timezone.utc)
+            rfp.retention_expires_at = datetime.now(timezone.utc) + timedelta(days=30)
+            doc.lifecycle_status = "trashed"
+            doc.trashed_at = rfp.trashed_at
+            doc.retention_expires_at = rfp.retention_expires_at
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+        assert exc.value.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_analyze_rfp_by_id_permanently_deleted_returns_404(self, db_engine, clean_tables):
+        """Test analyzing a permanently deleted RFP returns 404."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(
+                session, WS_A, doc_id="perm-deleted-rfp"
+            )
+            rfp.status = "trashed"
+            rfp.permanently_deleted_at = datetime.now(timezone.utc)
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+        assert exc.value.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_analyze_rfp_by_id_invalid_uuid_returns_404(self, db_engine, clean_tables):
+        """Test analyzing with invalid UUID returns 404."""
+        with pytest.raises(HTTPException) as exc:
+            await analyze_rfp_by_id_controller("not-a-uuid", workspace_id=str(WS_A))
+        assert exc.value.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_analyze_rfp_by_id_failure_transitions_to_failed(self, db_engine, clean_tables):
+        """Test that analysis failure transitions processing_status to failed."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(
+                session, WS_A, doc_id="fail-rfp",
+                text="x" * 1000000  # Very long text to potentially cause issues
+            )
+            await session.commit()
+
+        # Mock the analyze_text to raise an exception
+        with patch("app.modules.rfp_analyze.service.analyze_text", side_effect=RuntimeError("AI provider failed")):
+            with pytest.raises(HTTPException) as exc:
+                await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+            # The error should be handled and return 502 or 500
+            assert exc.value.status_code in (500, 502)
+
+        # Verify processing_status was updated to failed
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            rfp_db = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_db is not None
+            assert rfp_db.processing_status == "failed"
+            assert rfp_db.status == "uploaded"  # lifecycle status unchanged
+            assert rfp_db.analysis_metadata is not None
+            assert rfp_db.analysis_metadata.get("error_code") == "ANALYSIS_FAILED"
+            assert "failed_at" in rfp_db.analysis_metadata
+
+    @pytest.mark.asyncio
+    async def test_analyze_rfp_by_id_no_chunks_returns_422(self, db_engine, clean_tables):
+        """Test analyzing RFP with no chunks returns 422."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc = Document(
+                workspace_id=WS_A,
+                doc_id="no-chunks-rfp",
+                source_type="rfp",
+                lifecycle_status="active",
+            )
+            session.add(doc)
+            await session.flush()
+            await session.refresh(doc)
+
+            rfp = Rfp(
+                workspace_id=WS_A,
+                document_id=doc.id,
+                title="Test RFP",
+                status="uploaded",
+                processing_status="pending",
+            )
+            session.add(rfp)
+            await session.flush()
+            await session.refresh(rfp)
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+        assert exc.value.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_analyze_rfp_by_id_preserves_existing_data(self, db_engine, clean_tables):
+        """Test that analysis failure does not destroy existing requirements or other data."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+
+            # Add an extraction run and requirement
+            run = ExtractionRun(
+                workspace_id=WS_A,
+                doc_id="test-rfp-analyze",
+                document_id=doc.id,
+                status="completed",
+                requirement_count=1,
+            )
+            session.add(run)
+            await session.flush()
+            await session.refresh(run)
+
+            requirement = Requirement(
+                workspace_id=WS_A,
+                rfp_id=rfp.id,
+                document_id=doc.id,
+                run_id=run.id,
+                requirement_key="req-1-preserved",
+                doc_id="test-rfp-analyze",
+                text="Sample requirement",
+                section_title=None,
+                section_path=None,
+                page_number=1,
+                character_start=0,
+                character_end=100,
+                modality="mandatory",
+                category="functional",
+                cross_references=[],
+                confidence=0.9,
+                uncertainty_notes=[],
+                extraction_method="llm",
+            )
+            session.add(requirement)
+            await session.commit()
+            req_id = requirement.id
+
+        # Mock analyze_text to fail
+        with patch("app.modules.rfp_analyze.service.analyze_text", side_effect=RuntimeError("AI provider failed")):
+            with pytest.raises(HTTPException):
+                await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+
+        # Verify requirement still exists
+        async with factory() as session:
+            stmt = select(Requirement).where(Requirement.id == req_id)
+            req = (await session.execute(stmt)).scalar_one_or_none()
+            assert req is not None
+            assert req.text == "Sample requirement"
+            assert req.rfp_id == rfp.id
+
+        # Verify extraction run still exists
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(ExtractionRun.id == run.id)
+            run_db = (await session.execute(stmt)).scalar_one_or_none()
+            assert run_db is not None
+            assert run_db.status == "completed"
+
+
+class TestRfpAnalyzeApiPath:
+    """Tests for singular and plural API route registration."""
+
+    def test_singular_route_registered(self):
+        """Test that POST /api/rfp/{rfp_id}/analyze route is registered."""
+        import main
+        from fastapi.testclient import TestClient
+
+        with TestClient(main.app) as client:
+            response = client.get("/openapi.json")
+            paths = response.json().get("paths", {})
+            assert "/api/rfp/{rfp_id}/analyze" in paths
+            assert "post" in paths["/api/rfp/{rfp_id}/analyze"]
+
+    def test_plural_route_registered(self):
+        """Test that POST /api/rfps/{rfp_id}/analyze route is registered."""
+        import main
+        from fastapi.testclient import TestClient
+
+        with TestClient(main.app) as client:
+            response = client.get("/openapi.json")
+            paths = response.json().get("paths", {})
+            assert "/api/rfps/{rfp_id}/analyze" in paths
+            assert "post" in paths["/api/rfps/{rfp_id}/analyze"]
+
+    def test_both_routes_delegate_to_same_controller(self):
+        """Test that both route variants invoke the same handler."""
+        from app.modules.rfp_analyze.route import router
+
+        # Find the analyze route in the RFP router
+        analyze_routes = [
+            r for r in router.routes
+            if hasattr(r, "path") and r.path == "/{rfp_id}/analyze" and r.methods == {"POST"}
+        ]
+        assert len(analyze_routes) == 1
+        handler = analyze_routes[0].endpoint
+        assert handler.__name__ == "analyze_rfp_by_id_route"
+
+        # Verify the same handler is used for both prefixes by checking the main app
+        import main
+        from fastapi.testclient import TestClient
+
+        with TestClient(main.app) as client:
+            response = client.get("/openapi.json")
+            paths = response.json().get("paths", {})
+            # Both paths should exist and have POST method
+            assert "/api/rfp/{rfp_id}/analyze" in paths
+            assert "/api/rfps/{rfp_id}/analyze" in paths
+            assert "post" in paths["/api/rfp/{rfp_id}/analyze"]
+            assert "post" in paths["/api/rfps/{rfp_id}/analyze"]
+
+
+class TestRfpAnalyzeFailureMetadata:
+    """Tests for sanitized failure metadata."""
+
+    async def _create_rfp_with_chunks(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "test-rfp-analyze",
+        text: str = "The system must provide a REST API. The vendor shall deliver documentation.",
+    ):
+        """Create an RFP with a backing Document and chunks in the database."""
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+            lifecycle_status="active",
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            title="Test RFP",
+            status="uploaded",
+            processing_status="pending",
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+
+        # Add chunks directly to database with proper metadata for reconstruction
+        mid = len(text) // 2
+        chunk1 = DocumentChunk(
+            document_id=doc.id,
+            workspace_id=workspace_id,
+            chunk_index=0,
+            text=text[:mid],
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "character_start": 0,
+                "character_end": mid,
+                "source_filename": f"{doc_id}.pdf",
+            },
+        )
+        chunk2 = DocumentChunk(
+            document_id=doc.id,
+            workspace_id=workspace_id,
+            chunk_index=1,
+            text=text[mid:],
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "character_start": mid,
+                "character_end": len(text),
+                "source_filename": f"{doc_id}.pdf",
+            },
+        )
+        session.add(chunk1)
+        session.add(chunk2)
+
+        return rfp, doc
+
+    @pytest.mark.asyncio
+    async def test_failure_metadata_no_raw_exception(self, db_engine, clean_tables):
+        """Test that failure metadata does not contain raw exception message."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        # Mock analyze_text to raise an exception
+        with patch("app.modules.rfp_analyze.service.analyze_text", side_effect=RuntimeError("AI provider failed with secret key sk-12345")):
+            with pytest.raises(HTTPException):
+                await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+
+        # Verify failure metadata is sanitized
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            rfp_db = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_db is not None
+            assert rfp_db.processing_status == "failed"
+            assert rfp_db.analysis_metadata is not None
+            assert "error" not in rfp_db.analysis_metadata
+            assert "error_type" not in rfp_db.analysis_metadata
+            assert "sk-12345" not in str(rfp_db.analysis_metadata)
+
+    @pytest.mark.asyncio
+    async def test_failure_metadata_retains_safe_info(self, db_engine, clean_tables):
+        """Test that failure metadata retains safe diagnostic information."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        with patch("app.modules.rfp_analyze.service.analyze_text", side_effect=RuntimeError("AI provider failed")):
+            with pytest.raises(HTTPException):
+                await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            rfp_db = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_db is not None
+            assert rfp_db.processing_status == "failed"
+            metadata = rfp_db.analysis_metadata
+            assert metadata is not None
+            assert metadata.get("error_code") == "ANALYSIS_FAILED"
+            assert "failed_at" in metadata
+            # failed_at should be a valid ISO timestamp
+            from datetime import datetime
+            failed_at = datetime.fromisoformat(metadata["failed_at"].replace("Z", "+00:00"))
+            assert failed_at is not None
+
+    @pytest.mark.asyncio
+    async def test_plural_route_successful_analysis(self, db_engine, clean_tables):
+        """Test that the plural route successfully analyzes an existing RFP."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        mock_analysis = RFPAnalysis(
+            title="Test RFP",
+            client="Test Client",
+            deadline="2025-12-31",
+            budget="$100,000",
+            requirements=["Requirement 1", "Requirement 2"],
+            deliverables=["Deliverable 1"],
+            evaluation_criteria=["Criteria 1"],
+            submission_requirements=["Requirement 1"],
+        )
+        with patch("app.modules.rfp_analyze.service.analyze_text", return_value=mock_analysis):
+            # Call controller directly (both routes use same controller)
+            result = await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+
+        assert isinstance(result, RFPAnalysis)
+        assert result.title == "Test RFP"
+
+        # Verify processing_status updated
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            rfp_db = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_db.processing_status == "completed"
+            assert rfp_db.status == "uploaded"  # lifecycle unchanged

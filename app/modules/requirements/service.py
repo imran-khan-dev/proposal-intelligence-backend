@@ -48,13 +48,14 @@ async def extract_from_pages(
     repo: RequirementRepository,
     provider=None,
     document_id: Optional[uuid.UUID] = None,
+    rfp_id: Optional[uuid.UUID] = None,
 ) -> tuple[ExtractionRunRecord, List[ExtractedRequirement], List[str]]:
     """Parse, extract, and persist requirements from page segments.
 
     Returns:
         ``(run_record, requirements, warnings)``.
     """
-    run = await repo.create_run(workspace_id, doc_id)
+    run = await repo.create_run(workspace_id, doc_id, rfp_id=rfp_id)
     try:
         doc = _parser.parse(doc_id, filename, pages)
         requirements = extract_requirements(doc, provider=provider)
@@ -64,6 +65,7 @@ async def extract_from_pages(
             doc_id,
             requirements,
             document_id=document_id,
+            rfp_id=rfp_id,
         )
         await repo.complete_run(run.run_id, len(requirements))
         run.status = "completed"
@@ -86,6 +88,7 @@ async def extract_from_chunks(
     provider=None,
     filename: Optional[str] = None,
     document_id: Optional[uuid.UUID] = None,
+    rfp_id: Optional[uuid.UUID] = None,
 ) -> tuple[ExtractionRunRecord, List[ExtractedRequirement], List[str]]:
     """Reconstruct pages from stored chunks, then extract requirements.
 
@@ -107,6 +110,7 @@ async def extract_from_chunks(
         repo=repo,
         provider=provider,
         document_id=document_id,
+        rfp_id=rfp_id,
     )
 
 

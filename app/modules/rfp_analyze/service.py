@@ -16,6 +16,7 @@ from app.models.evaluation_run import EvaluationRun
 from app.models.requirement import Requirement
 from app.models.rfp import Rfp
 from app.modules.documents.service import (
+    async_get_document_chunks,
     async_ingest_document_from_text,
     derive_doc_id,
 )
@@ -24,6 +25,8 @@ from app.rag.store import VectorRecord, VectorStore
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 from app.modules.rfp_analyze.schema import RFPAnalysis
+from app.rag.ingest import build_normalized_text
+from app.modules.requirements.parsing import reconstruct_pages_from_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -637,3 +640,160 @@ async def async_permanently_delete_rfp(
             "deleted": True,
             "workspace_id": str(workspace_id),
         }
+
+
+# ---------------------------------------------------------------------------
+# RFP-scoped analysis
+# ---------------------------------------------------------------------------
+
+
+async def async_analyze_rfp_by_id(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> Optional[RFPAnalysis]:
+    """Analyze an existing RFP by its ID using the backing Document content.
+
+    Loads the Rfp and its backing Document, validates eligibility,
+    updates processing_status through the analysis lifecycle, and returns
+    the structured analysis result.
+
+    Args:
+        rfp_id: RFP UUID to analyze.
+        workspace_id: Workspace UUID the RFP belongs to.
+
+    Returns:
+        RFPAnalysis if successful, None if RFP not found or ineligible.
+
+    Raises:
+        ValueError: If document has no extractable text.
+        RuntimeError: If AI provider fails.
+    """
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+    from app.models.document_chunk import DocumentChunk
+    from app.models.document import Document
+
+    factory = get_async_session_factory()
+    async with factory() as session:
+        # Load RFP with backing Document
+        stmt = (
+            select(Rfp)
+            .options(selectinload(Rfp.document))
+            .where(
+                Rfp.id == rfp_id,
+                Rfp.workspace_id == workspace_id,
+            )
+        )
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+
+        if rfp is None:
+            return None
+
+        # Reject permanently deleted RFPs
+        if rfp.permanently_deleted_at is not None:
+            return None
+
+        # Reject trashed RFPs
+        if rfp.status == "trashed":
+            return None
+
+        # Only uploaded RFPs are eligible for analysis
+        if rfp.status != "uploaded":
+            return None
+
+        if rfp.document is None:
+            return None
+
+        doc_id = rfp.document.doc_id
+        doc_db_id = rfp.document.id
+        ws_str = workspace_id_str(workspace_id)
+
+        # Transition to analyzing
+        rfp.processing_status = "analyzing"
+        await session.commit()
+
+    try:
+        # Retrieve chunks directly from database for RFP document
+        # (vector store's get_document_chunks filters for company_knowledge only)
+        async with factory() as session:
+            stmt = (
+                select(DocumentChunk)
+                .join(Document, DocumentChunk.document_id == Document.id)
+                .where(
+                    Document.workspace_id == workspace_id,
+                    Document.doc_id == doc_id,
+                    Document.id == doc_db_id,
+                )
+                .order_by(DocumentChunk.chunk_index)
+            )
+            result = await session.execute(stmt)
+            chunks = result.scalars().all()
+
+        if not chunks:
+            raise ValueError(f"No chunks found for document '{doc_id}'")
+
+        # Convert to format expected by reconstruct_pages_from_chunks
+        chunk_dicts = [
+            {
+                "chunk_id": str(chunk.id),
+                "doc_id": doc_id,
+                "chunk_index": chunk.chunk_index,
+                "text": chunk.text,
+                "page_number": chunk.chunk_metadata.get("page_number", 1),
+                "character_start": chunk.chunk_metadata.get("character_start"),
+                "character_end": chunk.chunk_metadata.get("character_end"),
+                "source_filename": chunk.chunk_metadata.get("source_filename"),
+            }
+            for chunk in chunks
+        ]
+
+        # Reconstruct pages from chunks
+        pages = reconstruct_pages_from_chunks(chunk_dicts)
+
+        # Build normalized text
+        text = build_normalized_text(pages)
+        if not text or not text.strip():
+            raise ValueError("No extractable text found in document")
+
+        # Perform analysis
+        analysis = analyze_text(text)
+
+        # Update processing_status to completed
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp_id)
+            result = await session.execute(stmt)
+            rfp = result.scalar_one_or_none()
+            if rfp is not None:
+                rfp.processing_status = "completed"
+                # Store analysis metadata
+                rfp.analysis_metadata = {
+                    "title": analysis.title,
+                    "client": analysis.client,
+                    "deadline": analysis.deadline,
+                    "budget": analysis.budget,
+                    "requirement_count": len(analysis.requirements),
+                    "deliverable_count": len(analysis.deliverables),
+                    "evaluation_criteria_count": len(analysis.evaluation_criteria),
+                    "submission_requirement_count": len(analysis.submission_requirements),
+                    "analyzed_at": datetime.now(timezone.utc).isoformat(),
+                }
+                await session.commit()
+
+        return analysis
+
+    except Exception as exc:
+        # Update processing_status to failed
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp_id)
+            result = await session.execute(stmt)
+            rfp = result.scalar_one_or_none()
+            if rfp is not None:
+                rfp.processing_status = "failed"
+                rfp.analysis_metadata = {
+                    "error_code": "ANALYSIS_FAILED",
+                    "failed_at": datetime.now(timezone.utc).isoformat(),
+                }
+                await session.commit()
+        # Re-raise for controller to handle
+        raise

@@ -7,8 +7,11 @@ import uuid
 from typing import Optional
 
 from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from app.core.workspace import resolve_workspace_id, workspace_id_str
+from app.core.database import get_async_session_factory
 from app.modules.documents.service import async_get_document_chunks
 from app.modules.requirements.repository import PostgresRequirementRepository
 from app.modules.requirements.schema import (
@@ -26,6 +29,7 @@ from app.modules.requirements.service import (
 )
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
+from app.models.rfp import Rfp
 
 logger = logging.getLogger(__name__)
 
@@ -68,11 +72,54 @@ def _get_provider_optional():
 async def extract_requirements_controller(
     doc_id: str,
     workspace_id: Optional[str] = None,
+    rfp_id: Optional[str] = None,
 ) -> ExtractResponse:
-    """Start requirement extraction for an ingested RFP (synchronous)."""
+    """Start requirement extraction for an ingested RFP (synchronous).
+
+    If rfp_id is provided, performs RFP-scoped extraction:
+    - Validates the RFP exists in the server-resolved workspace
+    - Validates the doc_id matches the RFP's backing Document
+    - Associates the ExtractionRun and Requirements with the RFP
+    """
     ws_uuid = _resolve_workspace_id(workspace_id)
     ws_str = workspace_id_str(ws_uuid)
     store = _scoped_store(ws_uuid)
+
+    rfp_uuid = None
+    if rfp_id:
+        try:
+            rfp_uuid = uuid.UUID(rfp_id)
+        except (ValueError, AttributeError):
+            raise HTTPException(
+                status_code=404,
+                detail=f"RFP '{rfp_id}' not found",
+            ) from None
+
+        # Validate RFP exists and doc_id matches its backing document
+        factory = get_async_session_factory()
+        async with factory() as session:
+            stmt = (
+                select(Rfp)
+                .options(selectinload(Rfp.document))
+                .where(
+                    Rfp.id == rfp_uuid,
+                    Rfp.workspace_id == ws_uuid,
+                )
+            )
+            result = await session.execute(stmt)
+            rfp = result.scalar_one_or_none()
+
+            if rfp is None or rfp.permanently_deleted_at is not None or rfp.status == "trashed":
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"RFP '{rfp_id}' not found",
+                )
+
+            if rfp.document is None or rfp.document.doc_id != doc_id:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Document '{doc_id}' is not the backing document for RFP '{rfp_id}'",
+                )
 
     try:
         chunks = await async_get_document_chunks(
@@ -108,6 +155,7 @@ async def extract_requirements_controller(
             workspace_id=ws_uuid,
             repo=repo,
             provider=provider,
+            rfp_id=rfp_uuid,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
