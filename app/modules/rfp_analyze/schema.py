@@ -114,3 +114,16 @@ class RfpRestoreResponse(BaseModel):
     workspace_id: Optional[str] = Field(
         None, description="Workspace the RFP belongs to"
     )
+
+
+class RfpPermanentDeleteResponse(BaseModel):
+    """Response body for DELETE /api/rfp/{rfp_id}/permanent."""
+
+    rfp_id: str = Field(..., description="RFP identifier")
+    doc_id: str = Field(..., description="Backing document ID")
+    deleted: bool = Field(
+        ..., description="True when the RFP was permanently deleted"
+    )
+    workspace_id: Optional[str] = Field(
+        None, description="Workspace the RFP belonged to"
+    )

@@ -9,6 +9,7 @@ from app.core.workspace import resolve_workspace_id, workspace_id_str
 from app.modules.rfp_analyze.schema import (
     RFPAnalysis,
     RfpListResponse,
+    RfpPermanentDeleteResponse,
     RfpResponse,
     RfpRestoreResponse,
     RfpTrashResponse,
@@ -17,6 +18,7 @@ from app.modules.rfp_analyze.schema import (
 from app.modules.rfp_analyze.service import (
     async_get_rfp,
     async_list_rfps,
+    async_permanently_delete_rfp,
     async_restore_rfp,
     async_trash_rfp,
     async_upload_rfp,
@@ -315,5 +317,46 @@ async def restore_rfp_controller(
         trashed_at=result["trashed_at"],
         retention_expires_at=result["retention_expires_at"],
         permanently_deleted_at=result["permanently_deleted_at"],
+        workspace_id=result["workspace_id"],
+    )
+
+
+async def permanently_delete_rfp_controller(
+    rfp_id: str, workspace_id: Optional[str] = None
+) -> RfpPermanentDeleteResponse:
+    """Permanently delete a trashed RFP in the resolved workspace.
+
+    Delegates to the service layer. Returns 404 if the RFP is missing,
+    ineligible (wrong workspace, permanently deleted, or not in trashed
+    status), or does not exist.
+    """
+    ws_uuid = _resolve_workspace_id(workspace_id)
+
+    try:
+        rfp_uuid = uuid.UUID(rfp_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(
+            status_code=404,
+            detail=f"RFP '{rfp_id}' not found",
+        ) from None
+
+    try:
+        result = await async_permanently_delete_rfp(rfp_uuid, ws_uuid)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to permanently delete RFP",
+        ) from exc
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"RFP '{rfp_id}' not found",
+        )
+
+    return RfpPermanentDeleteResponse(
+        rfp_id=result["rfp_id"],
+        doc_id=result["doc_id"],
+        deleted=result["deleted"],
         workspace_id=result["workspace_id"],
     )

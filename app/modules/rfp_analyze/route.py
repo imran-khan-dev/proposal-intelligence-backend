@@ -7,6 +7,7 @@ from app.modules.rfp_analyze.controller import (
     analyze_rfp_controller,
     get_rfp_controller,
     list_rfps_controller,
+    permanently_delete_rfp_controller,
     restore_rfp_controller,
     trash_rfp_controller,
     upload_rfp_controller,
@@ -14,6 +15,7 @@ from app.modules.rfp_analyze.controller import (
 from app.modules.rfp_analyze.schema import (
     RFPAnalysis,
     RfpListResponse,
+    RfpPermanentDeleteResponse,
     RfpResponse,
     RfpRestoreResponse,
     RfpTrashResponse,
@@ -91,3 +93,20 @@ async def restore_rfp_route(
     """
     workspace_id = resolve_workspace_id()
     return await restore_rfp_controller(rfp_id, workspace_id=workspace_id)
+
+
+@router.delete("/{rfp_id}/permanent", response_model=RfpPermanentDeleteResponse)
+async def permanently_delete_rfp_route(
+    rfp_id: str,
+    workspace_id: Optional[str] = None,
+) -> RfpPermanentDeleteResponse:
+    """Permanently delete a trashed RFP in the resolved workspace.
+
+    Delegates to the service layer. Returns 404 if the RFP is missing,
+    ineligible (wrong workspace, permanently deleted, or not in trashed
+    status), or does not exist.
+    """
+    workspace_id = resolve_workspace_id()
+    return await permanently_delete_rfp_controller(
+        rfp_id, workspace_id=workspace_id
+    )

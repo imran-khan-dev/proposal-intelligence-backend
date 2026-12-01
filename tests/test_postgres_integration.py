@@ -68,11 +68,13 @@ from app.modules.requirements.repository import PostgresRequirementRepository
 from app.modules.rfp_analyze.controller import (
     get_rfp_controller,
     list_rfps_controller,
+    permanently_delete_rfp_controller,
     restore_rfp_controller,
     trash_rfp_controller,
     upload_rfp_controller,
 )
 from app.modules.rfp_analyze.schema import (
+    RfpPermanentDeleteResponse,
     RfpRestoreResponse,
     RfpTrashResponse,
 )
@@ -2437,6 +2439,341 @@ class TestRfpPermanentDelete:
             assert req.document_id is None
             assert req.workspace_id == WS_A
             assert req.text == "Sample requirement text"
+
+    async def test_permanent_delete_rollback_on_commit_failure(
+        self, db_engine, clean_tables
+    ):
+        """If commit fails after deletion/update statements have executed,
+        the entire transaction rolls back and no data is lost."""
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc, run, requirement, eval_run = (
+                await self._create_rfp_with_relations(session, WS_A)
+            )
+
+        rfp_id = rfp.id
+        doc_id = doc.id
+        run_id = run.id
+        requirement_id = requirement.id
+        eval_run_id = eval_run.id
+
+        # Induce failure at commit time, after all SQL statements have
+        # executed (EvaluationRuns deleted, Requirements nullified,
+        # ExtractionRuns nullified, Rfp deleted, Document deleted).
+        with patch.object(
+            AsyncSession,
+            "commit",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("commit failed"),
+        ):
+            with pytest.raises(RuntimeError, match="commit failed"):
+                await async_permanently_delete_rfp(rfp_id, WS_A)
+
+        # Verify full rollback: no data was lost.
+        async with factory() as session:
+            # RFP still exists and remains trashed.
+            stmt = select(Rfp).where(Rfp.id == rfp_id)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row is not None
+            assert rfp_row.status == "trashed"
+
+            # Backing Document still exists.
+            stmt = select(Document).where(Document.id == doc_id)
+            doc_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc_row is not None
+
+            # DocumentChunks still exist.
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) >= 1
+
+            # Requirement still exists with original rfp_id, document_id,
+            # doc_id, and workspace_id.
+            stmt = select(Requirement).where(
+                Requirement.id == requirement_id
+            )
+            req_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert req_row is not None
+            assert req_row.rfp_id == rfp_id
+            assert req_row.document_id == doc_id
+            assert req_row.doc_id == "rfp-to-delete"
+            assert req_row.workspace_id == WS_A
+
+            # ExtractionRun still exists with original document_id.
+            stmt = select(ExtractionRun).where(ExtractionRun.id == run_id)
+            run_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert run_row is not None
+            assert run_row.document_id == doc_id
+
+            # EvaluationRun still exists.
+            stmt = select(EvaluationRun).where(EvaluationRun.id == eval_run_id)
+            eval_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert eval_row is not None
+
+
+class TestRfpPermanentDeleteApi:
+    """Controller-level RFP permanent deletion API tests."""
+
+    async def _create_rfp_with_relations(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "rfp-to-delete",
+        status: str = "trashed",
+        lifecycle_status: str = "trashed",
+        processing_status: str = "completed",
+    ):
+        """Create a trashed RFP with backing Document, chunks, requirements,
+        and evaluation runs for permanent deletion testing."""
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+            lifecycle_status=lifecycle_status,
+            trashed_at=datetime.now(timezone.utc),
+            retention_expires_at=datetime.now(timezone.utc)
+            + timedelta(days=30),
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            title="Test RFP",
+            status=status,
+            processing_status=processing_status,
+            trashed_at=doc.trashed_at,
+            retention_expires_at=doc.retention_expires_at,
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+
+        # Add a chunk.
+        chunk = DocumentChunk(
+            document_id=doc.id,
+            workspace_id=workspace_id,
+            chunk_index=0,
+            text="rfp content chunk",
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+
+        # Add an extraction run and requirement linked to this RFP.
+        run = ExtractionRun(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            document_id=doc.id,
+            status="completed",
+        )
+        session.add(run)
+        await session.flush()
+        await session.refresh(run)
+
+        requirement = Requirement(
+            workspace_id=workspace_id,
+            rfp_id=rfp.id,
+            document_id=doc.id,
+            run_id=run.id,
+            requirement_key="req-1",
+            doc_id=doc_id,
+            text="Sample requirement text",
+            section_title=None,
+            section_path=None,
+            page_number=1,
+            character_start=0,
+            character_end=100,
+            modality="mandatory",
+            category="functional",
+            cross_references=[],
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="llm",
+        )
+        session.add(requirement)
+
+        # Add an evaluation run linked to this RFP.
+        eval_run = EvaluationRun(
+            workspace_id=workspace_id,
+            rfp_id=rfp.id,
+            status="pending",
+        )
+        session.add(eval_run)
+
+        await session.commit()
+        return rfp, doc, run, requirement, eval_run
+
+    async def test_permanently_delete_rfp_controller_returns_correct_schema(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc, run, requirement, eval_run = (
+                await self._create_rfp_with_relations(session, WS_A)
+            )
+
+        result = await permanently_delete_rfp_controller(
+            str(rfp.id), workspace_id=str(WS_A)
+        )
+        assert isinstance(result, RfpPermanentDeleteResponse)
+        assert result.rfp_id == str(rfp.id)
+        assert result.doc_id == "rfp-to-delete"
+        assert result.deleted is True
+        assert result.workspace_id == str(WS_A)
+
+        # Verify all data was deleted.
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            assert (await session.execute(stmt)).scalar_one_or_none() is None
+
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "rfp-to-delete",
+            )
+            assert (await session.execute(stmt)).scalar_one_or_none() is None
+
+    async def test_permanently_delete_rfp_controller_missing_returns_404(
+        self, db_engine, clean_tables
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await permanently_delete_rfp_controller(
+                str(uuid.uuid4()), workspace_id=str(WS_A)
+            )
+        assert exc.value.status_code == 404
+
+    async def test_permanently_delete_rfp_controller_cross_workspace_returns_404(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, _, _, _, _ = await self._create_rfp_with_relations(
+                session, WS_A, doc_id="rfp-perm-cross-ws",
+            )
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await permanently_delete_rfp_controller(
+                str(rfp.id), workspace_id=str(WS_B)
+            )
+        assert exc.value.status_code == 404
+
+    async def test_permanently_delete_rfp_controller_active_returns_404(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, _, _, _, _ = await self._create_rfp_with_relations(
+                session, WS_A, doc_id="rfp-perm-active",
+                status="uploaded",
+                lifecycle_status="active",
+            )
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await permanently_delete_rfp_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+        assert exc.value.status_code == 404
+
+    async def test_permanently_delete_rfp_controller_already_deleted_returns_404(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        now = datetime.now(timezone.utc)
+        async with factory() as session:
+            rfp, _, _, _, _ = await self._create_rfp_with_relations(
+                session, WS_A, doc_id="rfp-perm-already-deleted",
+            )
+            rfp.permanently_deleted_at = now
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await permanently_delete_rfp_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+        assert exc.value.status_code == 404
+
+    async def test_permanently_delete_rfp_controller_invalid_uuid_returns_404(
+        self, db_engine, clean_tables
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await permanently_delete_rfp_controller(
+                "not-a-uuid", workspace_id=str(WS_A)
+            )
+        assert exc.value.status_code == 404
+
+    async def test_permanently_delete_rfp_controller_preserves_requirements(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc, run, requirement, eval_run = (
+                await self._create_rfp_with_relations(session, WS_A)
+            )
+            req_id = requirement.id
+            run_id = run.id
+            eval_run_id = eval_run.id
+
+        await permanently_delete_rfp_controller(
+            str(rfp.id), workspace_id=str(WS_A)
+        )
+
+        async with factory() as session:
+            # Requirement preserved with rfp_id NULL, document_id NULL,
+            # doc_id unchanged, workspace_id unchanged.
+            stmt = select(Requirement).where(Requirement.id == req_id)
+            req_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert req_row is not None
+            assert req_row.rfp_id is None
+            assert req_row.document_id is None
+            assert req_row.doc_id == "rfp-to-delete"
+            assert req_row.workspace_id == WS_A
+
+            # ExtractionRun preserved with document_id NULL.
+            stmt = select(ExtractionRun).where(ExtractionRun.id == run_id)
+            run_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert run_row is not None
+            assert run_row.document_id is None
+
+            # EvaluationRun deleted.
+            stmt = select(EvaluationRun).where(EvaluationRun.id == eval_run_id)
+            assert (
+                await session.execute(stmt)
+            ).scalar_one_or_none() is None
+
+    async def test_permanently_delete_rfp_controller_service_exception_500(
+        self, db_engine, clean_tables
+    ):
+        """Service exception produces a generic 500 without leaking internals."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, _, _, _, _ = await self._create_rfp_with_relations(
+                session, WS_A, doc_id="rfp-perm-exception",
+            )
+            await session.commit()
+
+        with patch(
+            "app.modules.rfp_analyze.controller.async_permanently_delete_rfp",
+            AsyncMock(side_effect=RuntimeError("database connection lost")),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await permanently_delete_rfp_controller(
+                    str(rfp.id), workspace_id=str(WS_A)
+                )
+        assert exc.value.status_code == 500
+        assert exc.value.detail == "Failed to permanently delete RFP"
+        assert "database connection lost" not in str(exc.value.detail)
 
 
 class TestDocumentReadPathFixes:
