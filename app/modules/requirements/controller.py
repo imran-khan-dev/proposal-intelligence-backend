@@ -19,13 +19,16 @@ from app.modules.requirements.schema import (
     ExtractionStatusResponse,
     RequirementDetailResponse,
     RequirementListResponse,
+    RfpRequirementsListResponse,
     SourceReference,
 )
 from app.modules.requirements.service import (
     extract_from_chunks,
     get_requirement,
+    get_requirement_for_rfp,
     get_status,
     list_requirements,
+    list_requirements_for_rfp,
 )
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
@@ -256,3 +259,112 @@ async def get_status_controller(
         requirement_count=run.requirement_count,
         errors=run.errors,
     )
+
+
+async def _validate_rfp_access(
+    rfp_id: str, workspace_id: uuid.UUID
+) -> uuid.UUID:
+    """Validate an RFP exists in the workspace and is accessible.
+
+    Returns the RFP UUID. Raises ``HTTPException(404)`` when the RFP does not
+    exist in the workspace, is trashed, or is permanently deleted.
+    """
+    try:
+        rfp_uuid = uuid.UUID(rfp_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(
+            status_code=404, detail=f"RFP '{rfp_id}' not found"
+        ) from None
+
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = select(Rfp).where(
+            Rfp.id == rfp_uuid,
+            Rfp.workspace_id == workspace_id,
+        )
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+
+    if rfp is None:
+        raise HTTPException(
+            status_code=404, detail=f"RFP '{rfp_id}' not found"
+        )
+    if rfp.status == "trashed" or rfp.permanently_deleted_at is not None:
+        raise HTTPException(
+            status_code=404, detail=f"RFP '{rfp_id}' not found"
+        )
+    return rfp_uuid
+
+
+async def list_rfps_requirements_controller(
+    rfp_id: str,
+    workspace_id: Optional[str] = None,
+) -> RfpRequirementsListResponse:
+    """List requirements for an RFP, workspace-scoped.
+
+    Requirements are filtered by the RFP association (``Requirement.rfp_id``)
+    and the server-resolved workspace, not by the RFP's backing document.
+    """
+    ws_uuid = _resolve_workspace_id(workspace_id)
+    await _validate_rfp_access(rfp_id, ws_uuid)
+
+    repo = PostgresRequirementRepository()
+    try:
+        requirements = await list_requirements_for_rfp(
+            uuid.UUID(rfp_id), ws_uuid, repo
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Failed to list requirements for RFP %s", rfp_id)
+        raise HTTPException(
+            status_code=500, detail=f"Failed to list requirements: {exc}"
+        ) from exc
+
+    return RfpRequirementsListResponse(
+        rfp_id=rfp_id,
+        requirements=requirements,
+    )
+
+
+async def get_rfp_requirement_controller(
+    rfp_id: str,
+    requirement_key: str,
+    workspace_id: Optional[str] = None,
+) -> RequirementDetailResponse:
+    """Get a single requirement for an RFP, workspace-scoped.
+
+    Retrieves the requirement using its RFP association, workspace, and
+    requirement key. Returns 404 when the RFP or requirement does not exist
+    or does not belong to that RFP.
+    """
+    ws_uuid = _resolve_workspace_id(workspace_id)
+    await _validate_rfp_access(rfp_id, ws_uuid)
+
+    repo = PostgresRequirementRepository()
+    try:
+        record = await get_requirement_for_rfp(
+            uuid.UUID(rfp_id), ws_uuid, requirement_key, repo
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(
+            "Failed to get requirement %s for RFP %s", requirement_key, rfp_id
+        )
+        raise HTTPException(
+            status_code=500, detail=f"Failed to get requirement: {exc}"
+        ) from exc
+
+    if record is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"Requirement '{requirement_key}' not found for RFP '{rfp_id}'"
+            ),
+        )
+
+    source = SourceReference(
+        doc_id=record.doc_id,
+        source_filename=None,
+        page_number=record.page_number,
+        character_start=record.character_start,
+        character_end=record.character_end,
+    )
+    return RequirementDetailResponse(requirement=record, source=source)

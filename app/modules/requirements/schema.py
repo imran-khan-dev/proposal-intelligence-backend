@@ -69,6 +69,15 @@ class RequirementListResponse(BaseModel):
     )
 
 
+class RfpRequirementsListResponse(BaseModel):
+    """Response body for GET /api/rfps/{rfp_id}/requirements."""
+
+    rfp_id: str = Field(..., description="RFP identifier")
+    requirements: List[RequirementRecord] = Field(
+        default_factory=list, description="Extracted requirements for the RFP"
+    )
+
+
 class ExtractionStatusResponse(BaseModel):
     """Response body for GET /api/requirements/{doc_id}/status."""
 

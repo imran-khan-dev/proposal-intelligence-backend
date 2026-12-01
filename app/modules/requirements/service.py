@@ -148,3 +148,22 @@ async def get_status(
 ) -> Optional[ExtractionRunRecord]:
     """Return the latest extraction run status for a document, or ``None``."""
     return await repo.get_latest_run(workspace_id, doc_id)
+
+
+async def list_requirements_for_rfp(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    repo: RequirementRepository,
+) -> List[RequirementRecord]:
+    """Return requirements associated with an RFP in a workspace."""
+    return await repo.list_requirements_for_rfp(workspace_id, rfp_id)
+
+
+async def get_requirement_for_rfp(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    requirement_key: str,
+    repo: RequirementRepository,
+) -> Optional[RequirementRecord]:
+    """Return a single requirement for an RFP, or ``None``."""
+    return await repo.get_requirement_for_rfp(workspace_id, rfp_id, requirement_key)

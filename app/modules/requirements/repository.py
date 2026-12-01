@@ -94,6 +94,23 @@ class RequirementRepository(ABC):
         """Return the primary key UUID of a requirement by key."""
         ...
 
+    @abstractmethod
+    async def list_requirements_for_rfp(
+        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
+    ) -> List[RequirementRecord]:
+        """Return requirements associated with an RFP in a workspace."""
+        ...
+
+    @abstractmethod
+    async def get_requirement_for_rfp(
+        self,
+        workspace_id: uuid.UUID,
+        rfp_id: uuid.UUID,
+        requirement_key: str,
+    ) -> Optional[RequirementRecord]:
+        """Return a single requirement for an RFP, or ``None``."""
+        ...
+
 
 def _run_to_record(run: ExtractionRun) -> ExtractionRunRecord:
     return ExtractionRunRecord(
@@ -316,6 +333,40 @@ class PostgresRequirementRepository(RequirementRepository):
             result = await session.execute(stmt)
             return result.scalar_one_or_none()
 
+    async def list_requirements_for_rfp(
+        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
+    ) -> List[RequirementRecord]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(Requirement)
+                .where(
+                    Requirement.workspace_id == workspace_id,
+                    Requirement.rfp_id == rfp_id,
+                )
+                .order_by(Requirement.page_number, Requirement.character_start)
+            )
+            result = await session.execute(stmt)
+            return [_req_to_record(r) for r in result.scalars().all()]
+
+    async def get_requirement_for_rfp(
+        self,
+        workspace_id: uuid.UUID,
+        rfp_id: uuid.UUID,
+        requirement_key: str,
+    ) -> Optional[RequirementRecord]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(Requirement)
+                .where(
+                    Requirement.workspace_id == workspace_id,
+                    Requirement.rfp_id == rfp_id,
+                    Requirement.requirement_key == requirement_key,
+                )
+            )
+            result = await session.execute(stmt)
+            req = result.scalar_one_or_none()
+            return _req_to_record(req) if req is not None else None
+
 
 class InMemoryRequirementRepository(RequirementRepository):
     """Deterministic in-memory repository for tests."""
@@ -430,4 +481,28 @@ class InMemoryRequirementRepository(RequirementRepository):
             if req.requirement_key == requirement_key:
                 # Generate a deterministic UUID from the requirement key
                 return uuid.uuid5(uuid.NAMESPACE_DNS, requirement_key)
+        return None
+
+    async def list_requirements_for_rfp(
+        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
+    ) -> List[RequirementRecord]:
+        result: List[RequirementRecord] = []
+        for run_id, reqs in self._requirements.items():
+            if (
+                self._run_workspaces.get(run_id) == workspace_id
+                and self._run_rfp_ids.get(run_id) == rfp_id
+            ):
+                result.extend(reqs)
+        result.sort(key=lambda r: (r.page_number, r.character_start))
+        return result
+
+    async def get_requirement_for_rfp(
+        self,
+        workspace_id: uuid.UUID,
+        rfp_id: uuid.UUID,
+        requirement_key: str,
+    ) -> Optional[RequirementRecord]:
+        for r in await self.list_requirements_for_rfp(workspace_id, rfp_id):
+            if r.requirement_key == requirement_key:
+                return r
         return None
