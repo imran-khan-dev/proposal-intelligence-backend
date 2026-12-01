@@ -41,6 +41,13 @@ class Rfp(Base):
 
     document: Mapped[Optional["Document"]] = relationship("Document", back_populates="rfp", lazy="selectin")
 
-    def sync_document_lifecycle(self, status: str) -> None:
+    def sync_document_lifecycle(
+        self,
+        status: str,
+        trashed_at: Optional[datetime] = None,
+        retention_expires_at: Optional[datetime] = None,
+    ) -> None:
         if self.document is not None:
             self.document.lifecycle_status = status
+            self.document.trashed_at = trashed_at
+            self.document.retention_expires_at = retention_expires_at

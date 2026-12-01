@@ -7,12 +7,16 @@ from app.modules.rfp_analyze.controller import (
     analyze_rfp_controller,
     get_rfp_controller,
     list_rfps_controller,
+    restore_rfp_controller,
+    trash_rfp_controller,
     upload_rfp_controller,
 )
 from app.modules.rfp_analyze.schema import (
     RFPAnalysis,
     RfpListResponse,
     RfpResponse,
+    RfpRestoreResponse,
+    RfpTrashResponse,
     RfpUploadResponse,
 )
 
@@ -57,3 +61,33 @@ async def analyze_rfp_route(
 ) -> RFPAnalysis:
     """Analyze an uploaded RFP PDF and return structured results."""
     return await analyze_rfp_controller(file)
+
+
+@router.delete("/{rfp_id}", response_model=RfpTrashResponse)
+async def trash_rfp_route(
+    rfp_id: str,
+    workspace_id: Optional[str] = None,
+) -> RfpTrashResponse:
+    """Trash an RFP in the resolved workspace.
+
+    Delegates to the service layer. Returns 404 if the RFP is missing,
+    ineligible (wrong workspace, permanently deleted, or not in uploaded
+    status), or does not exist.
+    """
+    workspace_id = resolve_workspace_id()
+    return await trash_rfp_controller(rfp_id, workspace_id=workspace_id)
+
+
+@router.post("/{rfp_id}/restore", response_model=RfpRestoreResponse)
+async def restore_rfp_route(
+    rfp_id: str,
+    workspace_id: Optional[str] = None,
+) -> RfpRestoreResponse:
+    """Restore a trashed RFP in the resolved workspace.
+
+    Delegates to the service layer. Returns 404 if the RFP is missing,
+    ineligible (wrong workspace, permanently deleted, or not in trashed
+    status), or does not exist.
+    """
+    workspace_id = resolve_workspace_id()
+    return await restore_rfp_controller(rfp_id, workspace_id=workspace_id)

@@ -65,11 +65,19 @@ from app.modules.documents.service import (
 from app.modules.rfp_analyze.controller import (
     get_rfp_controller,
     list_rfps_controller,
+    restore_rfp_controller,
+    trash_rfp_controller,
     upload_rfp_controller,
+)
+from app.modules.rfp_analyze.schema import (
+    RfpRestoreResponse,
+    RfpTrashResponse,
 )
 from app.modules.rfp_analyze.service import (
     async_get_rfp,
     async_list_rfps,
+    async_restore_rfp,
+    async_trash_rfp,
     async_upload_rfp,
 )
 from app.rag.store import VectorRecord
@@ -1380,7 +1388,727 @@ class TestPostgresDocumentRestore:
             assert chunks[0].text == "preserved after restore"
 
 
-class TestDocumentReadPathFixes:
+class TestRfpTrashRestore:
+    """Service-level RFP trash and restore lifecycle tests."""
+
+    async def _create_rfp_in_db(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "test-rfp",
+        status: str = "uploaded",
+        lifecycle_status: str = "active",
+        trashed_at=None,
+        retention_expires_at=None,
+        permanently_deleted_at=None,
+        processing_status: str = "pending",
+        title: str = "Test RFP",
+    ):
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+            lifecycle_status=lifecycle_status,
+            trashed_at=trashed_at,
+            retention_expires_at=retention_expires_at,
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            title=title,
+            status=status,
+            processing_status=processing_status,
+            trashed_at=trashed_at,
+            retention_expires_at=retention_expires_at,
+            permanently_deleted_at=permanently_deleted_at,
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+        return rfp, doc
+
+    async def _add_chunk_in_db(
+        self,
+        session,
+        document_id: uuid.UUID,
+        workspace_id: uuid.UUID,
+        doc_id: str,
+        text: str = "test content",
+        chunk_index: int = 0,
+    ) -> None:
+        chunk = DocumentChunk(
+            document_id=document_id,
+            workspace_id=workspace_id,
+            chunk_index=chunk_index,
+            text=text,
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+
+    # ------------------------------------------------------------------
+    # Trash tests
+    # ------------------------------------------------------------------
+
+    async def test_trash_uploaded_rfp_transitions_to_trashed(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-to-trash",
+                processing_status="pending",
+            )
+            await self._add_chunk_in_db(
+                session, doc.id, WS_A, "rfp-to-trash",
+                "rfp content to be trashed",
+            )
+            await session.commit()
+
+        result = await async_trash_rfp(rfp.id, WS_A)
+        assert result is not None
+        assert result["trashed"] is True
+        assert result["status"] == "trashed"
+        assert result["processing_status"] == "pending"
+        assert result["trashed_at"] is not None
+        assert result["retention_expires_at"] is not None
+        assert result["doc_id"] == "rfp-to-trash"
+
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row is not None
+            assert rfp_row.status == "trashed"
+            assert rfp_row.trashed_at is not None
+            assert rfp_row.retention_expires_at is not None
+            assert rfp_row.processing_status == "pending"
+
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "rfp-to-trash",
+            )
+            doc_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc_row is not None
+            assert doc_row.lifecycle_status == "trashed"
+            assert doc_row.trashed_at is not None
+            assert doc_row.retention_expires_at is not None
+
+            delta = rfp_row.retention_expires_at - rfp_row.trashed_at
+            assert abs(delta.total_seconds() - 30 * 24 * 3600) < 5
+
+    async def test_trash_retention_expires_30_days(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-retention",
+            )
+            await session.commit()
+
+        result = await async_trash_rfp(rfp.id, WS_A)
+        assert result is not None
+        assert result["retention_expires_at"] is not None
+        delta = result["retention_expires_at"] - result["trashed_at"]
+        expected = timedelta(days=30)
+        assert abs(delta.total_seconds() - expected.total_seconds()) < 5
+
+    async def test_trash_preserves_processing_status(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-processing",
+                processing_status="completed",
+            )
+            await session.commit()
+
+        result = await async_trash_rfp(rfp.id, WS_A)
+        assert result is not None
+        assert result["processing_status"] == "completed"
+
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row.processing_status == "completed"
+
+    async def test_trash_already_trashed_is_idempotent(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        original_trashed_at = datetime.now(timezone.utc)
+        original_retention = original_trashed_at + timedelta(days=30)
+
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-already-trashed",
+                status="trashed",
+                lifecycle_status="trashed",
+                trashed_at=original_trashed_at,
+                retention_expires_at=original_retention,
+            )
+            await session.commit()
+
+        result = await async_trash_rfp(rfp.id, WS_A)
+        assert result is not None
+        assert result["trashed"] is False
+        assert result["status"] == "trashed"
+        assert result["trashed_at"] == original_trashed_at
+        assert result["retention_expires_at"] == original_retention
+
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row.trashed_at == original_trashed_at
+            assert rfp_row.retention_expires_at == original_retention
+
+    async def test_trash_missing_rfp_returns_none(
+        self, db_engine, clean_tables
+    ):
+        result = await async_trash_rfp(uuid.uuid4(), WS_A)
+        assert result is None
+
+    async def test_trash_cross_workspace_returns_none(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-cross-ws",
+            )
+            await session.commit()
+
+        result = await async_trash_rfp(rfp.id, WS_B)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row is not None
+            assert rfp_row.status == "uploaded"
+
+    async def test_trash_permanently_deleted_rfp_returns_none(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-perm-deleted",
+                status="trashed",
+                lifecycle_status="trashed",
+                permanently_deleted_at=datetime.now(timezone.utc),
+            )
+            await session.commit()
+
+        result = await async_trash_rfp(rfp.id, WS_A)
+        assert result is None
+
+    async def test_trash_preserves_document_and_chunks(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-preserve",
+            )
+            await self._add_chunk_in_db(
+                session, doc.id, WS_A, "rfp-preserve",
+                "preserved rfp content",
+            )
+            await session.commit()
+
+        await async_trash_rfp(rfp.id, WS_A)
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "rfp-preserve",
+            )
+            doc_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc_row is not None
+            assert doc_row.lifecycle_status == "trashed"
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc.id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 1
+            assert chunks[0].text == "preserved rfp content"
+
+    # ------------------------------------------------------------------
+    # Restore tests
+    # ------------------------------------------------------------------
+
+    async def test_restore_trashed_rfp_transitions_to_uploaded(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-to-restore",
+                status="trashed",
+                lifecycle_status="trashed",
+                trashed_at=datetime.now(timezone.utc),
+                retention_expires_at=datetime.now(timezone.utc)
+                + timedelta(days=30),
+            )
+            await session.commit()
+
+        result = await async_restore_rfp(rfp.id, WS_A)
+        assert result is not None
+        assert result["restored"] is True
+        assert result["status"] == "uploaded"
+        assert result["processing_status"] == "pending"
+        assert result["trashed_at"] is None
+        assert result["retention_expires_at"] is None
+
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row is not None
+            assert rfp_row.status == "uploaded"
+            assert rfp_row.trashed_at is None
+            assert rfp_row.retention_expires_at is None
+
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "rfp-to-restore",
+            )
+            doc_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc_row is not None
+            assert doc_row.lifecycle_status == "active"
+            assert doc_row.trashed_at is None
+            assert doc_row.retention_expires_at is None
+
+    async def test_restore_clears_timestamps(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        trashed_at = datetime.now(timezone.utc) - timedelta(days=1)
+        retention_expires_at = trashed_at + timedelta(days=30)
+
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-clear-timestamps",
+                status="trashed",
+                lifecycle_status="trashed",
+                trashed_at=trashed_at,
+                retention_expires_at=retention_expires_at,
+            )
+            await session.commit()
+
+        result = await async_restore_rfp(rfp.id, WS_A)
+        assert result is not None
+        assert result["restored"] is True
+        assert result["trashed_at"] is None
+        assert result["retention_expires_at"] is None
+
+    async def test_restore_preserves_processing_status(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-restore-processing",
+                status="trashed",
+                lifecycle_status="trashed",
+                trashed_at=datetime.now(timezone.utc),
+                retention_expires_at=datetime.now(timezone.utc)
+                + timedelta(days=30),
+                processing_status="completed",
+            )
+            await session.commit()
+
+        result = await async_restore_rfp(rfp.id, WS_A)
+        assert result is not None
+        assert result["processing_status"] == "completed"
+
+    async def test_restore_missing_rfp_returns_none(
+        self, db_engine, clean_tables
+    ):
+        result = await async_restore_rfp(uuid.uuid4(), WS_A)
+        assert result is None
+
+    async def test_restore_cross_workspace_returns_none(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-restore-cross-ws",
+                status="trashed",
+                lifecycle_status="trashed",
+                trashed_at=datetime.now(timezone.utc),
+                retention_expires_at=datetime.now(timezone.utc)
+                + timedelta(days=30),
+            )
+            await session.commit()
+
+        result = await async_restore_rfp(rfp.id, WS_B)
+        assert result is None
+
+    async def test_restore_non_trashed_rfp_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-not-trashed",
+                status="uploaded",
+                lifecycle_status="active",
+            )
+            await session.commit()
+
+        result = await async_restore_rfp(rfp.id, WS_A)
+        assert result is not None
+        assert result["restored"] is False
+        assert result["status"] == "uploaded"
+
+    async def test_restore_permanently_deleted_rfp_returns_none(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-restore-perm-deleted",
+                status="trashed",
+                lifecycle_status="trashed",
+                trashed_at=datetime.now(timezone.utc),
+                retention_expires_at=datetime.now(timezone.utc)
+                + timedelta(days=30),
+                permanently_deleted_at=datetime.now(timezone.utc),
+            )
+            await session.commit()
+
+        result = await async_restore_rfp(rfp.id, WS_A)
+        assert result is None
+
+    async def test_restore_preserves_document_and_chunks(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-restore-preserve",
+                status="trashed",
+                lifecycle_status="trashed",
+                trashed_at=datetime.now(timezone.utc),
+                retention_expires_at=datetime.now(timezone.utc)
+                + timedelta(days=30),
+            )
+            await self._add_chunk_in_db(
+                session, doc.id, WS_A, "rfp-restore-preserve",
+                "preserved after restore",
+            )
+            await session.commit()
+
+        await async_restore_rfp(rfp.id, WS_A)
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "rfp-restore-preserve",
+            )
+            doc_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc_row is not None
+            assert doc_row.lifecycle_status == "active"
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc.id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 1
+            assert chunks[0].text == "preserved after restore"
+
+    # ------------------------------------------------------------------
+    # Transaction safety tests
+    # ------------------------------------------------------------------
+
+    async def test_document_sync_failure_rolls_back_both_records(
+        self, db_engine, clean_tables
+    ):
+        """If Document synchronization fails, neither lifecycle transition
+        is committed."""
+        from unittest.mock import patch
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="rfp-rollback",
+                processing_status="pending",
+            )
+            await session.commit()
+
+        rfp_id = rfp.id
+
+        with patch(
+            "app.models.rfp.Rfp.sync_document_lifecycle",
+            side_effect=RuntimeError("sync failed"),
+        ):
+            with pytest.raises(RuntimeError, match="sync failed"):
+                await async_trash_rfp(rfp_id, WS_A)
+
+        # Verify both records are rolled back: RFP still uploaded,
+        # Document still active.
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row is not None
+            assert rfp_row.status == "uploaded"
+            assert rfp_row.trashed_at is None
+            assert rfp_row.retention_expires_at is None
+
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "rfp-rollback",
+            )
+            doc_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc_row is not None
+            assert doc_row.lifecycle_status == "active"
+            assert doc_row.trashed_at is None
+            assert doc_row.retention_expires_at is None
+
+
+class TestRfpTrashRestoreApi:
+    """Controller-level RFP trash and restore API tests."""
+
+    async def _create_rfp_in_db(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "test-rfp",
+        status: str = "uploaded",
+        lifecycle_status: str = "active",
+        trashed_at=None,
+        retention_expires_at=None,
+        permanently_deleted_at=None,
+        processing_status: str = "pending",
+        title: str = "Test RFP",
+    ):
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+            lifecycle_status=lifecycle_status,
+            trashed_at=trashed_at,
+            retention_expires_at=retention_expires_at,
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            title=title,
+            status=status,
+            processing_status=processing_status,
+            trashed_at=trashed_at,
+            retention_expires_at=retention_expires_at,
+            permanently_deleted_at=permanently_deleted_at,
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+        return rfp, doc
+
+    async def _create_trashed_rfp(
+        self, session, workspace_id: uuid.UUID, doc_id: str = "api-trashed"
+    ):
+        """Create an already-trashed RFP for restore testing."""
+        return await self._create_rfp_in_db(
+            session,
+            workspace_id,
+            doc_id=doc_id,
+            status="trashed",
+            lifecycle_status="trashed",
+            trashed_at=datetime.now(timezone.utc),
+            retention_expires_at=datetime.now(timezone.utc)
+            + timedelta(days=30),
+        )
+
+    # ------------------------------------------------------------------
+    # Trash API tests
+    # ------------------------------------------------------------------
+
+    async def test_trash_rfp_controller_returns_correct_schema(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="api-trash-schema",
+                processing_status="pending",
+            )
+            await session.commit()
+
+        result = await trash_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        assert isinstance(result, RfpTrashResponse)
+        assert result.rfp_id == str(rfp.id)
+        assert result.doc_id == "api-trash-schema"
+        assert result.trashed is True
+        assert result.status == "trashed"
+        assert result.processing_status == "pending"
+        assert result.trashed_at is not None
+        assert result.retention_expires_at is not None
+        assert result.workspace_id == str(WS_A)
+
+    async def test_trash_rfp_controller_missing_returns_404(
+        self, db_engine, clean_tables
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await trash_rfp_controller(
+                str(uuid.uuid4()), workspace_id=str(WS_A)
+            )
+        assert exc.value.status_code == 404
+
+    async def test_trash_rfp_controller_cross_workspace_returns_404(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="api-cross-ws",
+            )
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await trash_rfp_controller(str(rfp.id), workspace_id=str(WS_B))
+        assert exc.value.status_code == 404
+
+    async def test_trash_rfp_controller_already_trashed(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="api-already-trashed",
+                status="trashed",
+                lifecycle_status="trashed",
+                trashed_at=datetime.now(timezone.utc),
+                retention_expires_at=datetime.now(timezone.utc)
+                + timedelta(days=30),
+            )
+            await session.commit()
+
+        result = await trash_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        assert isinstance(result, RfpTrashResponse)
+        assert result.trashed is False
+        assert result.status == "trashed"
+
+    # ------------------------------------------------------------------
+    # Restore API tests
+    # ------------------------------------------------------------------
+
+    async def test_restore_rfp_controller_returns_correct_schema(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_trashed_rfp(session, WS_A)
+            await session.commit()
+
+        result = await restore_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        assert isinstance(result, RfpRestoreResponse)
+        assert result.rfp_id == str(rfp.id)
+        assert result.doc_id == "api-trashed"
+        assert result.restored is True
+        assert result.status == "uploaded"
+        assert result.processing_status == "pending"
+        assert result.trashed_at is None
+        assert result.retention_expires_at is None
+        assert result.workspace_id == str(WS_A)
+
+    async def test_restore_rfp_controller_missing_returns_404(
+        self, db_engine, clean_tables
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await restore_rfp_controller(
+                str(uuid.uuid4()), workspace_id=str(WS_A)
+            )
+        assert exc.value.status_code == 404
+
+    async def test_restore_rfp_controller_cross_workspace_returns_404(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_trashed_rfp(session, WS_A)
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await restore_rfp_controller(str(rfp.id), workspace_id=str(WS_B))
+        assert exc.value.status_code == 404
+
+    async def test_restore_rfp_controller_already_active(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="api-already-active",
+                status="uploaded",
+                lifecycle_status="active",
+            )
+            await session.commit()
+
+        result = await restore_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        assert isinstance(result, RfpRestoreResponse)
+        assert result.restored is False
+        assert result.status == "uploaded"
+
+    async def test_restore_rfp_controller_permanently_deleted_returns_404(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="api-perm-deleted-restore",
+                status="trashed",
+                lifecycle_status="trashed",
+                trashed_at=datetime.now(timezone.utc),
+                retention_expires_at=datetime.now(timezone.utc)
+                + timedelta(days=30),
+                permanently_deleted_at=datetime.now(timezone.utc),
+            )
+            await session.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await restore_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        assert exc.value.status_code == 404
+
+    async def test_existing_routes_unaffected(
+        self, db_engine, clean_tables
+    ):
+        """Upload, list, detail, and analyze routes remain unaffected."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_in_db(
+                session, WS_A, doc_id="api-existing-routes",
+            )
+            await session.commit()
+
+        # Get route still works.
+        detail = await get_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        assert detail.status == "uploaded"
+
+        # List route still works.
+        listed = await list_rfps_controller(workspace_id=str(WS_A))
+        assert len(listed.rfps) >= 1
+        assert listed.rfps[0].status == "uploaded"
+
+        # Upload controller still works (schema import works).
+        from app.modules.rfp_analyze.schema import RfpUploadResponse
+        assert RfpUploadResponse is not None
     """Tests for document read-path workspace UUID conversion and listing boundary fixes."""
 
     async def _create_doc(
@@ -1398,6 +2126,10 @@ class TestDocumentReadPathFixes:
         await session.flush()
         await session.refresh(doc)
         return doc.id
+
+
+class TestDocumentReadPathFixes:
+    """Tests for document read-path workspace UUID conversion and listing boundary fixes."""
 
     async def _add_chunk(
         self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,

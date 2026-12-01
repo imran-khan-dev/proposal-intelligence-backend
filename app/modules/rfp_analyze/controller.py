@@ -10,11 +10,15 @@ from app.modules.rfp_analyze.schema import (
     RFPAnalysis,
     RfpListResponse,
     RfpResponse,
+    RfpRestoreResponse,
+    RfpTrashResponse,
     RfpUploadResponse,
 )
 from app.modules.rfp_analyze.service import (
     async_get_rfp,
     async_list_rfps,
+    async_restore_rfp,
+    async_trash_rfp,
     async_upload_rfp,
     analyze_rfp,
 )
@@ -215,6 +219,97 @@ async def get_rfp_controller(
         doc_id=result["doc_id"],
         title=result["title"],
         issuing_organization=result["issuing_organization"],
+        status=result["status"],
+        processing_status=result["processing_status"],
+        trashed_at=result["trashed_at"],
+        retention_expires_at=result["retention_expires_at"],
+        permanently_deleted_at=result["permanently_deleted_at"],
+        workspace_id=result["workspace_id"],
+    )
+
+
+async def trash_rfp_controller(
+    rfp_id: str, workspace_id: Optional[str] = None
+) -> RfpTrashResponse:
+    """Trash an RFP in the resolved workspace.
+
+    Delegates to the service layer. Returns 404 if the RFP is missing,
+    ineligible (wrong workspace, permanently deleted, or not in uploaded
+    status), or does not exist.
+    """
+    ws_uuid = _resolve_workspace_id(workspace_id)
+
+    try:
+        rfp_uuid = uuid.UUID(rfp_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(
+            status_code=404,
+            detail=f"RFP '{rfp_id}' not found",
+        ) from None
+
+    try:
+        result = await async_trash_rfp(rfp_uuid, ws_uuid)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to trash RFP: {exc}",
+        ) from exc
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"RFP '{rfp_id}' not found",
+        )
+
+    return RfpTrashResponse(
+        rfp_id=result["rfp_id"],
+        doc_id=result["doc_id"],
+        trashed=result["trashed"],
+        status=result["status"],
+        processing_status=result["processing_status"],
+        trashed_at=result["trashed_at"],
+        retention_expires_at=result["retention_expires_at"],
+        workspace_id=result["workspace_id"],
+    )
+
+
+async def restore_rfp_controller(
+    rfp_id: str, workspace_id: Optional[str] = None
+) -> RfpRestoreResponse:
+    """Restore a trashed RFP in the resolved workspace.
+
+    Delegates to the service layer. Returns 404 if the RFP is missing,
+    ineligible (wrong workspace, permanently deleted, or not in trashed
+    status), or does not exist.
+    """
+    ws_uuid = _resolve_workspace_id(workspace_id)
+
+    try:
+        rfp_uuid = uuid.UUID(rfp_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(
+            status_code=404,
+            detail=f"RFP '{rfp_id}' not found",
+        ) from None
+
+    try:
+        result = await async_restore_rfp(rfp_uuid, ws_uuid)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to restore RFP: {exc}",
+        ) from exc
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"RFP '{rfp_id}' not found",
+        )
+
+    return RfpRestoreResponse(
+        rfp_id=result["rfp_id"],
+        doc_id=result["doc_id"],
+        restored=result["restored"],
         status=result["status"],
         processing_status=result["processing_status"],
         trashed_at=result["trashed_at"],

@@ -1,7 +1,7 @@
 import logging
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from pypdf import PdfReader
@@ -305,3 +305,210 @@ async def async_get_rfp(
         "permanently_deleted_at": rfp.permanently_deleted_at,
         "workspace_id": str(rfp.workspace_id),
     }
+
+
+# ---------------------------------------------------------------------------
+# RFP lifecycle operations (trash / restore)
+# ---------------------------------------------------------------------------
+
+
+async def async_trash_rfp(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> Optional[dict]:
+    """Trash an RFP and synchronize its backing Document lifecycle.
+
+    Only an RFP with ``status == "uploaded"`` is eligible for a new Trash
+    transition.  Sets ``status = "trashed"``, ``trashed_at`` to the current
+    UTC time, and ``retention_expires_at`` to 30 days after ``trashed_at``.
+    The backing Document is synchronized as a subordinate record:
+    ``lifecycle_status = "trashed"`` with matching timestamps.
+
+    ``processing_status`` is preserved exactly as it was.  The backing
+    Document, its chunks, and uploaded content are preserved.
+
+    Both lifecycle updates occur within a single database transaction.
+
+    Args:
+        rfp_id: RFP UUID to trash.
+        workspace_id: Workspace UUID the RFP belongs to.
+
+    Returns:
+        A dict with RFP lifecycle info when the RFP exists, or ``None`` when
+        no RFP matches ``rfp_id`` in ``workspace_id``, the RFP is
+        permanently deleted, or the RFP is not in ``uploaded`` status.
+        The dict includes a ``trashed`` key: ``True`` when the RFP was
+        newly trashed, ``False`` when it was already trashed (retention
+        period is not reset).
+    """
+    from sqlalchemy.orm import selectinload
+
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = (
+            select(Rfp)
+            .options(selectinload(Rfp.document))
+            .where(
+                Rfp.id == rfp_id,
+                Rfp.workspace_id == workspace_id,
+            )
+        )
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+
+        if rfp is None:
+            return None
+
+        # Permanently deleted RFPs are not exposed.
+        if rfp.permanently_deleted_at is not None:
+            return None
+
+        # Already trashed: idempotent, do not reset timestamps.
+        if rfp.status == "trashed":
+            await session.refresh(rfp)
+            if rfp.document is not None:
+                await session.refresh(rfp.document)
+            return {
+                "rfp_id": str(rfp.id),
+                "doc_id": rfp.document.doc_id if rfp.document else "",
+                "trashed": False,
+                "status": rfp.status,
+                "processing_status": rfp.processing_status,
+                "trashed_at": rfp.trashed_at,
+                "retention_expires_at": rfp.retention_expires_at,
+                "workspace_id": str(rfp.workspace_id),
+            }
+
+        # Only uploaded RFPs can be trashed.
+        if rfp.status != "uploaded":
+            return None
+
+        now = datetime.now(timezone.utc)
+        rfp.status = "trashed"
+        rfp.trashed_at = now
+        rfp.retention_expires_at = now + timedelta(days=30)
+
+        # Synchronize backing Document lifecycle (subordinate record).
+        rfp.sync_document_lifecycle(
+            status="trashed",
+            trashed_at=now,
+            retention_expires_at=now + timedelta(days=30),
+        )
+
+        await session.commit()
+        await session.refresh(rfp)
+        if rfp.document is not None:
+            await session.refresh(rfp.document)
+
+        return {
+            "rfp_id": str(rfp.id),
+            "doc_id": rfp.document.doc_id if rfp.document else "",
+            "trashed": True,
+            "status": rfp.status,
+            "processing_status": rfp.processing_status,
+            "trashed_at": rfp.trashed_at,
+            "retention_expires_at": rfp.retention_expires_at,
+            "workspace_id": str(rfp.workspace_id),
+        }
+
+
+async def async_restore_rfp(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> Optional[dict]:
+    """Restore a trashed RFP and synchronize its backing Document lifecycle.
+
+    Only an RFP with ``status == "trashed"`` and
+    ``permanently_deleted_at IS NULL`` is eligible.  Sets ``status =
+    "uploaded"`` and clears ``trashed_at`` and ``retention_expires_at``.
+    The backing Document is synchronized as a subordinate record:
+    ``lifecycle_status = "active"`` with cleared timestamps.
+
+    ``processing_status`` is preserved exactly as it was.  All RFP
+    requirements, evaluation records, Document data, and chunks are preserved.
+
+    Both lifecycle updates occur within a single database transaction.
+
+    Args:
+        rfp_id: RFP UUID to restore.
+        workspace_id: Workspace UUID the RFP belongs to.
+
+    Returns:
+        A dict with RFP lifecycle info when the RFP exists, or ``None`` when
+        no RFP matches ``rfp_id`` in ``workspace_id``, the RFP is
+        permanently deleted, or the RFP is not in ``trashed`` status.
+        The dict includes a ``restored`` key: ``True`` when the RFP was
+        newly restored, ``False`` when it was already active (no unrelated
+        fields changed).
+    """
+    from sqlalchemy.orm import selectinload
+
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = (
+            select(Rfp)
+            .options(selectinload(Rfp.document))
+            .where(
+                Rfp.id == rfp_id,
+                Rfp.workspace_id == workspace_id,
+            )
+        )
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+
+        if rfp is None:
+            return None
+
+        # Permanently deleted RFPs cannot be restored.
+        if rfp.permanently_deleted_at is not None:
+            return None
+
+        # Only trashed RFPs are eligible for restore.
+        if rfp.status != "trashed":
+            # Already active: idempotent, no unrelated fields changed.
+            if rfp.status == "uploaded":
+                await session.refresh(rfp)
+                if rfp.document is not None:
+                    await session.refresh(rfp.document)
+                return {
+                    "rfp_id": str(rfp.id),
+                    "doc_id": rfp.document.doc_id if rfp.document else "",
+                    "restored": False,
+                    "status": rfp.status,
+                    "processing_status": rfp.processing_status,
+                    "trashed_at": rfp.trashed_at,
+                    "retention_expires_at": rfp.retention_expires_at,
+                    "permanently_deleted_at": rfp.permanently_deleted_at,
+                    "workspace_id": str(rfp.workspace_id),
+                }
+            # Ineligible status (not trashed, not uploaded).
+            return None
+
+        # Transition trashed -> uploaded.
+        rfp.status = "uploaded"
+        rfp.trashed_at = None
+        rfp.retention_expires_at = None
+
+        # Synchronize backing Document lifecycle (subordinate record).
+        rfp.sync_document_lifecycle(
+            status="active",
+            trashed_at=None,
+            retention_expires_at=None,
+        )
+
+        await session.commit()
+        await session.refresh(rfp)
+        if rfp.document is not None:
+            await session.refresh(rfp.document)
+
+        return {
+            "rfp_id": str(rfp.id),
+            "doc_id": rfp.document.doc_id if rfp.document else "",
+            "restored": True,
+            "status": rfp.status,
+            "processing_status": rfp.processing_status,
+            "trashed_at": rfp.trashed_at,
+            "retention_expires_at": rfp.retention_expires_at,
+            "permanently_deleted_at": rfp.permanently_deleted_at,
+            "workspace_id": str(rfp.workspace_id),
+        }

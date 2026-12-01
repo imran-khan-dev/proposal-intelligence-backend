@@ -65,3 +65,52 @@ class RfpUploadResponse(BaseModel):
     workspace_id: Optional[str] = Field(
         None, description="Workspace the RFP belongs to"
     )
+
+
+class RfpTrashResponse(BaseModel):
+    """Response body for DELETE /api/rfp/{rfp_id}."""
+
+    rfp_id: str = Field(..., description="RFP identifier")
+    doc_id: str = Field(..., description="Backing document ID")
+    trashed: bool = Field(
+        ..., description="True when the RFP was newly trashed; False when already trashed"
+    )
+    status: str = Field(..., description="RFP lifecycle status after the operation")
+    processing_status: str = Field(
+        ..., description="Analysis pipeline status (preserved)"
+    )
+    trashed_at: Optional[datetime] = Field(
+        None, description="UTC timestamp when the RFP was trashed"
+    )
+    retention_expires_at: Optional[datetime] = Field(
+        None, description="UTC timestamp when trash retention expires"
+    )
+    workspace_id: Optional[str] = Field(
+        None, description="Workspace the RFP belongs to"
+    )
+
+
+class RfpRestoreResponse(BaseModel):
+    """Response body for POST /api/rfp/{rfp_id}/restore."""
+
+    rfp_id: str = Field(..., description="RFP identifier")
+    doc_id: str = Field(..., description="Backing document ID")
+    restored: bool = Field(
+        ..., description="True when the RFP was newly restored; False when already active"
+    )
+    status: str = Field(..., description="RFP lifecycle status after the operation")
+    processing_status: str = Field(
+        ..., description="Analysis pipeline status (preserved)"
+    )
+    trashed_at: Optional[datetime] = Field(
+        None, description="UTC timestamp when the RFP was trashed (cleared on restore)"
+    )
+    retention_expires_at: Optional[datetime] = Field(
+        None, description="UTC timestamp when trash retention expires (cleared on restore)"
+    )
+    permanently_deleted_at: Optional[datetime] = Field(
+        None, description="UTC timestamp when the RFP was permanently deleted"
+    )
+    workspace_id: Optional[str] = Field(
+        None, description="Workspace the RFP belongs to"
+    )
