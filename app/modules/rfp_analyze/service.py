@@ -5,13 +5,15 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from pypdf import PdfReader
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.ai.factory import get_rfp_provider
 from app.ai.embeddings import EmbeddingProvider
 from app.core.database import get_async_session_factory
 from app.core.workspace import workspace_id_str
 from app.models.document import Document
+from app.models.evaluation_run import EvaluationRun
+from app.models.requirement import Requirement
 from app.models.rfp import Rfp
 from app.modules.documents.service import (
     async_ingest_document_from_text,
@@ -511,4 +513,127 @@ async def async_restore_rfp(
             "retention_expires_at": rfp.retention_expires_at,
             "permanently_deleted_at": rfp.permanently_deleted_at,
             "workspace_id": str(rfp.workspace_id),
+        }
+
+
+# ---------------------------------------------------------------------------
+# RFP permanent deletion
+# ---------------------------------------------------------------------------
+
+
+async def async_permanently_delete_rfp(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> Optional[dict]:
+    """Permanently delete a trashed RFP and its backing Document.
+
+    Only a trashed RFP that is not already permanently deleted is eligible.
+    Deletion occurs in a single transaction:
+
+    1. Delete the RFP's ``EvaluationRun`` records.
+    2. Set ``Requirement.rfp_id`` to ``NULL`` (and ``Requirement.document_id``
+       to ``NULL`` so requirements survive Document deletion) for all
+       requirements linked to this RFP, preserving them and their
+       ``workspace_id`` association.
+    3. Delete the ``Rfp`` row.
+    4. Delete the backing ``Document`` row; associated chunks are removed via
+       the established ORM cascade and DB-level ``ON DELETE CASCADE``.
+
+    The RFP's backing Document is subordinate and must not survive permanent
+    deletion.  This method does not call the company-Document permanent-delete
+    service, which has different eligibility rules.
+
+    Args:
+        rfp_id: RFP UUID to permanently delete.
+        workspace_id: Workspace UUID the RFP belongs to.
+
+    Returns:
+        A dict with ``rfp_id``, ``doc_id``, ``deleted=True``, and
+        ``workspace_id`` when the RFP was successfully deleted, or ``None``
+        when no RFP matches ``rfp_id`` in ``workspace_id``, the RFP is not
+        trashed, or the RFP is already permanently deleted.
+    """
+    from sqlalchemy.orm import selectinload
+
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = (
+            select(Rfp)
+            .options(selectinload(Rfp.document))
+            .where(
+                Rfp.id == rfp_id,
+                Rfp.workspace_id == workspace_id,
+            )
+        )
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+
+        if rfp is None:
+            return None
+
+        # Only trashed RFPs can be permanently deleted.
+        if rfp.status != "trashed":
+            return None
+
+        # Permanently deleted RFPs cannot be deleted again.
+        if rfp.permanently_deleted_at is not None:
+            return None
+
+        doc_id = rfp.document.doc_id if rfp.document else ""
+        doc_db_id = rfp.document.id if rfp.document else None
+        conn = await session.connection()
+
+        # 1. Delete the RFP's EvaluationRun records.
+        await conn.execute(
+            EvaluationRun.__table__.delete().where(
+                EvaluationRun.rfp_id == rfp_id
+            )
+        )
+
+        # 2. Set Requirement.rfp_id to NULL (and document_id to NULL so
+        # requirements survive backing Document deletion), preserving
+        # requirements and their workspace_id association.  Execute via the
+        # underlying DBAPI connection to guarantee immediate execution before
+        # the Document is deleted (which would otherwise cascade-delete
+        # requirements via Requirement.document_id ON DELETE CASCADE).
+        await conn.execute(
+            text(
+                "UPDATE requirements SET rfp_id = NULL, document_id = NULL "
+                "WHERE rfp_id = :rfp_id"
+            ),
+            {"rfp_id": rfp_id},
+        )
+
+        # 2b. Null out ExtractionRun.document_id so deleting the Document does
+        # not cascade-delete ExtractionRuns (which would in turn cascade-delete
+        # their Requirements via Requirement.run_id ON DELETE CASCADE).
+        if doc_db_id is not None:
+            await conn.execute(
+                text(
+                    "UPDATE extraction_runs SET document_id = NULL "
+                    "WHERE document_id = :doc_id"
+                ),
+                {"doc_id": doc_db_id},
+            )
+
+        # 3. Delete the Rfp row.
+        await conn.execute(
+            Rfp.__table__.delete().where(Rfp.id == rfp_id)
+        )
+
+        # 4. Delete the backing Document row; chunks are removed via the
+        # established ORM cascade (all, delete-orphan) and DB-level
+        # ON DELETE CASCADE on document_chunks.document_id.
+        if doc_db_id is not None:
+            await conn.execute(
+                Document.__table__.delete().where(Document.id == doc_db_id)
+            )
+
+        await session.commit()
+
+        return {
+            "rfp_id": str(rfp_id),
+            "doc_id": doc_id,
+            "deleted": True,
+            "workspace_id": str(workspace_id),
         }

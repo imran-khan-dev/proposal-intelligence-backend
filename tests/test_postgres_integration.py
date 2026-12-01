@@ -33,7 +33,9 @@ from app.core.database import (
 )
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
+from app.models.evaluation_run import EvaluationRun
 from app.models.extraction_run import ExtractionRun
+from app.models.requirement import Requirement
 from app.models.rfp import Rfp
 from app.modules.drafting.assessment import ComplianceStatus
 from app.modules.drafting.generation import (
@@ -62,6 +64,7 @@ from app.modules.documents.service import (
     async_restore_document,
     async_trash_document,
 )
+from app.modules.requirements.repository import PostgresRequirementRepository
 from app.modules.rfp_analyze.controller import (
     get_rfp_controller,
     list_rfps_controller,
@@ -76,6 +79,7 @@ from app.modules.rfp_analyze.schema import (
 from app.modules.rfp_analyze.service import (
     async_get_rfp,
     async_list_rfps,
+    async_permanently_delete_rfp,
     async_restore_rfp,
     async_trash_rfp,
     async_upload_rfp,
@@ -2109,6 +2113,333 @@ class TestRfpTrashRestoreApi:
         # Upload controller still works (schema import works).
         from app.modules.rfp_analyze.schema import RfpUploadResponse
         assert RfpUploadResponse is not None
+
+
+class TestRfpPermanentDelete:
+    """Service-level RFP permanent deletion tests."""
+
+    async def _create_rfp_with_relations(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "rfp-to-delete",
+        status: str = "trashed",
+        lifecycle_status: str = "trashed",
+        processing_status: str = "completed",
+    ):
+        """Create a trashed RFP with backing Document, chunks, requirements,
+        and evaluation runs for permanent deletion testing."""
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+            lifecycle_status=lifecycle_status,
+            trashed_at=datetime.now(timezone.utc),
+            retention_expires_at=datetime.now(timezone.utc)
+            + timedelta(days=30),
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            title="Test RFP",
+            status=status,
+            processing_status=processing_status,
+            trashed_at=doc.trashed_at,
+            retention_expires_at=doc.retention_expires_at,
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+
+        # Add a chunk.
+        chunk = DocumentChunk(
+            document_id=doc.id,
+            workspace_id=workspace_id,
+            chunk_index=0,
+            text="rfp content chunk",
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+
+        # Add an extraction run and requirement linked to this RFP.
+        run = ExtractionRun(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            document_id=doc.id,
+            status="completed",
+        )
+        session.add(run)
+        await session.flush()
+        await session.refresh(run)
+
+        requirement = Requirement(
+            workspace_id=workspace_id,
+            rfp_id=rfp.id,
+            document_id=doc.id,
+            run_id=run.id,
+            requirement_key="req-1",
+            doc_id=doc_id,
+            text="Sample requirement text",
+            section_title=None,
+            section_path=None,
+            page_number=1,
+            character_start=0,
+            character_end=100,
+            modality="mandatory",
+            category="functional",
+            cross_references=[],
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="llm",
+        )
+        session.add(requirement)
+
+        # Add an evaluation run linked to this RFP.
+        eval_run = EvaluationRun(
+            workspace_id=workspace_id,
+            rfp_id=rfp.id,
+            status="pending",
+        )
+        session.add(eval_run)
+
+        await session.commit()
+        return rfp, doc, run, requirement, eval_run
+
+    # ------------------------------------------------------------------
+    # Permanent delete tests
+    # ------------------------------------------------------------------
+
+    async def test_permanently_delete_trashed_rfp(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc, run, requirement, eval_run = (
+                await self._create_rfp_with_relations(session, WS_A)
+            )
+
+        result = await async_permanently_delete_rfp(rfp.id, WS_A)
+        assert result is not None
+        assert result["deleted"] is True
+        assert result["doc_id"] == "rfp-to-delete"
+        assert result["workspace_id"] == str(WS_A)
+
+        async with factory() as session:
+            # RFP row is gone.
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            assert (await session.execute(stmt)).scalar_one_or_none() is None
+
+            # Backing Document is gone.
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "rfp-to-delete",
+            )
+            assert (await session.execute(stmt)).scalar_one_or_none() is None
+
+            # Chunks are gone.
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.workspace_id == WS_A,
+            )
+            assert (await session.execute(stmt)).scalars().all() == []
+
+            # Evaluation runs are gone.
+            stmt = select(EvaluationRun).where(
+                EvaluationRun.workspace_id == WS_A,
+            )
+            assert (await session.execute(stmt)).scalars().all() == []
+
+            # Requirement remains with rfp_id NULL, document_id NULL, but
+            # doc_id and workspace_id preserved.
+            stmt = select(Requirement).where(
+                Requirement.id == requirement.id,
+            )
+            req = (await session.execute(stmt)).scalar_one_or_none()
+            assert req is not None
+            assert req.rfp_id is None
+            assert req.document_id is None
+            assert req.doc_id == "rfp-to-delete"
+            assert req.workspace_id == WS_A
+
+            # run_id still references an existing ExtractionRun.
+            assert req.run_id == run.id
+
+            # ExtractionRun is preserved but its document_id is NULL.
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.id == run.id,
+            )
+            run_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert run_row is not None
+            assert run_row.document_id is None
+
+    async def test_requirement_retrieval_by_doc_id_after_deletion(
+        self, db_engine, clean_tables
+    ):
+        """Requirement retrieval by string doc_id still works after permanent
+        RFP deletion, using the durable doc_id source reference."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc, run, requirement, eval_run = (
+                await self._create_rfp_with_relations(session, WS_A)
+            )
+
+        await async_permanently_delete_rfp(rfp.id, WS_A)
+
+        # RequirementRepository looks up by string doc_id, not document_id UUID.
+        repo = PostgresRequirementRepository()
+        record = await repo.get_requirement(
+            WS_A, "rfp-to-delete", "req-1"
+        )
+        assert record is not None
+        assert record.doc_id == "rfp-to-delete"
+        assert record.requirement_key == "req-1"
+        assert record.text == "Sample requirement text"
+
+        # get_requirement_id also works by doc_id.
+        req_id = await repo.get_requirement_id(
+            WS_A, "rfp-to-delete", "req-1"
+        )
+        assert req_id == requirement.id
+
+    async def test_active_rfp_cannot_be_permanently_deleted(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc, run, requirement, eval_run = (
+                await self._create_rfp_with_relations(
+                    session, WS_A, doc_id="rfp-active-delete",
+                    status="uploaded",
+                    lifecycle_status="active",
+                )
+            )
+
+        result = await async_permanently_delete_rfp(rfp.id, WS_A)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row is not None
+            assert rfp_row.status == "uploaded"
+
+    async def test_missing_rfp_returns_none(
+        self, db_engine, clean_tables
+    ):
+        result = await async_permanently_delete_rfp(uuid.uuid4(), WS_A)
+        assert result is None
+
+    async def test_cross_workspace_rfp_is_rejected(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, _, _, _, _ = await self._create_rfp_with_relations(
+                session, WS_A, doc_id="rfp-cross-ws-delete",
+            )
+
+        result = await async_permanently_delete_rfp(rfp.id, WS_B)
+        assert result is None
+
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_row is not None
+            assert rfp_row.status == "trashed"
+
+    async def test_permanently_deleted_rfp_cannot_be_deleted_again(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        now = datetime.now(timezone.utc)
+        async with factory() as session:
+            rfp, _, _, _, _ = await self._create_rfp_with_relations(
+                session, WS_A, doc_id="rfp-already-perm-deleted",
+            )
+            # Mark as permanently deleted.
+            rfp.permanently_deleted_at = now
+            await session.commit()
+
+        result = await async_permanently_delete_rfp(rfp.id, WS_A)
+        assert result is None
+
+    async def test_backing_document_and_chunks_deleted(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc, run, requirement, eval_run = (
+                await self._create_rfp_with_relations(
+                    session, WS_A, doc_id="rfp-doc-chunks-delete",
+                )
+            )
+            doc_db_id = doc.id
+
+        await async_permanently_delete_rfp(rfp.id, WS_A)
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "rfp-doc-chunks-delete",
+            )
+            assert (await session.execute(stmt)).scalar_one_or_none() is None
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id,
+            )
+            assert (await session.execute(stmt)).scalars().all() == []
+
+    async def test_evaluation_runs_deleted(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc, run, requirement, eval_run = (
+                await self._create_rfp_with_relations(session, WS_A)
+            )
+            eval_run_id = eval_run.id
+
+        await async_permanently_delete_rfp(rfp.id, WS_A)
+
+        async with factory() as session:
+            stmt = select(EvaluationRun).where(
+                EvaluationRun.id == eval_run_id,
+            )
+            assert (await session.execute(stmt)).scalar_one_or_none() is None
+
+    async def test_requirements_rfp_id_nullified(
+        self, db_engine, clean_tables
+    ):
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc, run, requirement, eval_run = (
+                await self._create_rfp_with_relations(session, WS_A)
+            )
+            req_id = requirement.id
+
+        await async_permanently_delete_rfp(rfp.id, WS_A)
+
+        async with factory() as session:
+            stmt = select(Requirement).where(
+                Requirement.id == req_id,
+            )
+            req = (await session.execute(stmt)).scalar_one_or_none()
+            assert req is not None
+            assert req.rfp_id is None
+            assert req.document_id is None
+            assert req.workspace_id == WS_A
+            assert req.text == "Sample requirement text"
+
+
+class TestDocumentReadPathFixes:
     """Tests for document read-path workspace UUID conversion and listing boundary fixes."""
 
     async def _create_doc(
