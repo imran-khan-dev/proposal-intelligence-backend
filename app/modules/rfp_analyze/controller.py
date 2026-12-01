@@ -16,6 +16,7 @@ from app.modules.rfp_analyze.schema import (
     RfpUploadResponse,
 )
 from app.modules.rfp_analyze.service import (
+    AnalysisConflictError,
     async_get_rfp,
     async_list_rfps,
     async_permanently_delete_rfp,
@@ -109,6 +110,11 @@ async def analyze_rfp_by_id_controller(
 
     try:
         result = await async_analyze_rfp_by_id(rfp_uuid, ws_uuid)
+    except AnalysisConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc),
+        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=422,

@@ -1,8 +1,10 @@
-"""Controller unit tests for RFP-scoped requirements retrieval (M4.3).
+"""Controller unit tests for RFP-scoped requirements retrieval (M4.3 + M4.4).
 
 The repository and RFP-access validation are patched so no database, network,
-or API key is required.  Covers RFP-scoped listing, single retrieval, empty
-results, cross-RFP 404, unknown RFP 404, and server-side workspace resolution.
+or API key is required.  Covers RFP-scoped listing (latest successful run
+only), single retrieval, empty results, cross-RFP 404, unknown RFP 404,
+cross-workspace 404, invalid UUID 404, and backward-compatible document-scoped
+endpoints.
 """
 
 from __future__ import annotations
@@ -21,9 +23,14 @@ from fixtures import rfp_fixtures as fx
 from app.modules.requirements.controller import (
     get_rfp_requirement_controller,
     list_rfps_requirements_controller,
+    list_requirements_controller,
+    extract_requirements_controller,
 )
 from app.modules.requirements.repository import InMemoryRequirementRepository
-from app.modules.requirements.schema import RequirementRecord
+from app.modules.requirements.schema import (
+    ExtractionRunRecord,
+    RequirementRecord,
+)
 
 WS = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
 WS_B = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
@@ -51,17 +58,29 @@ def _requirement_record(key: str, doc_id: str = "doc1", page: int = 1) -> Requir
     )
 
 
+def _run_record(run_id: str, status: str = "completed", rfp_id=None) -> ExtractionRunRecord:
+    return ExtractionRunRecord(
+        run_id=run_id,
+        doc_id="doc-rfp1",
+        rfp_id=str(rfp_id) if rfp_id is not None else None,
+        status=status,
+        requirement_count=0,
+        errors=[],
+    )
+
+
 def _setup_repo_with_rfps(repo: InMemoryRequirementRepository):
     """Populate the in-memory repo with requirements for two RFPs/workspaces.
 
-    RFP_1 / WS: keys "req-1" and "req-2".
-    RFP_2 / WS: key "req-3" (different RFP, same workspace).
-    RFP_1 / WS_B: key "req-4" (same RFP, different workspace).
+    RFP_1 / WS: run "completed" with keys "req-1" and "req-2".
+    RFP_2 / WS: run "completed" with key "req-3" (different RFP).
+    RFP_1 / WS_B: run "completed" with key "req-4" (same RFP, different workspace).
+    RFP_1 / WS: older run "failed" with key "old-req" (historical, excluded).
     """
 
-    def add(run_id, workspace_id, rfp_id, doc_id, keys):
+    def add(run_id, workspace_id, rfp_id, doc_id, keys, status="completed"):
         repo._run_order.append(run_id)
-        repo._runs[run_id] = MagicMock()
+        repo._runs[run_id] = _run_record(run_id, status=status, rfp_id=rfp_id)
         repo._run_workspaces[run_id] = workspace_id
         repo._run_rfp_ids[run_id] = rfp_id
         repo._requirements[run_id] = [
@@ -70,6 +89,7 @@ def _setup_repo_with_rfps(repo: InMemoryRequirementRepository):
         ]
 
     add(str(uuid.uuid4()), WS, RFP_1, "doc-rfp1", ["req-1", "req-2"])
+    add(str(uuid.uuid4()), WS, RFP_1, "doc-rfp1", ["old-req"], status="failed")
     add(str(uuid.uuid4()), WS, RFP_2, "doc-rfp2", ["req-3"])
     add(str(uuid.uuid4()), WS_B, RFP_1, "doc-rfp1", ["req-4"])
 
@@ -105,6 +125,8 @@ class TestListRfpRequirementsController:
             )
         assert listing.rfp_id == str(RFP_1)
         keys = sorted(r.requirement_key for r in listing.requirements)
+        # Only the latest successful run's requirements are returned
+        # (the failed "old-req" run is excluded).
         assert keys == ["req-1", "req-2"]
 
     @pytest.mark.asyncio
@@ -117,6 +139,17 @@ class TestListRfpRequirementsController:
             )
         keys = sorted(r.requirement_key for r in listing.requirements)
         assert keys == ["req-4"]
+
+    @pytest.mark.asyncio
+    async def test_list_requirements_for_rfp_excludes_failed_run(self):
+        repo = InMemoryRequirementRepository()
+        _setup_repo_with_rfps(repo)
+        with _patch_common(repo), _patch_validation(raise_404=False, rfp_id=RFP_1):
+            listing = await list_rfps_requirements_controller(
+                str(RFP_1), workspace_id=str(WS)
+            )
+        keys = [r.requirement_key for r in listing.requirements]
+        assert "old-req" not in keys
 
     @pytest.mark.asyncio
     async def test_list_requirements_for_rfp_empty(self):
@@ -167,6 +200,18 @@ class TestGetRfpRequirementController:
                 )
         assert exc.value.status_code == 404
 
+    @pytest.mark.asyncio
+    async def test_get_requirement_for_rfp_excludes_failed_run(self):
+        repo = InMemoryRequirementRepository()
+        _setup_repo_with_rfps(repo)
+        # "old-req" is in a failed run, so it should not be found.
+        with _patch_common(repo), _patch_validation(raise_404=False, rfp_id=RFP_1):
+            with pytest.raises(HTTPException) as exc:
+                await get_rfp_requirement_controller(
+                    str(RFP_1), "old-req", workspace_id=str(WS)
+                )
+        assert exc.value.status_code == 404
+
 
 class TestRfpAccessValidationController:
     @pytest.mark.asyncio
@@ -192,7 +237,6 @@ class TestRfpAccessValidationController:
     @pytest.mark.asyncio
     async def test_cross_workspace_rfp_returns_404(self):
         repo = InMemoryRequirementRepository()
-        # Validation raises 404 as if the RFP is not visible in this workspace.
         with _patch_common(repo), _patch_validation(raise_404=True, rfp_id=RFP_1):
             with pytest.raises(HTTPException) as exc:
                 await list_rfps_requirements_controller(
@@ -214,12 +258,7 @@ class TestRfpAccessValidationController:
 class TestExistingEndpointsUnchanged:
     @pytest.mark.asyncio
     async def test_document_scoped_list_still_works(self):
-        # Existing document-scoped retrieval is untouched by M4.3.
-        from app.modules.requirements.controller import (
-            extract_requirements_controller,
-            list_requirements_controller,
-        )
-
+        # Existing document-scoped retrieval is untouched by M4.3/M4.4.
         repo = InMemoryRequirementRepository()
         pages = fx.numbered_fixture()
         chunks = [

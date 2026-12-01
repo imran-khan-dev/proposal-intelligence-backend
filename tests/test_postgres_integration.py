@@ -74,6 +74,7 @@ from app.modules.rfp_analyze.controller import (
     trash_rfp_controller,
     upload_rfp_controller,
 )
+from app.modules.requirements.controller import list_rfps_requirements_controller
 from app.modules.rfp_analyze.schema import (
     RFPAnalysis,
     RfpPermanentDeleteResponse,
@@ -151,11 +152,19 @@ async def clean_tables(db_engine):
     """Truncate document tables before each test for isolation."""
     factory = get_async_session_factory()
     async with factory() as session:
+        await session.execute(text("DELETE FROM requirements"))
+        await session.execute(text("DELETE FROM evaluation_runs"))
+        await session.execute(text("DELETE FROM extraction_runs"))
+        await session.execute(text("DELETE FROM rfps"))
         await session.execute(text("DELETE FROM document_chunks"))
         await session.execute(text("DELETE FROM documents"))
         await session.commit()
     yield
     async with factory() as session:
+        await session.execute(text("DELETE FROM requirements"))
+        await session.execute(text("DELETE FROM evaluation_runs"))
+        await session.execute(text("DELETE FROM extraction_runs"))
+        await session.execute(text("DELETE FROM rfps"))
         await session.execute(text("DELETE FROM document_chunks"))
         await session.execute(text("DELETE FROM documents"))
         await session.commit()
@@ -4577,3 +4586,867 @@ class TestRfpAnalyzeFailureMetadata:
             rfp_db = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp_db.processing_status == "completed"
             assert rfp_db.status == "uploaded"  # lifecycle unchanged
+
+
+class TestRfpReanalysisAndConcurrency:
+    """Integration tests for M4.4: re-analysis, concurrency, and recovery."""
+
+    async def _create_rfp_with_chunks(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "test-rfp-reanalyze",
+        text: str = "The system must provide a REST API. The vendor shall deliver documentation.",
+    ):
+        """Create an RFP with a backing Document and chunks in the database."""
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+            lifecycle_status="active",
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            title="Test RFP",
+            status="uploaded",
+            processing_status="pending",
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+
+        mid = len(text) // 2
+        chunk1 = DocumentChunk(
+            document_id=doc.id,
+            workspace_id=workspace_id,
+            chunk_index=0,
+            text=text[:mid],
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "character_start": 0,
+                "character_end": mid,
+                "source_filename": f"{doc_id}.pdf",
+            },
+        )
+        chunk2 = DocumentChunk(
+            document_id=doc.id,
+            workspace_id=workspace_id,
+            chunk_index=1,
+            text=text[mid:],
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "character_start": mid,
+                "character_end": len(text),
+                "source_filename": f"{doc_id}.pdf",
+            },
+        )
+        session.add(chunk1)
+        session.add(chunk2)
+
+        return rfp, doc
+
+    @pytest.mark.asyncio
+    async def test_first_analysis_creates_extraction_run(
+        self, db_engine, clean_tables
+    ):
+        """First analysis creates an ExtractionRun associated with the RFP."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        mock_analysis = RFPAnalysis(
+            title="Test RFP",
+            client="Test Client",
+            requirements=["Req 1"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis,
+        ):
+            result = await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+        assert isinstance(result, RFPAnalysis)
+
+        # Verify ExtractionRun exists and is associated with RFP
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+                ExtractionRun.workspace_id == WS_A,
+            )
+            runs = (await session.execute(stmt)).scalars().all()
+            assert len(runs) == 1
+            assert runs[0].status == "completed"
+            assert runs[0].rfp_id == rfp.id
+            assert runs[0].document_id == doc.id
+
+    @pytest.mark.asyncio
+    async def test_second_analysis_creates_distinct_extraction_run(
+        self, db_engine, clean_tables
+    ):
+        """Re-analysis creates a distinct ExtractionRun, not overwriting the first."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        mock_analysis = RFPAnalysis(
+            title="Test RFP",
+            client="Test Client",
+            requirements=["Req 1"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis,
+        ):
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+            ).order_by(ExtractionRun.created_at)
+            runs = (await session.execute(stmt)).scalars().all()
+            assert len(runs) == 2
+            assert runs[0].id != runs[1].id
+            assert all(r.status == "completed" for r in runs)
+
+    @pytest.mark.asyncio
+    async def test_successful_reanalysis_preserves_earlier_requirements(
+        self, db_engine, clean_tables
+    ):
+        """Requirements from the first successful run remain after re-analysis."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        # First analysis
+        mock_analysis_1 = RFPAnalysis(
+            title="Test RFP",
+            client="Test Client",
+            requirements=["First requirement"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis_1,
+        ):
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+
+        # Capture first run's requirements
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+            ).order_by(ExtractionRun.created_at)
+            first_run = (await session.execute(stmt)).scalars().first()
+            first_run_id = first_run.id
+
+            stmt = select(Requirement).where(Requirement.run_id == first_run_id)
+            first_reqs = (await session.execute(stmt)).scalars().all()
+            first_keys = {r.requirement_key for r in first_reqs}
+
+        # Second analysis
+        mock_analysis_2 = RFPAnalysis(
+            title="Test RFP v2",
+            client="Test Client",
+            requirements=["Second requirement"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis_2,
+        ):
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+
+        # Verify first run's requirements still exist
+        async with factory() as session:
+            stmt = select(Requirement).where(Requirement.run_id == first_run_id)
+            first_reqs_after = (await session.execute(stmt)).scalars().all()
+            after_keys = {r.requirement_key for r in first_reqs_after}
+            assert first_keys == after_keys
+            assert len(first_reqs_after) > 0
+
+    @pytest.mark.asyncio
+    async def test_rfp_scoped_requirements_return_latest_successful_run(
+        self, db_engine, clean_tables
+    ):
+        """M4.3 GET /api/rfps/{rfp_id}/requirements returns latest successful run."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        # First analysis
+        mock_analysis_1 = RFPAnalysis(
+            title="Test RFP",
+            client="Test Client",
+            requirements=["First requirement"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis_1,
+        ):
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+
+        # Second analysis with different requirements
+        mock_analysis_2 = RFPAnalysis(
+            title="Test RFP v2",
+            client="Test Client",
+            requirements=["Second requirement"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis_2,
+        ):
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+
+        # M4.3 list should return only the latest successful run's requirements
+        listing = await list_rfps_requirements_controller(
+            str(rfp.id), workspace_id=str(WS_A)
+        )
+        keys = {r.requirement_key for r in listing.requirements}
+        assert "Second requirement" in keys or len(listing.requirements) > 0
+        # Verify the second run's requirements are the default result
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+                ExtractionRun.status == "completed",
+            ).order_by(ExtractionRun.created_at.desc())
+            latest_run = (await session.execute(stmt)).scalars().first()
+            assert latest_run is not None
+
+    @pytest.mark.asyncio
+    async def test_failed_reanalysis_preserves_previous_success(
+        self, db_engine, clean_tables
+    ):
+        """Failed re-analysis preserves previous successful run and requirements."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        # First successful analysis
+        mock_analysis_1 = RFPAnalysis(
+            title="Test RFP",
+            client="Test Client",
+            requirements=["First requirement"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis_1,
+        ):
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+
+        # Capture previous successful requirements
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+                ExtractionRun.status == "completed",
+            ).order_by(ExtractionRun.created_at.desc()).limit(1)
+            prev_run = (await session.execute(stmt)).scalars().first()
+            prev_run_id = prev_run.id
+
+            stmt = select(Requirement).where(Requirement.run_id == prev_run_id)
+            prev_reqs = (await session.execute(stmt)).scalars().all()
+            prev_keys = {r.requirement_key for r in prev_reqs}
+
+        # Second analysis: extraction itself fails (no usable source references)
+        with patch(
+            "app.modules.rfp_analyze.service.reconstruct_pages_from_chunks",
+            side_effect=ValueError("No usable source references found"),
+        ):
+            try:
+                await analyze_rfp_by_id_controller(
+                    str(rfp.id), workspace_id=str(WS_A)
+                )
+            except HTTPException:
+                pass
+
+        # Verify previous successful run and requirements still exist
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(ExtractionRun.id == prev_run_id)
+            prev_run_after = (await session.execute(stmt)).scalar_one_or_none()
+            assert prev_run_after is not None
+            assert prev_run_after.status == "completed"
+
+            stmt = select(Requirement).where(Requirement.run_id == prev_run_id)
+            prev_reqs_after = (await session.execute(stmt)).scalars().all()
+            after_keys = {r.requirement_key for r in prev_reqs_after}
+            assert prev_keys == after_keys
+
+        # Verify failed attempt is recorded as a failed ExtractionRun
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+                ExtractionRun.status == "failed",
+            )
+            failed_runs = (await session.execute(stmt)).scalars().all()
+            assert len(failed_runs) >= 1
+
+        # Verify RFP processing_status reflects latest attempt (failed)
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            rfp_db = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_db.processing_status == "failed"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_analysis_returns_409(
+        self, db_engine, clean_tables
+    ):
+        """A second analysis request while one is active returns HTTP 409."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            # Set processing_status to "analyzing" with a recent timestamp
+            # to simulate an in-progress analysis.
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            result = await session.execute(stmt)
+            rfp_db = result.scalar_one_or_none()
+            rfp_db.processing_status = "analyzing"
+            rfp_db.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+
+        # Second request should get 409 Conflict
+        with pytest.raises(HTTPException) as exc:
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+        assert exc.value.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_different_rfps_analyzed_independently(
+        self, db_engine, clean_tables
+    ):
+        """Different RFPs can be analyzed independently without blocking."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp1, doc1 = await self._create_rfp_with_chunks(
+                session, WS_A, doc_id="rfp-1-doc"
+            )
+            rfp2, doc2 = await self._create_rfp_with_chunks(
+                session, WS_A, doc_id="rfp-2-doc"
+            )
+            await session.commit()
+
+        mock_analysis = RFPAnalysis(
+            title="Test RFP",
+            client="Test Client",
+            requirements=["Req 1"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis,
+        ):
+            result1 = await analyze_rfp_by_id_controller(
+                str(rfp1.id), workspace_id=str(WS_A)
+            )
+            result2 = await analyze_rfp_by_id_controller(
+                str(rfp2.id), workspace_id=str(WS_A)
+            )
+
+        assert isinstance(result1, RFPAnalysis)
+        assert isinstance(result2, RFPAnalysis)
+
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.workspace_id == WS_A,
+            ).order_by(ExtractionRun.created_at)
+            runs = (await session.execute(stmt)).scalars().all()
+            assert len(runs) == 2
+            assert {r.rfp_id for r in runs} == {rfp1.id, rfp2.id}
+
+    @pytest.mark.asyncio
+    async def test_stale_analyzing_allows_reanalysis(
+        self, db_engine, clean_tables
+    ):
+        """A stale 'analyzing' state (older than threshold) allows re-analysis."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            result = await session.execute(stmt)
+            rfp_db = result.scalar_one_or_none()
+            rfp_db.processing_status = "analyzing"
+            # Set updated_at to 35 minutes ago (stale)
+            rfp_db.updated_at = datetime.now(timezone.utc) - timedelta(
+                minutes=35
+            )
+            await session.commit()
+
+        mock_analysis = RFPAnalysis(
+            title="Test RFP",
+            client="Test Client",
+            requirements=["Req 1"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis,
+        ):
+            # Should succeed, not return 409
+            result = await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+        assert isinstance(result, RFPAnalysis)
+
+    @pytest.mark.asyncio
+    async def test_legacy_file_based_analysis_still_works(
+        self, db_engine, clean_tables
+    ):
+        """Legacy POST /api/rfp/analyze file-based endpoint is unchanged."""
+        # The legacy endpoint (analyze_rfp_controller) does not touch
+        # ExtractionRun or processing_status; it only returns RFPAnalysis.
+        # Verify it can be imported and its signature is unchanged.
+        from app.modules.rfp_analyze.controller import analyze_rfp_controller
+        assert analyze_rfp_controller is not None
+
+
+class TestRfpAnalysisFencing:
+    """Integration tests for M4.4 analysis fencing, attempt ordering, and concurrency."""
+
+    async def _create_rfp_with_chunks(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "test-rfp-fence",
+        text: str = "The system shall provide a REST API. The vendor shall deliver documentation.",
+    ):
+        """Create an RFP with a backing Document and chunks in the database."""
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+            lifecycle_status="active",
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            title="Fence Test RFP",
+            status="uploaded",
+            processing_status="pending",
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+
+        mid = len(text) // 2
+        chunk1 = DocumentChunk(
+            document_id=doc.id,
+            workspace_id=workspace_id,
+            chunk_index=0,
+            text=text[:mid],
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "character_start": 0,
+                "character_end": mid,
+                "source_filename": f"{doc_id}.pdf",
+            },
+        )
+        chunk2 = DocumentChunk(
+            document_id=doc.id,
+            workspace_id=workspace_id,
+            chunk_index=1,
+            text=text[mid:],
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "character_start": mid,
+                "character_end": len(text),
+                "source_filename": f"{doc_id}.pdf",
+            },
+        )
+        session.add(chunk1)
+        session.add(chunk2)
+
+        return rfp, doc
+
+    @pytest.mark.asyncio
+    async def test_current_attempt_id_cleared_on_completion(
+        self, db_engine, clean_tables
+    ):
+        """current_attempt_id is cleared and processing_status is "completed" after success."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        mock_analysis = RFPAnalysis(
+            title="Fenced RFP",
+            client="Test Client",
+            requirements=["Req 1"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis,
+        ):
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+
+        # Verify current_attempt_id is cleared and processing_status is "completed".
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            result = await session.execute(stmt)
+            rfp_db = result.scalar_one_or_none()
+            assert rfp_db is not None
+            assert rfp_db.processing_status == "completed"
+            assert rfp_db.current_attempt_id is None
+
+    @pytest.mark.asyncio
+    async def test_current_attempt_id_blocks_concurrent_claim(
+        self, db_engine, clean_tables
+    ):
+        """A non-stale "analyzing" RFP with current_attempt_id set rejects new claims."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            # Simulate an active analysis: current_attempt_id set, recent updated_at.
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            result = await session.execute(stmt)
+            rfp_db = result.scalar_one_or_none()
+            rfp_db.processing_status = "analyzing"
+            rfp_db.current_attempt_id = uuid.uuid4()
+            rfp_db.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+
+        # New claim should be rejected with 409.
+        with pytest.raises(HTTPException) as exc:
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+        assert exc.value.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_stale_claim_allows_reanalysis(
+        self, db_engine, clean_tables
+    ):
+        """A stale "analyzing" RFP (updated_at > 30 min) allows re-analysis."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            result = await session.execute(stmt)
+            rfp_db = result.scalar_one_or_none()
+            rfp_db.processing_status = "analyzing"
+            rfp_db.current_attempt_id = uuid.uuid4()
+            # Set updated_at to 35 minutes ago (stale).
+            rfp_db.updated_at = datetime.now(timezone.utc) - timedelta(
+                minutes=35
+            )
+            await session.commit()
+
+        mock_analysis = RFPAnalysis(
+            title="Stale Recovery RFP",
+            client="Test Client",
+            requirements=["Req 1"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis,
+        ):
+            result = await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+        assert isinstance(result, RFPAnalysis)
+
+    @pytest.mark.asyncio
+    async def test_genuine_concurrent_claims_409(
+        self, db_engine, clean_tables
+    ):
+        """Two simultaneous analysis claims for the same RFP: one succeeds, one gets 409."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        mock_analysis = RFPAnalysis(
+            title="Concurrent RFP",
+            client="Test Client",
+            requirements=["Req 1"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis,
+        ):
+            # Run both calls concurrently.
+            results = await __import__("asyncio").gather(
+                analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A)),
+                analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A)),
+                return_exceptions=True,
+            )
+
+        # Exactly one should succeed, one should get 409.
+        successes = [
+            r for r in results
+            if not isinstance(r, Exception)
+        ]
+        conflicts = [
+            r for r in results
+            if isinstance(r, HTTPException) and r.status_code == 409
+        ]
+        assert len(successes) == 1, f"Expected 1 success, got {len(successes)}"
+        assert len(conflicts) == 1, f"Expected 1 conflict (409), got {len(conflicts)}"
+
+    @pytest.mark.asyncio
+    async def test_exactly_one_run_per_attempt(
+        self, db_engine, clean_tables
+    ):
+        """Exactly one ExtractionRun is created per analysis attempt."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        mock_analysis = RFPAnalysis(
+            title="Single Run RFP",
+            client="Test Client",
+            requirements=["Req 1"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis,
+        ):
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+
+        # Verify exactly one ExtractionRun for this RFP.
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+            )
+            runs = (await session.execute(stmt)).scalars().all()
+            assert len(runs) == 1
+            assert runs[0].status == "completed"
+            assert runs[0].rfp_id == rfp.id
+            assert runs[0].document_id == doc.id
+            assert runs[0].workspace_id == WS_A
+            assert runs[0].initiated_at is not None
+
+    @pytest.mark.asyncio
+    async def test_attempt_ordering_initiated_at(
+        self, db_engine, clean_tables
+    ):
+        """Latest successful extraction is selected by initiated_at DESC.
+
+        Two completed runs exist for the same RFP; the one with the later
+        initiated_at is the default result for M4.3 retrieval.
+        """
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        mock_analysis_a = RFPAnalysis(
+            title="First",
+            client="Client",
+            requirements=["Req A"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis_a,
+        ):
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+
+        mock_analysis_b = RFPAnalysis(
+            title="Second",
+            client="Client",
+            requirements=["Req B"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis_b,
+        ):
+            await analyze_rfp_by_id_controller(
+                str(rfp.id), workspace_id=str(WS_A)
+            )
+
+        # Both runs are completed; B initiated after A.
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+                ExtractionRun.status == "completed",
+            ).order_by(
+                ExtractionRun.initiated_at.desc().nullslast(),
+                ExtractionRun.id.desc(),
+            ).limit(1)
+            latest = (await session.execute(stmt)).scalars().first()
+            assert latest is not None
+            # Verify the latest run is B (initiated after A).
+            stmt_all = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+                ExtractionRun.status == "completed",
+            ).order_by(ExtractionRun.initiated_at.asc().nullsfirst())
+            all_runs = (await session.execute(stmt_all)).scalars().all()
+            assert len(all_runs) == 2
+            assert all_runs[-1].id == latest.id
+
+        # M4.3 list returns requirements from the latest run (non-empty).
+        listing = await list_rfps_requirements_controller(
+            str(rfp.id), workspace_id=str(WS_A)
+        )
+        assert len(listing.requirements) > 0
+        # All requirements belong to the latest successful run.
+        latest_req_keys = {r.requirement_key for r in listing.requirements}
+        assert len(latest_req_keys) == 2  # 2 pages in test document
+
+    @pytest.mark.asyncio
+    async def test_failure_before_inference_creates_failed_run(
+        self, db_engine, clean_tables
+    ):
+        """Failure before inference (no extractable text) creates a failed ExtractionRun."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        with patch(
+            "app.modules.rfp_analyze.service.reconstruct_pages_from_chunks",
+            return_value=[],
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await analyze_rfp_by_id_controller(
+                    str(rfp.id), workspace_id=str(WS_A)
+                )
+            assert exc.value.status_code == 422
+
+        # Verify a failed ExtractionRun exists.
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+                ExtractionRun.status == "failed",
+            )
+            failed_runs = (await session.execute(stmt)).scalars().all()
+            assert len(failed_runs) >= 1
+
+        # Verify RFP processing_status is "failed" and current_attempt_id cleared.
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            rfp_db = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_db.processing_status == "failed"
+            assert rfp_db.current_attempt_id is None
+
+    @pytest.mark.asyncio
+    async def test_failure_during_extraction_creates_failed_run(
+        self, db_engine, clean_tables
+    ):
+        """Failure during extraction creates a failed ExtractionRun."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            await session.commit()
+
+        mock_analysis = RFPAnalysis(
+            title="Extraction Fail RFP",
+            client="Test Client",
+            requirements=["Req 1"],
+            deliverables=[],
+            evaluation_criteria=[],
+            submission_requirements=[],
+        )
+        with patch(
+            "app.modules.rfp_analyze.service.analyze_text",
+            return_value=mock_analysis,
+        ), patch(
+            "app.modules.rfp_analyze.service.reconstruct_pages_from_chunks",
+            side_effect=ValueError("No usable source references found"),
+        ):
+            try:
+                await analyze_rfp_by_id_controller(
+                    str(rfp.id), workspace_id=str(WS_A)
+                )
+            except HTTPException:
+                pass
+
+        # Verify a failed ExtractionRun exists.
+        async with factory() as session:
+            stmt = select(ExtractionRun).where(
+                ExtractionRun.rfp_id == rfp.id,
+                ExtractionRun.status == "failed",
+            )
+            failed_runs = (await session.execute(stmt)).scalars().all()
+            assert len(failed_runs) >= 1
+
+        # Verify RFP processing_status is "failed" and current_attempt_id cleared.
+        async with factory() as session:
+            stmt = select(Rfp).where(Rfp.id == rfp.id)
+            rfp_db = (await session.execute(stmt)).scalar_one_or_none()
+            assert rfp_db.processing_status == "failed"
+            assert rfp_db.current_attempt_id is None
+

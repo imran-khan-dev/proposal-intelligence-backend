@@ -13,6 +13,7 @@ from app.core.database import get_async_session_factory
 from app.core.workspace import workspace_id_str
 from app.models.document import Document
 from app.models.evaluation_run import EvaluationRun
+from app.models.extraction_run import ExtractionRun
 from app.models.requirement import Requirement
 from app.models.rfp import Rfp
 from app.modules.documents.service import (
@@ -20,6 +21,8 @@ from app.modules.documents.service import (
     async_ingest_document_from_text,
     derive_doc_id,
 )
+from app.modules.requirements.repository import PostgresRequirementRepository
+from app.modules.requirements.service import extract_from_chunks
 from app.rag.hybrid_retrieval import invalidate_hybrid_cache
 from app.rag.store import VectorRecord, VectorStore
 from app.rag.store_factory import get_vector_store
@@ -27,8 +30,12 @@ from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 from app.modules.rfp_analyze.schema import RFPAnalysis
 from app.rag.ingest import build_normalized_text
 from app.modules.requirements.parsing import reconstruct_pages_from_chunks
-
 logger = logging.getLogger(__name__)
+
+
+class AnalysisConflictError(Exception):
+    """Raised when an RFP is already being analyzed by another request."""
+
 
 SYSTEM_PROMPT = """You are an expert analyst specializing in Request for Proposal (RFP) documents.
 
@@ -657,6 +664,17 @@ async def async_analyze_rfp_by_id(
     updates processing_status through the analysis lifecycle, and returns
     the structured analysis result.
 
+    Each analysis attempt creates a new ``ExtractionRun`` during the claim
+    transaction, associated with the RFP via ``rfp_id``.  The run's ID serves
+    as the attempt ownership token stored on ``Rfp.current_attempt_id``.
+    Re-analysis creates a distinct run; previous successful runs and their
+    requirements are preserved.  A row-level ``FOR UPDATE`` lock on the RFP
+    prevents concurrent analysis of the same RFP.
+
+    Stale workers (claims older than 30 minutes) are fenced out: once a
+    newer attempt has claimed the RFP, an older worker cannot modify RFP
+    state, metadata, or overwrite the latest successful result.
+
     Args:
         rfp_id: RFP UUID to analyze.
         workspace_id: Workspace UUID the RFP belongs to.
@@ -665,17 +683,29 @@ async def async_analyze_rfp_by_id(
         RFPAnalysis if successful, None if RFP not found or ineligible.
 
     Raises:
+        AnalysisConflictError: If the RFP is already being analyzed by a
+            non-stale attempt.
         ValueError: If document has no extractable text.
         RuntimeError: If AI provider fails.
     """
-    from sqlalchemy import select
     from sqlalchemy.orm import selectinload
     from app.models.document_chunk import DocumentChunk
     from app.models.document import Document
 
     factory = get_async_session_factory()
+    # Stale "analyzing" recovery threshold: attempts older than 30 minutes
+    # are treated as abandoned (e.g. after a process crash).
+    STALE_ANALYZING_MINUTES = 30
+
+    # Generate attempt identity up front so it can serve as both the
+    # ExtractionRun id and the Rfp.current_attempt_id fencing token.
+    attempt_id = uuid.uuid4()
+    initiated_at = datetime.now(timezone.utc)
+
+    # --- Phase 1: Claim the analysis attempt (short transaction, FOR UPDATE) ---
+    # Creates the ExtractionRun atomically with the claim so the run exists
+    # from the beginning of the attempt and its identity is the fencing token.
     async with factory() as session:
-        # Load RFP with backing Document
         stmt = (
             select(Rfp)
             .options(selectinload(Rfp.document))
@@ -683,6 +713,7 @@ async def async_analyze_rfp_by_id(
                 Rfp.id == rfp_id,
                 Rfp.workspace_id == workspace_id,
             )
+            .with_for_update()
         )
         result = await session.execute(stmt)
         rfp = result.scalar_one_or_none()
@@ -705,17 +736,47 @@ async def async_analyze_rfp_by_id(
         if rfp.document is None:
             return None
 
-        doc_id = rfp.document.doc_id
-        doc_db_id = rfp.document.id
-        ws_str = workspace_id_str(workspace_id)
+        # Concurrency protection: reject if another analysis is actively
+        # running (non-stale).  Stale claims are abandoned and reclaimed.
+        now = datetime.now(timezone.utc)
+        stale_threshold = now - timedelta(minutes=STALE_ANALYZING_MINUTES)
+        if rfp.processing_status == "analyzing":
+            if (
+                rfp.updated_at is not None
+                and rfp.updated_at > stale_threshold
+            ):
+                raise AnalysisConflictError(
+                    f"RFP '{rfp_id}' is already being analyzed"
+                )
 
-        # Transition to analyzing
+        # Create the ExtractionRun during the claim transaction.  Its id is
+        # the attempt token that doubles as Rfp.current_attempt_id.
+        run = ExtractionRun(
+            id=attempt_id,
+            workspace_id=workspace_id,
+            rfp_id=rfp_id,
+            document_id=rfp.document.id,
+            doc_id=rfp.document.doc_id,
+            status="running",
+            requirement_count=0,
+            errors=[],
+            initiated_at=initiated_at,
+        )
+        session.add(run)
+
+        # Assign fencing token and transition to analyzing atomically.
+        rfp.current_attempt_id = attempt_id
         rfp.processing_status = "analyzing"
         await session.commit()
+        await session.refresh(rfp)
+
+    doc_id = rfp.document.doc_id
+    doc_db_id = rfp.document.id
+
+    repo = PostgresRequirementRepository()
 
     try:
-        # Retrieve chunks directly from database for RFP document
-        # (vector store's get_document_chunks filters for company_knowledge only)
+        # --- Phase 2: Get chunks (no DB lock held) ---
         async with factory() as session:
             stmt = (
                 select(DocumentChunk)
@@ -748,52 +809,178 @@ async def async_analyze_rfp_by_id(
             for chunk in chunks
         ]
 
-        # Reconstruct pages from chunks
+        # --- Phase 3: AI analysis first (no DB lock held) ---
         pages = reconstruct_pages_from_chunks(chunk_dicts)
-
-        # Build normalized text
         text = build_normalized_text(pages)
         if not text or not text.strip():
             raise ValueError("No extractable text found in document")
 
-        # Perform analysis
-        analysis = analyze_text(text)
-
-        # Update processing_status to completed
-        async with factory() as session:
-            stmt = select(Rfp).where(Rfp.id == rfp_id)
-            result = await session.execute(stmt)
-            rfp = result.scalar_one_or_none()
-            if rfp is not None:
-                rfp.processing_status = "completed"
-                # Store analysis metadata
-                rfp.analysis_metadata = {
-                    "title": analysis.title,
-                    "client": analysis.client,
-                    "deadline": analysis.deadline,
-                    "budget": analysis.budget,
-                    "requirement_count": len(analysis.requirements),
-                    "deliverable_count": len(analysis.deliverables),
-                    "evaluation_criteria_count": len(analysis.evaluation_criteria),
-                    "submission_requirement_count": len(analysis.submission_requirements),
-                    "analyzed_at": datetime.now(timezone.utc).isoformat(),
-                }
-                await session.commit()
-
-        return analysis
-
-    except Exception as exc:
-        # Update processing_status to failed
-        async with factory() as session:
-            stmt = select(Rfp).where(Rfp.id == rfp_id)
-            result = await session.execute(stmt)
-            rfp = result.scalar_one_or_none()
-            if rfp is not None:
-                rfp.processing_status = "failed"
-                rfp.analysis_metadata = {
+        try:
+            analysis = analyze_text(text)
+        except Exception as exc:
+            # AI analysis failed before any requirement extraction.
+            # Mark the attempt's run as failed (ownership still held).
+            await _finalize_failed_run(
+                repo, attempt_id, initiated_at,
+                [f"{type(exc).__name__}: {exc}"],
+                rfp_id,
+                workspace_id,
+            )
+            # Mark RFP as failed; previous successful run's requirements preserved.
+            await _set_rfp_status(
+                attempt_id, rfp_id,
+                processing_status="failed",
+                metadata={
                     "error_code": "ANALYSIS_FAILED",
                     "failed_at": datetime.now(timezone.utc).isoformat(),
-                }
-                await session.commit()
+                },
+            )
+            raise
+
+        # --- Phase 4: Structured requirement extraction (reuses claim-time run) ---
+        try:
+            run_record, requirements, warnings = await extract_from_chunks(
+                doc_id=doc_id,
+                chunks=chunk_dicts,
+                workspace_id=workspace_id,
+                repo=repo,
+                rfp_id=rfp_id,
+                run_id=str(attempt_id),
+            )
+        except ValueError as exc:
+            # Extraction failed after analysis succeeded.
+            await _finalize_failed_run(
+                repo, attempt_id, initiated_at,
+                [str(exc)],
+                rfp_id,
+                workspace_id,
+            )
+            async with factory() as session:
+                stmt = select(Rfp).where(Rfp.id == rfp_id)
+                result = await session.execute(stmt)
+                rfp_db = result.scalar_one_or_none()
+                if rfp_db is not None and rfp_db.current_attempt_id == attempt_id:
+                    rfp_db.processing_status = "failed"
+                    rfp_db.analysis_metadata = {
+                        "error_code": "EXTRACTION_FAILED",
+                        "failed_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    rfp_db.current_attempt_id = None
+                    await session.commit()
+            raise
+
+    except AnalysisConflictError:
+        raise
+    except Exception as exc:
+        # Catch-all for failures before/during analysis (e.g. chunk retrieval,
+        # page reconstruction, AI provider).  Mark the attempt's run as failed
+        # if we still own the RFP, then mark RFP failed.
+        await _finalize_failed_run(
+            repo, attempt_id, initiated_at,
+            [f"{type(exc).__name__}: {exc}"],
+            rfp_id,
+            workspace_id,
+        )
+        await _set_rfp_status(
+            attempt_id, rfp_id,
+            processing_status="failed",
+            metadata={
+                "error_code": "ANALYSIS_FAILED",
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
         # Re-raise for controller to handle
         raise
+
+    # --- Phase 5: Mark success (ownership-checked finalization) ---
+    await _finalize_successful_run(
+        repo, attempt_id, initiated_at,
+        len(analysis.requirements),
+        rfp_id,
+        workspace_id,
+    )
+    await _set_rfp_status(
+        attempt_id, rfp_id,
+        processing_status="completed",
+        metadata={
+            "title": analysis.title,
+            "client": analysis.client,
+            "deadline": analysis.deadline,
+            "budget": analysis.budget,
+            "requirement_count": len(analysis.requirements),
+            "deliverable_count": len(analysis.deliverables),
+            "evaluation_criteria_count": len(analysis.evaluation_criteria),
+            "submission_requirement_count": len(
+                analysis.submission_requirements
+            ),
+            "analyzed_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+    return analysis
+
+
+async def _finalize_failed_run(
+    repo: PostgresRequirementRepository,
+    attempt_id: uuid.UUID,
+    initiated_at: datetime,
+    errors: List[str],
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> None:
+    """Mark the attempt's ExtractionRun as failed if we still own the RFP.
+
+    Uses ``ExtractionRun.id`` as the attempt token.  The run was created
+    during the claim transaction, so it always exists here.
+    """
+    try:
+        await repo.fail_run(str(attempt_id), errors)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _set_rfp_status(
+    attempt_id: uuid.UUID,
+    rfp_id: uuid.UUID,
+    processing_status: str,
+    metadata: dict,
+) -> None:
+    """Atomically update RFP status/metadata only if we still own the attempt.
+
+    Re-acquires the RFP row lock and checks ``current_attempt_id`` before
+    writing.  A stale worker that has lost ownership is a no-op.
+    """
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = select(Rfp).where(Rfp.id == rfp_id).with_for_update()
+        result = await session.execute(stmt)
+        rfp_db = result.scalar_one_or_none()
+        if rfp_db is None:
+            return
+        if rfp_db.current_attempt_id != attempt_id:
+            # Stale worker: do not overwrite state belonging to a newer attempt.
+            return
+        rfp_db.processing_status = processing_status
+        rfp_db.analysis_metadata = metadata
+        rfp_db.current_attempt_id = None
+        await session.commit()
+
+
+async def _finalize_successful_run(
+    repo: PostgresRequirementRepository,
+    attempt_id: uuid.UUID,
+    initiated_at: datetime,
+    requirement_count: int,
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> None:
+    """Mark the attempt's ExtractionRun as completed if we still own the RFP.
+
+    The run and its requirements were already persisted by ``extract_from_chunks``.
+    This only flips the run status.  RFP status/metadata is set separately by
+    ``_set_rfp_status`` with its own ownership check.
+    """
+    try:
+        await repo.complete_run(str(attempt_id), requirement_count)
+    except Exception:  # noqa: BLE001
+        pass

@@ -13,6 +13,7 @@ the service layer is persistence-agnostic.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import uuid
 from abc import ABC, abstractmethod
 from typing import List, Optional
@@ -39,6 +40,7 @@ class RequirementRepository(ABC):
         workspace_id: uuid.UUID,
         doc_id: str,
         rfp_id: Optional[uuid.UUID] = None,
+        run_id: Optional[str] = None,
     ) -> ExtractionRunRecord:
         """Create a pending run and return its record."""
         ...
@@ -164,12 +166,14 @@ class PostgresRequirementRepository(RequirementRepository):
         workspace_id: uuid.UUID,
         doc_id: str,
         rfp_id: Optional[uuid.UUID] = None,
+        run_id: Optional[str] = None,
     ) -> ExtractionRunRecord:
         async with self._session_factory() as session:
             document_id = await self._resolve_document_id(
                 session, workspace_id, doc_id
             )
             run = ExtractionRun(
+                id=uuid.UUID(run_id) if run_id is not None else None,
                 workspace_id=workspace_id,
                 rfp_id=rfp_id,
                 document_id=document_id,
@@ -177,6 +181,7 @@ class PostgresRequirementRepository(RequirementRepository):
                 status="running",
                 requirement_count=0,
                 errors=[],
+                initiated_at=datetime.now(timezone.utc),
             )
             session.add(run)
             await session.commit()
@@ -337,13 +342,18 @@ class PostgresRequirementRepository(RequirementRepository):
         self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
     ) -> List[RequirementRecord]:
         async with self._session_factory() as session:
+            run = await self._latest_successful_run_for_rfp(
+                session, workspace_id, rfp_id
+            )
+            if run is None:
+                return []
             stmt = (
                 select(Requirement)
-                .where(
-                    Requirement.workspace_id == workspace_id,
-                    Requirement.rfp_id == rfp_id,
+                .where(Requirement.run_id == run.id)
+                .order_by(
+                    Requirement.page_number,
+                    Requirement.character_start,
                 )
-                .order_by(Requirement.page_number, Requirement.character_start)
             )
             result = await session.execute(stmt)
             return [_req_to_record(r) for r in result.scalars().all()]
@@ -355,17 +365,50 @@ class PostgresRequirementRepository(RequirementRepository):
         requirement_key: str,
     ) -> Optional[RequirementRecord]:
         async with self._session_factory() as session:
+            run = await self._latest_successful_run_for_rfp(
+                session, workspace_id, rfp_id
+            )
+            if run is None:
+                return None
             stmt = (
                 select(Requirement)
                 .where(
-                    Requirement.workspace_id == workspace_id,
-                    Requirement.rfp_id == rfp_id,
+                    Requirement.run_id == run.id,
                     Requirement.requirement_key == requirement_key,
                 )
             )
             result = await session.execute(stmt)
             req = result.scalar_one_or_none()
             return _req_to_record(req) if req is not None else None
+
+    async def _latest_successful_run_for_rfp(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        rfp_id: uuid.UUID,
+    ) -> Optional[ExtractionRun]:
+        """Return the most recent completed ExtractionRun for an RFP.
+
+        Ordered by ``initiated_at`` (when the attempt was claimed), then by
+        ``id`` as a deterministic tie-breaker.  Legacy runs without an
+        ``initiated_at`` value sort after initiated runs because NULL sorts
+        last in descending order.
+        """
+        stmt = (
+            select(ExtractionRun)
+            .where(
+                ExtractionRun.workspace_id == workspace_id,
+                ExtractionRun.rfp_id == rfp_id,
+                ExtractionRun.status == "completed",
+            )
+            .order_by(
+                ExtractionRun.initiated_at.desc().nullslast(),
+                ExtractionRun.id.desc(),
+            )
+            .limit(1)
+        )
+        result = await session.execute(stmt)
+        return result.scalar_one_or_none()
 
 
 class InMemoryRequirementRepository(RequirementRepository):
@@ -376,6 +419,7 @@ class InMemoryRequirementRepository(RequirementRepository):
         self._run_order: List[str] = []
         self._run_workspaces: dict[str, uuid.UUID] = {}
         self._run_rfp_ids: dict[str, Optional[uuid.UUID]] = {}
+        self._run_initiated_at: dict[str, datetime] = {}
         self._requirements: dict[str, List[RequirementRecord]] = {}
 
     async def create_run(
@@ -383,8 +427,9 @@ class InMemoryRequirementRepository(RequirementRepository):
         workspace_id: uuid.UUID,
         doc_id: str,
         rfp_id: Optional[uuid.UUID] = None,
+        run_id: Optional[str] = None,
     ) -> ExtractionRunRecord:
-        run_id = str(uuid.uuid4())
+        run_id = run_id or str(uuid.uuid4())
         record = ExtractionRunRecord(
             run_id=run_id,
             doc_id=doc_id,
@@ -396,6 +441,7 @@ class InMemoryRequirementRepository(RequirementRepository):
         self._runs[run_id] = record
         self._run_workspaces[run_id] = workspace_id
         self._run_rfp_ids[run_id] = rfp_id
+        self._run_initiated_at[run_id] = datetime.now(timezone.utc)
         self._run_order.append(run_id)
         return record
 
@@ -486,15 +532,10 @@ class InMemoryRequirementRepository(RequirementRepository):
     async def list_requirements_for_rfp(
         self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
     ) -> List[RequirementRecord]:
-        result: List[RequirementRecord] = []
-        for run_id, reqs in self._requirements.items():
-            if (
-                self._run_workspaces.get(run_id) == workspace_id
-                and self._run_rfp_ids.get(run_id) == rfp_id
-            ):
-                result.extend(reqs)
-        result.sort(key=lambda r: (r.page_number, r.character_start))
-        return result
+        run_id = self._latest_successful_run_id_for_rfp(workspace_id, rfp_id)
+        if run_id is None:
+            return []
+        return list(self._requirements.get(run_id, []))
 
     async def get_requirement_for_rfp(
         self,
@@ -502,7 +543,39 @@ class InMemoryRequirementRepository(RequirementRepository):
         rfp_id: uuid.UUID,
         requirement_key: str,
     ) -> Optional[RequirementRecord]:
-        for r in await self.list_requirements_for_rfp(workspace_id, rfp_id):
+        run_id = self._latest_successful_run_id_for_rfp(workspace_id, rfp_id)
+        if run_id is None:
+            return None
+        for r in self._requirements.get(run_id, []):
             if r.requirement_key == requirement_key:
                 return r
         return None
+
+    def _latest_successful_run_id_for_rfp(
+        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
+    ) -> Optional[str]:
+        candidates = []
+        for run_id in self._run_order:
+            record = self._runs.get(run_id)
+            if (
+                record is not None
+                and record.rfp_id is not None
+                and uuid.UUID(record.rfp_id) == rfp_id
+                and self._run_workspaces.get(run_id) == workspace_id
+                and record.status == "completed"
+            ):
+                initiated_at = self._run_initiated_at.get(run_id)
+                candidates.append((run_id, initiated_at))
+        if not candidates:
+            return None
+        # Sort by initiated_at DESC, then run_id DESC for deterministic tie-breaking.
+        # Legacy runs without initiated_at sort after initiated runs (None sorts last in DESC).
+        candidates.sort(
+            key=lambda item: (
+                item[1] is not None,
+                item[1] or datetime.min.replace(tzinfo=timezone.utc),
+                item[0],
+            ),
+            reverse=True,
+        )
+        return candidates[0][0]
