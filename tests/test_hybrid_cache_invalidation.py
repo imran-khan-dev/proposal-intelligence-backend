@@ -20,6 +20,8 @@ from app.core.database import (
     initialize_database,
     shutdown_database,
 )
+from app.models.document import Document
+from app.models.rfp import Rfp
 from app.rag.hybrid_retrieval import HybridRetrievalService, get_or_create_hybrid_service, invalidate_hybrid_cache, _service_cache
 from app.rag.ingest import async_ingest_document
 from app.rag.hybrid_retrieval import async_retrieve
@@ -415,6 +417,229 @@ class TestHybridCacheInvalidation:
 
         # Next search should rebuild index (verified by other tests above)
         assert True
+
+
+class TestBm25RfpExclusion:
+    """Regression tests for BM25 index RFP document exclusion.
+
+    These tests verify that the BM25 index building (both sync and async paths)
+    excludes documents associated with an Rfp entity, matching the dense
+    retrieval path semantics.
+    """
+
+    async def _create_rfp_with_doc(
+        self, session, workspace_id: uuid.UUID, doc_id: str, source_type: str = "rfp"
+    ) -> tuple[Rfp, Document]:
+        """Create an Rfp row with a backing Document."""
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type=source_type,
+            lifecycle_status="active",
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            title="Test RFP",
+            status="uploaded",
+            processing_status="pending",
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+        return rfp, doc
+
+    async def test_bm25_excludes_legacy_rfp_document(self, db_engine, clean_tables):
+        """Case A: Legacy RFP document (source_type=rfp, no Rfp row) is excluded.
+
+        A document with source_type="rfp" but no corresponding Rfp row
+        should not appear in company_knowledge BM25 index.
+        """
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Add legacy RFP document (source_type="rfp", no Rfp row)
+        await _add_doc(store, "legacy-rfp", "Legacy RFP content about SAML", WS_A, source_type="rfp")
+        # Add company_knowledge document
+        await _add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge")
+
+        # Search company_knowledge with hybrid (uses BM25)
+        results = await async_retrieve(
+            query="SAML",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+
+        # Should only get company_knowledge document, not legacy RFP
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "comp-1"
+        assert results[0].record.metadata.get("source_type") == "company_knowledge"
+
+    async def test_bm25_excludes_first_class_rfp_backing_document(self, db_engine, clean_tables):
+        """Case B: First-class RFP backing document (source_type=rfp, Rfp exists) is excluded.
+
+        A document with source_type="rfp" AND a corresponding Rfp row
+        should not appear in company_knowledge BM25 index.
+        """
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Create RFP with backing document via direct DB insert
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_doc(session, WS_A, "rfp-backed", source_type="rfp")
+            await session.commit()
+
+        # Add company_knowledge document
+        await _add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge")
+
+        # Search company_knowledge with hybrid
+        results = await async_retrieve(
+            query="SAML",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+
+        # Should only get company_knowledge document, not RFP backing doc
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "comp-1"
+        assert results[0].record.metadata.get("source_type") == "company_knowledge"
+
+    async def test_bm25_includes_ordinary_company_document(self, db_engine, clean_tables):
+        """Case C: Ordinary company document (source_type=company_knowledge, no Rfp) is included.
+
+        A document with source_type="company_knowledge" and no Rfp association
+        should appear in company_knowledge BM25 index.
+        """
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Add ordinary company_knowledge document
+        await _add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge")
+
+        # Search company_knowledge with hybrid
+        results = await async_retrieve(
+            query="SAML",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+
+        # Should get the company_knowledge document
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "comp-1"
+        assert results[0].record.metadata.get("source_type") == "company_knowledge"
+
+    async def test_bm25_excludes_defensive_inconsistent_record(self, db_engine, clean_tables):
+        """Case D: Defensive inconsistent record (source_type=company_knowledge, Rfp exists) is excluded.
+
+        A document with source_type="company_knowledge" BUT with an Rfp row
+        should be excluded from company_knowledge BM25 index as a safety measure.
+        """
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Create document with source_type="company_knowledge" but link to Rfp
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_doc(session, WS_A, "inconsistent", source_type="company_knowledge")
+            await session.commit()
+
+        # Add normal company_knowledge document
+        await _add_doc(store, "comp-1", "Normal company knowledge", WS_A, source_type="company_knowledge")
+
+        # Search company_knowledge with hybrid
+        results = await async_retrieve(
+            query="company",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+
+        # Should only get the normal company_knowledge document
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "comp-1"
+
+    async def test_bm25_workspace_isolation(self, db_engine, clean_tables):
+        """Case E: Workspace isolation - document from another workspace excluded.
+
+        A company_knowledge document from workspace B should not appear
+        in workspace A's BM25 index.
+        """
+        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        store_b = PostgreSQLVectorStore(workspace_id=WS_B)
+        embedder = FakeEmbedder()
+
+        # Add company_knowledge document to workspace B
+        await _add_doc(store_b, "comp-b", "Workspace B company knowledge about SAML", WS_B, source_type="company_knowledge")
+        # Add company_knowledge document to workspace A
+        await _add_doc(store_a, "comp-a", "Workspace A company knowledge", WS_A, source_type="company_knowledge")
+
+        # Search workspace A with hybrid
+        results = await async_retrieve(
+            query="company",
+            embedder=embedder,
+            store=store_a,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+
+        # Should only get workspace A's document
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "comp-a"
+        assert results[0].record.metadata.get("workspace_id") == str(WS_A)
+
+    def test_bm25_sync_path_excludes_rfp_associated(self, db_engine, clean_tables):
+        """Verify sync BM25 index building (_ensure_bm25_index) excludes Rfp-associated documents.
+
+        This tests the synchronous code path directly by invoking the internal
+        _ensure_bm25_index method via the hybrid service.
+        """
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Create RFP with backing document
+        factory = get_async_session_factory()
+        async def setup():
+            async with factory() as session:
+                rfp, doc = await self._create_rfp_with_doc(session, WS_A, "sync-rfp", source_type="rfp")
+                await session.commit()
+        import asyncio
+        asyncio.run(setup())
+
+        # Add company_knowledge document
+        asyncio.run(_add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge"))
+
+        # Force sync BM25 index build via hybrid search (sync path)
+        from app.rag.hybrid_retrieval import retrieve
+        results = retrieve(
+            query="SAML",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+
+        # Should only get company_knowledge document
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "comp-1"
+        assert results[0].record.metadata.get("source_type") == "company_knowledge"
 
 
 if __name__ == "__main__":

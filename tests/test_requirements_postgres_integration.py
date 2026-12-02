@@ -437,3 +437,235 @@ class TestRfpAssociation:
             assert len(reqs_db) == len(reqs1)
             for r in reqs_db:
                 assert r.rfp_id == rfp.id
+
+
+class TestLegacyExtractionPersistence:
+    """Regression tests for legacy document-scoped extraction (no rfp_id).
+
+    Verifies that extraction without rfp_id correctly persists:
+    - ExtractionRun.rfp_id = NULL
+    - Requirement.rfp_id = NULL
+    - document_id, doc_id, workspace_id, run_id are correctly populated
+    - Document-scoped retrieval returns the saved requirements
+    - No unrelated RFP is associated
+    """
+
+    async def test_legacy_extraction_null_rfp_id_full_persistence(self, db_engine, clean_tables):
+        """Legacy extraction without rfp_id creates fully-populated records with NULL rfp_id."""
+        repo = PostgresRequirementRepository()
+        run, reqs, _ = await extract_from_pages(
+            "doc-legacy", "legacy.pdf", _make_pages(), WS_A, repo
+        )
+
+        assert run.status == "completed"
+        assert run.rfp_id is None
+        assert reqs
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Verify ExtractionRun
+            run_db = (
+                await session.execute(
+                    select(ExtractionRun).where(ExtractionRun.id == uuid.UUID(run.run_id))
+                )
+            ).scalar_one_or_none()
+            assert run_db is not None
+            assert run_db.rfp_id is None
+            assert run_db.document_id is None  # No document linked for legacy
+            assert run_db.workspace_id == WS_A
+            assert run_db.doc_id == "doc-legacy"
+            assert run_db.status == "completed"
+            assert run_db.requirement_count == len(reqs)
+
+            # Verify Requirements
+            reqs_db = (
+                await session.execute(
+                    select(Requirement).where(Requirement.run_id == uuid.UUID(run.run_id))
+                )
+            ).scalars().all()
+            assert len(reqs_db) == len(reqs)
+            for r in reqs_db:
+                assert r.rfp_id is None
+                assert r.document_id is None  # No document linked for legacy
+                assert r.workspace_id == WS_A
+                assert r.doc_id == "doc-legacy"
+                assert r.run_id == uuid.UUID(run.run_id)
+                assert r.requirement_key
+                assert r.text
+                assert r.page_number >= 1
+                assert r.character_end >= r.character_start
+                assert r.modality in {
+                    "mandatory", "optional", "informational", "uncertain"
+                }
+
+    async def test_legacy_extraction_existing_document_full_persistence(self, db_engine, clean_tables):
+        """Legacy extraction without rfp_id links to a pre-existing Document row.
+
+        A real Document exists for (workspace, doc_id) before extraction. The
+        document-scoped legacy path (no rfp_id) must persist requirements whose
+        document_id references that existing Document, with NULL rfp_id and no
+        unrelated RFP association.
+        """
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc = Document(
+                workspace_id=WS_A,
+                doc_id="doc-existing-legacy",
+                source_type="company_knowledge",
+                lifecycle_status="active",
+            )
+            session.add(doc)
+            await session.flush()
+            await session.refresh(doc)
+            existing_document_id = doc.id
+            await session.commit()
+
+        repo = PostgresRequirementRepository()
+        run, reqs, _ = await extract_from_pages(
+            "doc-existing-legacy", "legacy.pdf", _make_pages(), WS_A, repo
+        )
+
+        assert run.status == "completed"
+        assert run.rfp_id is None
+        assert reqs
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Verify ExtractionRun links to the existing Document, no RFP.
+            run_db = (
+                await session.execute(
+                    select(ExtractionRun).where(ExtractionRun.id == uuid.UUID(run.run_id))
+                )
+            ).scalar_one_or_none()
+            assert run_db is not None
+            assert run_db.rfp_id is None
+            assert run_db.document_id == existing_document_id
+            assert run_db.workspace_id == WS_A
+            assert run_db.doc_id == "doc-existing-legacy"
+            assert run_db.status == "completed"
+            assert run_db.requirement_count == len(reqs)
+
+            # Verify Requirements link to the existing Document, no RFP.
+            reqs_db = (
+                await session.execute(
+                    select(Requirement).where(Requirement.run_id == uuid.UUID(run.run_id))
+                )
+            ).scalars().all()
+            assert len(reqs_db) == len(reqs)
+            for r in reqs_db:
+                assert r.rfp_id is None
+                assert r.document_id == existing_document_id
+                assert r.workspace_id == WS_A
+                assert r.doc_id == "doc-existing-legacy"
+                assert r.run_id == uuid.UUID(run.run_id)
+                assert r.requirement_key
+                assert r.text
+
+            # No unrelated RFP is associated with the existing Document.
+            unrelated_rfps = (
+                await session.execute(
+                    select(Rfp).where(Rfp.document_id == existing_document_id)
+                )
+            ).scalars().all()
+            assert unrelated_rfps == []
+
+        # Document-scoped list and detail retrieval return the saved requirement.
+        retrieved = await repo.list_requirements(WS_A, "doc-existing-legacy")
+        assert len(retrieved) == len(reqs)
+        for r in retrieved:
+            assert r.requirement_key
+            assert r.doc_id == "doc-existing-legacy"
+
+        key = reqs[0].requirement_key
+        single = await repo.get_requirement(WS_A, "doc-existing-legacy", key)
+        assert single is not None
+        assert single.requirement_key == key
+        assert single.doc_id == "doc-existing-legacy"
+
+    async def test_legacy_extraction_document_scoped_retrieval(self, db_engine, clean_tables):
+        """Document-scoped requirement retrieval works for legacy extractions."""
+        repo = PostgresRequirementRepository()
+        run, reqs, _ = await extract_from_pages(
+            "doc-legacy-retrieval", "legacy.pdf", _make_pages(), WS_A, repo
+        )
+        assert run.rfp_id is None
+        assert reqs
+
+        # Retrieve via document-scoped method (no rfp_id)
+        retrieved = await repo.list_requirements(WS_A, "doc-legacy-retrieval")
+        assert len(retrieved) == len(reqs)
+        for r in retrieved:
+            assert r.requirement_key
+            assert r.text
+            assert r.doc_id == "doc-legacy-retrieval"
+
+        # Single requirement retrieval
+        key = reqs[0].requirement_key
+        single = await repo.get_requirement(WS_A, "doc-legacy-retrieval", key)
+        assert single is not None
+        assert single.requirement_key == key
+        assert single.doc_id == "doc-legacy-retrieval"
+
+    async def test_legacy_extraction_workspace_isolation(self, db_engine, clean_tables):
+        """Legacy extraction is isolated by workspace; no cross-workspace leakage."""
+        repo = PostgresRequirementRepository()
+        await extract_from_pages("shared-doc", "shared.pdf", _make_pages(), WS_A, repo)
+
+        # Workspace B sees nothing for the same doc_id
+        assert await repo.list_requirements(WS_B, "shared-doc") == []
+        assert await repo.get_latest_run(WS_B, "shared-doc") is None
+
+        # Workspace A sees its requirements
+        reqs_a = await repo.list_requirements(WS_A, "shared-doc")
+        assert reqs_a
+
+    async def test_legacy_extraction_no_unrelated_rfp_association(self, db_engine, clean_tables):
+        """Legacy extraction does not accidentally associate with an unrelated RFP."""
+        factory = get_async_session_factory()
+        # Create an unrelated RFP in the same workspace
+        async with factory() as session:
+            doc = Document(
+                workspace_id=WS_A,
+                doc_id="unrelated-rfp-doc",
+                source_type="rfp",
+                lifecycle_status="active",
+            )
+            session.add(doc)
+            await session.flush()
+            await session.refresh(doc)
+
+            rfp = Rfp(
+                workspace_id=WS_A,
+                document_id=doc.id,
+                title="Unrelated RFP",
+                status="uploaded",
+                processing_status="pending",
+            )
+            session.add(rfp)
+            await session.commit()
+            unrelated_rfp_id = rfp.id
+
+        repo = PostgresRequirementRepository()
+        run, reqs, _ = await extract_from_pages(
+            "doc-legacy-unrelated", "legacy.pdf", _make_pages(), WS_A, repo
+        )
+
+        assert run.rfp_id is None
+        assert run.rfp_id != str(unrelated_rfp_id)
+        assert reqs
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            reqs_db = (
+                await session.execute(
+                    select(Requirement).where(Requirement.run_id == uuid.UUID(run.run_id))
+                )
+            ).scalars().all()
+            for r in reqs_db:
+                assert r.rfp_id is None
+                assert r.rfp_id != unrelated_rfp_id
+
+
+if __name__ == "__main__":
+    import pytest
+    pytest.main([__file__, "-v"])
