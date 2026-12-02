@@ -517,3 +517,89 @@ class TestPermanentlyDeleteDocumentController:
                     )
                 )
         assert exc_info.value.status_code == 500
+
+
+class TestIngestSourceTypeClassification:
+    """Regression tests for document upload source_type classification.
+
+    Ordinary company-document uploads must create documents with
+    source_type="company_knowledge". First-class RFP uploads must continue
+    creating source_type="rfp" backing documents.
+    """
+
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_ordinary_upload_creates_company_knowledge_document(self):
+        """Ordinary document upload via controller creates company_knowledge document."""
+        store = MagicMock()
+        embedder = MagicMock()
+        file = _make_upload_file("policy.txt", b"Company policy content", "text/plain")
+
+        with patch(
+            "app.modules.documents.controller._resolve_store_and_embedder",
+            return_value=(store, embedder),
+        ), patch(
+            "app.modules.documents.controller.async_ingest_document_from_text",
+            new=AsyncMock(return_value=3),
+        ) as ingest_mock:
+            resp = self._run(
+                ingest_document_controller(file, workspace_id=TEST_WS_STR)
+            )
+
+        assert resp.doc_id == "policy"
+        kwargs = ingest_mock.call_args.kwargs
+        assert kwargs["source_type"] == "company_knowledge", (
+            f"Expected source_type='company_knowledge', got {kwargs['source_type']}"
+        )
+
+    def test_ordinary_upload_md_creates_company_knowledge_document(self):
+        """Ordinary MD upload creates company_knowledge document."""
+        store = MagicMock()
+        embedder = MagicMock()
+        file = _make_upload_file("guide.md", b"# Guide\n\nContent here.", "text/markdown")
+
+        with patch(
+            "app.modules.documents.controller._resolve_store_and_embedder",
+            return_value=(store, embedder),
+        ), patch(
+            "app.modules.documents.controller.async_ingest_document_from_text",
+            new=AsyncMock(return_value=2),
+        ) as ingest_mock:
+            resp = self._run(ingest_document_controller(file))
+
+        assert resp.doc_id == "guide"
+        kwargs = ingest_mock.call_args.kwargs
+        assert kwargs["source_type"] == "company_knowledge"
+
+    def test_ordinary_upload_pdf_creates_company_knowledge_document(self):
+        """Ordinary PDF upload creates company_knowledge document."""
+        store = MagicMock()
+        embedder = MagicMock()
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from fixtures.pdfgen import build_pdf
+
+        pdf_bytes = build_pdf([["page one text"], ["page two text"]])
+        file = _make_upload_file("manual.pdf", pdf_bytes, "application/pdf")
+
+        with patch(
+            "app.modules.documents.controller._resolve_store_and_embedder",
+            return_value=(store, embedder),
+        ), patch(
+            "app.modules.documents.controller.async_ingest_document_from_text",
+            new=AsyncMock(return_value=2),
+        ) as ingest_mock:
+            resp = self._run(ingest_document_controller(file, workspace_id=TEST_WS_B_STR))
+
+        assert resp.doc_id == "manual"
+        kwargs = ingest_mock.call_args.kwargs
+        assert kwargs["source_type"] == "company_knowledge"
+        assert kwargs["pages"] is not None
+
+
+if __name__ == "__main__":
+    import pytest
+    pytest.main([__file__, "-v"])

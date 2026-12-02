@@ -1,6 +1,7 @@
 """HTTP routes for structured requirement extraction."""
 
 from fastapi import APIRouter
+from typing import Optional
 
 from app.modules.requirements.controller import (
     extract_requirements_controller,
@@ -22,12 +23,18 @@ router = APIRouter(tags=["requirements"])
 @router.post("/extract", response_model=ExtractResponse)
 async def extract_requirements_route(
     request: ExtractRequest,
+    rfp_id: Optional[str] = None,
 ) -> ExtractResponse:
     """Start requirement extraction for an ingested RFP.
 
     The workspace is resolved server-side; clients cannot select a workspace.
+
+    If rfp_id is provided, performs RFP-scoped extraction:
+    - Validates the RFP exists in the server-resolved workspace
+    - Validates the doc_id matches the RFP's backing Document
+    - Associates the ExtractionRun and Requirements with the RFP
     """
-    return await extract_requirements_controller(request.doc_id)
+    return await extract_requirements_controller(request.doc_id, rfp_id=rfp_id)
 
 
 @router.get("/{doc_id}", response_model=RequirementListResponse)

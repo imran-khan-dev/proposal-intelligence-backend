@@ -48,13 +48,29 @@ async def extract_from_pages(
     repo: RequirementRepository,
     provider=None,
     document_id: Optional[uuid.UUID] = None,
+    rfp_id: Optional[uuid.UUID] = None,
+    run_id: Optional[str] = None,
 ) -> tuple[ExtractionRunRecord, List[ExtractedRequirement], List[str]]:
     """Parse, extract, and persist requirements from page segments.
 
     Returns:
         ``(run_record, requirements, warnings)``.
+
+    If ``run_id`` is provided, the run is expected to already exist
+    (created during the analysis claim transaction) and is reused instead of
+    creating a new one.
     """
-    run = await repo.create_run(workspace_id, doc_id)
+    if run_id is not None:
+        run = ExtractionRunRecord(
+            run_id=run_id,
+            doc_id=doc_id,
+            rfp_id=str(rfp_id) if rfp_id is not None else None,
+            status="running",
+            requirement_count=0,
+            errors=[],
+        )
+    else:
+        run = await repo.create_run(workspace_id, doc_id, rfp_id=rfp_id)
     try:
         doc = _parser.parse(doc_id, filename, pages)
         requirements = extract_requirements(doc, provider=provider)
@@ -64,6 +80,7 @@ async def extract_from_pages(
             doc_id,
             requirements,
             document_id=document_id,
+            rfp_id=rfp_id,
         )
         await repo.complete_run(run.run_id, len(requirements))
         run.status = "completed"
@@ -86,11 +103,17 @@ async def extract_from_chunks(
     provider=None,
     filename: Optional[str] = None,
     document_id: Optional[uuid.UUID] = None,
+    rfp_id: Optional[uuid.UUID] = None,
+    run_id: Optional[str] = None,
 ) -> tuple[ExtractionRunRecord, List[ExtractedRequirement], List[str]]:
     """Reconstruct pages from stored chunks, then extract requirements.
 
     Reuses the source references captured at ingestion; the original file is
     not re-read.
+
+    If ``run_id`` is provided, the run is expected to already exist
+    (created during the analysis claim transaction) and is reused instead of
+    creating a new one.
     """
     pages = reconstruct_pages_from_chunks(chunks)
     if not pages:
@@ -107,6 +130,8 @@ async def extract_from_chunks(
         repo=repo,
         provider=provider,
         document_id=document_id,
+        rfp_id=rfp_id,
+        run_id=run_id,
     )
 
 
@@ -144,3 +169,22 @@ async def get_status(
 ) -> Optional[ExtractionRunRecord]:
     """Return the latest extraction run status for a document, or ``None``."""
     return await repo.get_latest_run(workspace_id, doc_id)
+
+
+async def list_requirements_for_rfp(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    repo: RequirementRepository,
+) -> List[RequirementRecord]:
+    """Return requirements associated with an RFP in a workspace."""
+    return await repo.list_requirements_for_rfp(workspace_id, rfp_id)
+
+
+async def get_requirement_for_rfp(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    requirement_key: str,
+    repo: RequirementRepository,
+) -> Optional[RequirementRecord]:
+    """Return a single requirement for an RFP, or ``None``."""
+    return await repo.get_requirement_for_rfp(workspace_id, rfp_id, requirement_key)

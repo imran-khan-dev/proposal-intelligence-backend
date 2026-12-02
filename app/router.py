@@ -19,6 +19,10 @@ module_routes = [
         "route": RfpAnalyzeRoutes,
     },
     {
+        "path": "/rfps",
+        "route": RfpAnalyzeRoutes,
+    },
+    {
         "path": "/requirements",
         "route": RequirementsRoutes,
     },

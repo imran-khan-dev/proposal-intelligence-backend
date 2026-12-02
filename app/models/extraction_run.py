@@ -20,6 +20,7 @@ from app.models.base import Base
 if TYPE_CHECKING:
     from app.models.document import Document
     from app.models.requirement import Requirement
+    from app.models.rfp import Rfp
 
 
 class ExtractionRun(Base):
@@ -35,6 +36,12 @@ class ExtractionRun(Base):
     workspace_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         nullable=False,
+        index=True,
+    )
+    rfp_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("rfps.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
     )
     document_id: Mapped[Optional[uuid.UUID]] = mapped_column(
@@ -71,6 +78,9 @@ class ExtractionRun(Base):
         server_default=func.now(),
         nullable=False,
     )
+    initiated_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -82,6 +92,10 @@ class ExtractionRun(Base):
     document: Mapped[Optional["Document"]] = relationship(
         "Document",
         foreign_keys=[document_id],
+    )
+    rfp: Mapped[Optional["Rfp"]] = relationship(
+        "Rfp",
+        foreign_keys=[rfp_id],
     )
     requirements: Mapped[list["Requirement"]] = relationship(
         "Requirement",

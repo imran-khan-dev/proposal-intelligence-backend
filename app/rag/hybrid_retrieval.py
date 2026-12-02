@@ -128,6 +128,7 @@ class HybridRetrievalService:
         from app.core.database import get_async_session_factory
         from app.models.document import Document
         from app.models.document_chunk import DocumentChunk
+        from app.models.rfp import Rfp
 
         async def _fetch_chunks() -> List[VectorRecord]:
             factory = get_async_session_factory()
@@ -144,6 +145,13 @@ class HybridRetrievalService:
                     stmt = stmt.where(Document.workspace_id == target_workspace_id)
                 if source_type:
                     stmt = stmt.where(Document.source_type == source_type)
+                # Exclude documents associated with an Rfp (first-class or legacy),
+                # matching the dense retrieval path semantics.
+                stmt = stmt.where(
+                    ~Document.id.in_(
+                        select(Rfp.document_id).where(Rfp.document_id.is_not(None))
+                    )
+                )
 
                 result = await session.execute(stmt)
                 chunks = result.scalars().all()
@@ -483,6 +491,7 @@ class HybridRetrievalService:
         from app.core.database import get_async_session_factory
         from app.models.document import Document
         from app.models.document_chunk import DocumentChunk
+        from app.models.rfp import Rfp
 
         factory = get_async_session_factory()
         target_workspace_id = None
@@ -498,6 +507,13 @@ class HybridRetrievalService:
                 stmt = stmt.where(Document.workspace_id == target_workspace_id)
             if source_type:
                 stmt = stmt.where(Document.source_type == source_type)
+            # Exclude documents associated with an Rfp (first-class or legacy),
+            # matching the dense retrieval path semantics.
+            stmt = stmt.where(
+                ~Document.id.in_(
+                    select(Rfp.document_id).where(Rfp.document_id.is_not(None))
+                )
+            )
 
             result = await session.execute(stmt)
             chunks = result.scalars().all()
