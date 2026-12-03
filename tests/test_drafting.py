@@ -2078,6 +2078,456 @@ class TestDraftGeneration:
         assert draft.claims == []
 
 
+    # --- M6.4.2.2: Claim-to-Citation Grounding Tests ---
+
+    def test_claim_references_valid_grounded_citation(self):
+        """Claim with evidence_id that has a grounded citation is preserved."""
+        passages = [
+            EvidencePassage(
+                text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
+                score=0.9,
+                rank=1,
+                source_doc_id="doc_1",
+                source_filename="platform.pdf",
+                chunk_id="chunk_1",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=70,
+                section_path="2.1",
+                metadata={},
+            )
+        ]
+        provider = FakeProvider({
+            "draft_answer": "We support SAML 2.0 SSO.",
+            "citations": [{"evidence_id": "chunk_1", "excerpt": "SAML 2.0 single sign-on", "score": 0.9}],
+            "claims": [
+                {
+                    "claim_text": "Our platform supports SAML 2.0 SSO",
+                    "claim_type": "capability",
+                    "evidence_ids": ["chunk_1"]
+                }
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        })
+        req_id = uuid.uuid4()
+
+        draft = generate_draft_for_requirement(
+            requirement_text="The system must support SAML 2.0 SSO.",
+            requirement_key="req_grounding_1",
+            requirement_id=req_id,
+            passages=passages,
+            provider=provider,
+        )
+
+        assert len(draft.claims) == 1
+        assert draft.claims[0].evidence_ids == ["chunk_1"]
+        assert len(draft.citations) == 1
+        assert draft.citations[0].evidence_id == "chunk_1"
+
+    def test_claim_evidence_id_exists_but_citation_fails_excerpt_grounding(self):
+        """Claim evidence_id exists in passages but citation excerpt fails grounding -> removed from claim."""
+        passages = [
+            EvidencePassage(
+                text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
+                score=0.9,
+                rank=1,
+                source_doc_id="doc_1",
+                source_filename="platform.pdf",
+                chunk_id="chunk_1",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=70,
+                section_path="2.1",
+                metadata={},
+            )
+        ]
+        # Citation excerpt "SAML 3.0" does NOT exist in passage text -> citation fails grounding
+        provider = FakeProvider({
+            "draft_answer": "We support SAML 2.0 SSO.",
+            "citations": [{"evidence_id": "chunk_1", "excerpt": "SAML 3.0", "score": 0.9}],
+            "claims": [
+                {
+                    "claim_text": "Our platform supports SAML 2.0 SSO",
+                    "claim_type": "capability",
+                    "evidence_ids": ["chunk_1"]
+                }
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        })
+        req_id = uuid.uuid4()
+
+        draft = generate_draft_for_requirement(
+            requirement_text="The system must support SAML 2.0 SSO.",
+            requirement_key="req_grounding_2",
+            requirement_id=req_id,
+            passages=passages,
+            provider=provider,
+        )
+
+        # Citation fails excerpt check -> no grounded citations -> claim evidence_ids becomes empty
+        assert len(draft.citations) == 0
+        assert len(draft.claims) == 1
+        assert draft.claims[0].evidence_ids == []  # Claim preserved but evidence_ids empty
+
+    def test_claim_references_fabricated_evidence_id(self):
+        """Claim with fabricated evidence_id (not in passages) has it removed."""
+        passages = [
+            EvidencePassage(
+                text="Our platform supports SAML 2.0.",
+                score=0.9,
+                rank=1,
+                source_doc_id="doc_1",
+                source_filename="platform.pdf",
+                chunk_id="chunk_1",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=30,
+                section_path="2.1",
+                metadata={},
+            )
+        ]
+        provider = FakeProvider({
+            "draft_answer": "We support SAML 2.0.",
+            "citations": [{"evidence_id": "chunk_1", "excerpt": "SAML 2.0", "score": 0.9}],
+            "claims": [
+                {
+                    "claim_text": "We support SAML 2.0",
+                    "claim_type": "capability",
+                    "evidence_ids": ["chunk_1", "fake_chunk_999"]
+                }
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        })
+        req_id = uuid.uuid4()
+
+        draft = generate_draft_for_requirement(
+            requirement_text="The system must support SAML 2.0.",
+            requirement_key="req_grounding_3",
+            requirement_id=req_id,
+            passages=passages,
+            provider=provider,
+        )
+
+        assert len(draft.claims) == 1
+        assert draft.claims[0].evidence_ids == ["chunk_1"]  # fake_chunk_999 filtered
+
+    def test_claim_multiple_evidence_ids_some_survive_grounding(self):
+        """Claim with multiple evidence_ids keeps only those with grounded citations."""
+        passages = [
+            EvidencePassage(
+                text="Our platform supports SAML 2.0 single sign-on.",
+                score=0.9,
+                rank=1,
+                source_doc_id="doc_1",
+                source_filename="platform.pdf",
+                chunk_id="chunk_1",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=40,
+                section_path="2.1",
+                metadata={},
+            ),
+            EvidencePassage(
+                text="We also support OAuth 2.0 and OIDC.",
+                score=0.7,
+                rank=2,
+                source_doc_id="doc_2",
+                source_filename="auth.pdf",
+                chunk_id="chunk_2",
+                chunk_index=0,
+                page_number=2,
+                character_start=0,
+                character_end=35,
+                section_path="2.2",
+                metadata={},
+            ),
+        ]
+        # Only chunk_1 citation has valid excerpt; chunk_2 excerpt is wrong
+        provider = FakeProvider({
+            "draft_answer": "We support SAML 2.0 and OAuth.",
+            "citations": [
+                {"evidence_id": "chunk_1", "excerpt": "SAML 2.0 single sign-on", "score": 0.9},
+                {"evidence_id": "chunk_2", "excerpt": "OAuth 3.0", "score": 0.7},  # Wrong excerpt -> fails
+            ],
+            "claims": [
+                {
+                    "claim_text": "We support SAML 2.0 and OAuth",
+                    "claim_type": "capability",
+                    "evidence_ids": ["chunk_1", "chunk_2"]
+                }
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        })
+        req_id = uuid.uuid4()
+
+        draft = generate_draft_for_requirement(
+            requirement_text="The system must support SAML 2.0 and OAuth.",
+            requirement_key="req_grounding_4",
+            requirement_id=req_id,
+            passages=passages,
+            provider=provider,
+        )
+
+        assert len(draft.citations) == 1
+        assert draft.citations[0].evidence_id == "chunk_1"
+        assert len(draft.claims) == 1
+        assert draft.claims[0].evidence_ids == ["chunk_1"]  # chunk_2 removed
+
+    def test_claim_all_evidence_ids_removed_claim_preserved_empty(self):
+        """Claim whose all evidence_ids fail grounding is preserved with empty list."""
+        passages = [
+            EvidencePassage(
+                text="Our platform supports SAML 2.0.",
+                score=0.9,
+                rank=1,
+                source_doc_id="doc_1",
+                source_filename="platform.pdf",
+                chunk_id="chunk_1",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=30,
+                section_path="2.1",
+                metadata={},
+            )
+        ]
+        # Citation excerpt fails -> no grounded citations
+        provider = FakeProvider({
+            "draft_answer": "We support SAML 2.0 and have 10 years experience.",
+            "citations": [{"evidence_id": "chunk_1", "excerpt": "SAML 3.0", "score": 0.9}],
+            "claims": [
+                {
+                    "claim_text": "We support SAML 2.0",
+                    "claim_type": "capability",
+                    "evidence_ids": ["chunk_1"]
+                },
+                {
+                    "claim_text": "We have 10 years experience",
+                    "claim_type": "experience",
+                    "evidence_ids": ["chunk_1"]  # Same evidence, but citation fails
+                }
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        })
+        req_id = uuid.uuid4()
+
+        draft = generate_draft_for_requirement(
+            requirement_text="The system must support SAML 2.0 and have experience.",
+            requirement_key="req_grounding_5",
+            requirement_id=req_id,
+            passages=passages,
+            provider=provider,
+        )
+
+        assert len(draft.citations) == 0
+        assert len(draft.claims) == 2
+        assert draft.claims[0].evidence_ids == []
+        assert draft.claims[1].evidence_ids == []
+        assert draft.claims[0].claim_type == ClaimType.CAPABILITY
+        assert draft.claims[1].claim_type == ClaimType.EXPERIENCE
+
+    def test_multiple_claims_reference_same_valid_evidence(self):
+        """Multiple claims can reference the same grounded evidence_id."""
+        passages = [
+            EvidencePassage(
+                text="Certified ISO 27001 since 2020. 99.9% uptime SLA.",
+                score=0.9,
+                rank=1,
+                source_doc_id="doc_1",
+                source_filename="certs.pdf",
+                chunk_id="chunk_1",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=50,
+                section_path="1",
+                metadata={},
+            )
+        ]
+        provider = FakeProvider({
+            "draft_answer": "We are ISO 27001 certified with 99.9% uptime.",
+            "citations": [{"evidence_id": "chunk_1", "excerpt": "Certified ISO 27001", "score": 0.9}],
+            "claims": [
+                {"claim_text": "ISO 27001 certified", "claim_type": "certification", "evidence_ids": ["chunk_1"]},
+                {"claim_text": "99.9% uptime SLA", "claim_type": "numerical", "evidence_ids": ["chunk_1"]},
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        })
+        req_id = uuid.uuid4()
+
+        draft = generate_draft_for_requirement(
+            requirement_text="Must have certifications and uptime.",
+            requirement_key="req_grounding_6",
+            requirement_id=req_id,
+            passages=passages,
+            provider=provider,
+        )
+
+        assert len(draft.citations) == 1
+        assert len(draft.claims) == 2
+        assert draft.claims[0].evidence_ids == ["chunk_1"]
+        assert draft.claims[1].evidence_ids == ["chunk_1"]
+        assert draft.claims[0].claim_type == ClaimType.CERTIFICATION
+        assert draft.claims[1].claim_type == ClaimType.NUMERICAL
+
+    def test_flat_citations_backward_compatible(self):
+        """Flat citations list unchanged and backward compatible."""
+        passages = [
+            EvidencePassage(
+                text="Our platform supports SAML 2.0 single sign-on.",
+                score=0.9,
+                rank=1,
+                source_doc_id="doc_1",
+                source_filename="platform.pdf",
+                chunk_id="chunk_1",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=40,
+                section_path="2.1",
+                metadata={},
+            )
+        ]
+        provider = FakeProvider({
+            "draft_answer": "We support SAML 2.0 SSO.",
+            "citations": [{"evidence_id": "chunk_1", "excerpt": "SAML 2.0 single sign-on", "score": 0.9}],
+            "claims": [],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        })
+        req_id = uuid.uuid4()
+
+        draft = generate_draft_for_requirement(
+            requirement_text="The system must support SAML 2.0 SSO.",
+            requirement_key="req_grounding_7",
+            requirement_id=req_id,
+            passages=passages,
+            provider=provider,
+        )
+
+        # Flat citations work as before
+        assert len(draft.citations) == 1
+        assert draft.citations[0].evidence_id == "chunk_1"
+        assert draft.citations[0].excerpt == "SAML 2.0 single sign-on"
+        assert draft.citations[0].score == 0.9
+        # Claims empty but present
+        assert draft.claims == []
+
+    def test_empty_claims_and_empty_citations(self):
+        """Empty claims and empty citations handled correctly."""
+        passages = [
+            EvidencePassage(
+                text="Some evidence.",
+                score=0.9,
+                rank=1,
+                source_doc_id="doc_1",
+                source_filename="test.pdf",
+                chunk_id="chunk_1",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=10,
+                section_path="1",
+                metadata={},
+            )
+        ]
+        provider = FakeProvider({
+            "draft_answer": "We do something.",
+            "citations": [],
+            "claims": [],
+            "evidence_found": False,
+            "uncertainty": "none",
+            "uncertainty_notes": []
+        })
+        req_id = uuid.uuid4()
+
+        draft = generate_draft_for_requirement(
+            requirement_text="Test requirement",
+            requirement_key="req_grounding_8",
+            requirement_id=req_id,
+            passages=passages,
+            provider=provider,
+        )
+
+        assert draft.citations == []
+        assert draft.claims == []
+
+    def test_malformed_claim_input_handled_safely(self):
+        """Malformed claim input (missing fields, empty values) handled safely."""
+        passages = [
+            EvidencePassage(
+                text="Our platform supports SAML 2.0.",
+                score=0.9,
+                rank=1,
+                source_doc_id="doc_1",
+                source_filename="platform.pdf",
+                chunk_id="chunk_1",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=30,
+                section_path="2.1",
+                metadata={},
+            )
+        ]
+        # Pydantic accepts List[dict] but we test _ground_claims handling of:
+        # - Missing claim_text
+        # - Empty claim_text
+        # - Missing claim_type (defaults to general)
+        # - Non-list evidence_ids
+        provider = FakeProvider({
+            "draft_answer": "We support SAML 2.0.",
+            "citations": [{"evidence_id": "chunk_1", "excerpt": "SAML 2.0", "score": 0.9}],
+            "claims": [
+                {"claim_text": "Valid claim", "claim_type": "capability", "evidence_ids": ["chunk_1"]},
+                {"claim_type": "capability", "evidence_ids": ["chunk_1"]},  # Missing claim_text
+                {"claim_text": "", "claim_type": "capability", "evidence_ids": ["chunk_1"]},  # Empty claim_text
+                {"claim_text": "No type or ids"},  # Missing claim_type and evidence_ids
+                {"claim_text": "Another valid", "claim_type": "experience", "evidence_ids": ["chunk_1"]},
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        })
+        req_id = uuid.uuid4()
+
+        draft = generate_draft_for_requirement(
+            requirement_text="Test requirement",
+            requirement_key="req_grounding_9",
+            requirement_id=req_id,
+            passages=passages,
+            provider=provider,
+        )
+
+        # Only valid claims with non-empty claim_text should be preserved
+        assert len(draft.claims) == 3
+        assert draft.claims[0].claim_text == "Valid claim"
+        assert draft.claims[1].claim_text == "No type or ids"
+        assert draft.claims[2].claim_text == "Another valid"
+        assert draft.claims[0].evidence_ids == ["chunk_1"]
+        assert draft.claims[1].evidence_ids == []  # No evidence_ids provided
+        assert draft.claims[2].evidence_ids == ["chunk_1"]
+        # Missing claim_type defaults to GENERAL
+        assert draft.claims[1].claim_type == ClaimType.GENERAL
+
+
 # --- Persistence Tests ---
 
 class TestDraftingRepository:

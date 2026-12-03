@@ -229,22 +229,32 @@ def _ground_citations(
 
 
 def _ground_claims(
-    raw_claims: list, passages: List[EvidencePassage]
+    raw_claims: list,
+    passages: List[EvidencePassage],
+    grounded_citations: List[EvidenceCitation],
 ) -> List[Claim]:
-    """Ground model-produced claims against the retrieved passages.
+    """Ground model-produced claims against the retrieved passages AND grounded citations.
 
-    A claim's evidence_ids are validated against retrieved passages. Claims with
-    no valid evidence_ids are preserved (with empty evidence_ids) to indicate
-    unsupported claims. Invalid evidence_ids are dropped from the claim.
+    A claim's evidence_ids are validated against retrieved passages AND the grounded
+    citations. Claims with no valid evidence_ids are preserved (with empty evidence_ids)
+    to indicate unsupported claims. Invalid evidence_ids are dropped from the claim.
+
+    An evidence_id is valid only if:
+    1. It exists in the retrieved passages (has a chunk_id), AND
+    2. It has a corresponding grounded citation (passed excerpt check).
 
     Args:
         raw_claims: List of claim dicts from LLM response.
         passages: Retrieved evidence passages for this requirement.
+        grounded_citations: Citations that passed _ground_citations checks.
 
     Returns:
         List of Claim objects with validated evidence_ids.
     """
     by_chunk_id = {p.chunk_id: p for p in passages if p.chunk_id}
+
+    # Evidence IDs that have a grounded citation (passed both chunk_id and excerpt checks)
+    grounded_citation_ids = {c.evidence_id for c in grounded_citations}
 
     grounded_claims: List[Claim] = []
     for c in raw_claims:
@@ -264,9 +274,10 @@ def _ground_claims(
             claim_type = ClaimType.GENERAL
 
         # Filter evidence_ids to only those that exist in retrieved passages
+        # AND have a corresponding grounded citation
         valid_evidence_ids = [
             eid for eid in raw_evidence_ids
-            if isinstance(eid, str) and eid in by_chunk_id
+            if isinstance(eid, str) and eid in by_chunk_id and eid in grounded_citation_ids
         ]
 
         grounded_claims.append(
@@ -389,8 +400,9 @@ def generate_draft_for_requirement(
         # substring of that passage (drops fabricated IDs and quotations).
         citations = _ground_citations(parsed.get("citations", []), passages)
 
-        # Ground claims against retrieved passages: validate evidence_ids
-        claims = _ground_claims(parsed.get("claims", []), passages)
+        # Ground claims against retrieved passages AND grounded citations:
+        # validate evidence_ids against passages that have a grounded citation.
+        claims = _ground_claims(parsed.get("claims", []), passages, citations)
 
         # Map uncertainty string to enum
         uncertainty_str = parsed.get("uncertainty", "none").lower()
