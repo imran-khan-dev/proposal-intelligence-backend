@@ -27,6 +27,7 @@ from app.rag.ingest import (
     extract_pdf_pages,
     ingest_document,
 )
+from app.rag.hybrid_retrieval import invalidate_hybrid_cache
 from app.rag.store import VectorStore
 
 
@@ -390,6 +391,9 @@ async def async_trash_document(
         await session.commit()
         await session.refresh(document)
 
+        # Invalidate BM25 cache for this workspace/source_type
+        invalidate_hybrid_cache(workspace_id=str(workspace_id), source_type="company_knowledge")
+
         return {
             "doc_id": document.doc_id,
             "trashed": True,
@@ -474,6 +478,9 @@ async def async_restore_document(
         await session.commit()
         await session.refresh(document)
 
+        # Invalidate BM25 cache for this workspace/source_type
+        invalidate_hybrid_cache(workspace_id=str(workspace_id), source_type="company_knowledge")
+
         return {
             "doc_id": document.doc_id,
             "restored": True,
@@ -547,6 +554,9 @@ async def async_permanently_delete_document(
 
         await session.delete(document)
         await session.commit()
+
+        # Invalidate BM25 cache for this workspace/source_type
+        invalidate_hybrid_cache(workspace_id=str(workspace_id), source_type="company_knowledge")
 
         return {
             "doc_id": doc_id,

@@ -388,6 +388,7 @@ class TestServiceAssessment:
             store=store,
             provider=provider,
             top_k=5,
+            rfp_document_ids=set(),
         )
 
         assert result.draft.compliance_status == ComplianceStatus.COMPLIANT

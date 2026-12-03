@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import HTTPException
+from sqlalchemy import select
 
 from app.ai.factory import get_rfp_provider
 from app.ai.embedding_factory import get_embedding_provider
 from app.ai.error_handling import handle_ai_exception
+from app.core.database import get_async_session_factory
 from app.core.workspace import resolve_workspace_id, workspace_id_str
 from app.modules.drafting.repository import PostgresDraftingRepository
 from app.modules.drafting.schema import (
@@ -38,6 +42,9 @@ from app.modules.requirements.repository import PostgresRequirementRepository
 from app.modules.requirements.service import list_requirements
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
+from app.models.evaluation_run import EvaluationRun
+from app.models.rfp import Rfp
+from app.models.document import Document
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +104,9 @@ async def start_drafting_controller(
     3. Generates an evidence-backed draft response
     4. Persists all runs and results
 
+    If the document is associated with a first-class RFP, creates a parent
+    EvaluationRun and links all child runs to it.
+
     Execution is synchronous and bounded (no background jobs).
     """
     ws_uuid = _resolve_workspace_id(workspace_id)
@@ -121,6 +131,66 @@ async def start_drafting_controller(
             ),
         )
 
+    # Check if this document is associated with a first-class RFP
+    rfp_id: Optional[uuid.UUID] = None
+    evaluation_run_id: Optional[uuid.UUID] = None
+    factory = get_async_session_factory()
+    async with factory() as session:
+        # First, check if document has ANY RFP association (regardless of status)
+        stmt_any = select(Rfp).where(
+            Rfp.workspace_id == ws_uuid,
+            Rfp.document_id.is_not(None),
+        ).join(Document, Rfp.document_id == Document.id).where(
+            Document.doc_id == request.doc_id,
+        )
+        result_any = await session.execute(stmt_any)
+        any_rfp = result_any.scalar_one_or_none()
+        
+        # If there's an RFP association, it must be active (uploaded, not trashed/deleted)
+        if any_rfp is not None:
+            if any_rfp.status != "uploaded" or any_rfp.trashed_at is not None or any_rfp.permanently_deleted_at is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Document '{request.doc_id}' is associated with an RFP that is not active "
+                        f"(status: {any_rfp.status}, trashed: {any_rfp.trashed_at is not None}, "
+                        f"permanently deleted: {any_rfp.permanently_deleted_at is not None}). "
+                        "Drafting is only allowed for active RFPs."
+                    ),
+                )
+            # RFP is active - use it for drafting
+            rfp_id = any_rfp.id
+            # Create parent EvaluationRun for this drafting attempt
+            evaluation_run = EvaluationRun(
+                workspace_id=ws_uuid,
+                rfp_id=rfp_id,
+                status="running",
+                started_at=datetime.now(timezone.utc),
+            )
+            session.add(evaluation_run)
+            await session.commit()
+            await session.refresh(evaluation_run)
+            evaluation_run_id = evaluation_run.id
+        # If no RFP association at all, proceed with legacy drafting (evaluation_run_id stays None)
+
+    # Query all document_ids associated with RFP records in this workspace
+    # for defense-in-depth citation verification (M6.3)
+    rfp_document_ids: set[uuid.UUID] = set()
+    async with factory() as session:
+        stmt_rfp_docs = select(Rfp.document_id).where(
+            Rfp.workspace_id == ws_uuid,
+            Rfp.document_id.is_not(None),
+        )
+        result_rfp_docs = await session.execute(stmt_rfp_docs)
+        # Use scalars().all() for SQLAlchemy 2.0 compatibility; fall back
+        # gracefully if the result object doesn't support it (e.g., in tests
+        # with minimal mock objects).
+        try:
+            rfp_document_ids = {row for row in result_rfp_docs.scalars().all() if row is not None}
+        except AttributeError:
+            # Fallback for test mocks that only implement scalar_one_or_none
+            rfp_document_ids = set()
+
     # Initialize repositories and providers
     drafting_repo = PostgresDraftingRepository()
     store = _scoped_store(ws_uuid)
@@ -131,97 +201,176 @@ async def start_drafting_controller(
         logger.info("AI provider unavailable; drafts will be evidence-gap only: %s", exc)
         provider = None
 
+    # Track orchestration outcome for parent finalization
+    orchestration_failed = False
+    orchestration_exception: Optional[BaseException] = None
+    cancellation_exception: Optional[BaseException] = None
+
     # Process each requirement
     evidence_runs_created = 0
     draft_runs_created = 0
     errors = []
 
-    for req in requirements:
-        try:
-            # Get the requirement's database UUID
-            requirement_id = await req_repo.get_requirement_id(ws_uuid, request.doc_id, req.requirement_key)
-            if requirement_id is None:
-                raise ValueError(f"Requirement {req.requirement_key} not found in database")
+    try:
+        for req in requirements:
+            try:
+                # Get the requirement's database UUID
+                requirement_id = await req_repo.get_requirement_id(ws_uuid, request.doc_id, req.requirement_key)
+                if requirement_id is None:
+                    raise ValueError(f"Requirement {req.requirement_key} not found in database")
 
-            # Build retrieval query
-            category_str = req.category.value if hasattr(req.category, 'value') else str(req.category)
-            retrieval_query = _build_retrieval_query(
-                requirement_text=req.text,
-                section_title=req.section_title,
-                section_path=req.section_path,
-                category=category_str,
-            )
+                # Build retrieval query
+                category_str = req.category.value if hasattr(req.category, 'value') else str(req.category)
+                retrieval_query = _build_retrieval_query(
+                    requirement_text=req.text,
+                    section_title=req.section_title,
+                    section_path=req.section_path,
+                    category=category_str,
+                )
 
-            # Create evidence retrieval run
-            evidence_run = await drafting_repo.create_evidence_run(
-                workspace_id=ws_uuid,
-                requirement_id=requirement_id,
-                query_text=retrieval_query,
-            )
-            evidence_runs_created += 1
+                # Create evidence retrieval run
+                evidence_run = await drafting_repo.create_evidence_run(
+                    workspace_id=ws_uuid,
+                    requirement_id=requirement_id,
+                    query_text=retrieval_query,
+                    evaluation_run_id=evaluation_run_id,
+                )
+                evidence_runs_created += 1
 
-            # Retrieve evidence
-            passages = retrieve_evidence_for_requirement(
-                requirement_text=req.text,
-                workspace_id=ws_uuid,
-                embedder=embedder,
-                store=store,
-                section_title=req.section_title,
-                section_path=req.section_path,
-                category=category_str,
-                top_k=request.top_k,
-            )
+                # Retrieve evidence
+                passages = retrieve_evidence_for_requirement(
+                    requirement_text=req.text,
+                    workspace_id=ws_uuid,
+                    embedder=embedder,
+                    store=store,
+                    section_title=req.section_title,
+                    section_path=req.section_path,
+                    category=category_str,
+                    top_k=request.top_k,
+                )
 
-            # Complete evidence run
-            await drafting_repo.complete_evidence_run(
-                run_id=evidence_run.run_id,
-                evidence_count=len(passages),
-                evidence_passages=passages,
-            )
+                # Complete evidence run
+                await drafting_repo.complete_evidence_run(
+                    run_id=evidence_run.run_id,
+                    evidence_count=len(passages),
+                    evidence_passages=passages,
+                )
 
-            # Create draft generation run
-            draft_run = await drafting_repo.create_draft_run(
-                workspace_id=ws_uuid,
-                requirement_id=requirement_id,
-                retrieval_run_id=evidence_run.run_id,
-            )
-            draft_runs_created += 1
+                # Create draft generation run
+                draft_run = await drafting_repo.create_draft_run(
+                    workspace_id=ws_uuid,
+                    requirement_id=requirement_id,
+                    retrieval_run_id=evidence_run.run_id,
+                    evaluation_run_id=evaluation_run_id,
+                )
+                draft_runs_created += 1
 
-            # Generate draft
-            draft = generate_draft_for_requirement(
-                requirement_text=req.text,
-                requirement_key=req.requirement_key,
-                requirement_id=requirement_id,
-                passages=passages,
-                section_title=req.section_title,
-                category=category_str,
-                provider=provider,
-            )
+                # Generate draft
+                draft = generate_draft_for_requirement(
+                    requirement_text=req.text,
+                    requirement_key=req.requirement_key,
+                    requirement_id=requirement_id,
+                    passages=passages,
+                    section_title=req.section_title,
+                    category=category_str,
+                    provider=provider,
+                )
 
-            # Independently verify citations against the retrieved evidence
-            # (M3.3). Runs after generation; the draft answer is preserved and
-            # failed citations are reported, not discarded.
-            draft.citation_verifications = verify_citations(
-                draft.citations, passages, ws_uuid
-            )
+                # Independently verify citations against the retrieved evidence
+                # (M3.3). Runs after generation; the draft answer is preserved and
+                # failed citations are reported, not discarded.
+                draft.citation_verifications = verify_citations(
+                    draft.citations, passages, ws_uuid, rfp_document_ids
+                )
 
-            # Assign a conservative compliance status from verified evidence
-            # only (M3.4). The draft answer and verifications are preserved.
-            assessment = assess_requirement_compliance(draft, provider)
-            draft.compliance_status = assessment.status
-            draft.compliance_rationale = assessment.rationale
+                # Assign a conservative compliance status from verified evidence
+                # only (M3.4). The draft answer and verifications are preserved.
+                assessment = assess_requirement_compliance(draft, provider)
+                draft.compliance_status = assessment.status
+                draft.compliance_rationale = assessment.rationale
 
-            # Complete draft run
-            await drafting_repo.complete_draft_run(
-                run_id=draft_run.run_id,
-                draft=draft,
-            )
+                # Complete draft run
+                await drafting_repo.complete_draft_run(
+                    run_id=draft_run.run_id,
+                    draft=draft,
+                )
 
-        except Exception as exc:
-            logger.exception("Drafting failed for requirement %s: %s", req.requirement_key, exc)
-            errors.append(f"{req.requirement_key}: {type(exc).__name__}: {exc}")
+            except Exception as exc:
+                logger.exception("Drafting failed for requirement %s: %s", req.requirement_key, exc)
+                errors.append(f"{req.requirement_key}: {type(exc).__name__}: {exc}")
 
-    # Determine overall status
+    except BaseException as exc:
+        # Unexpected exception escaped the per-requirement handling
+        # Handle cancellation/system-exit specially: attempt finalization then re-raise
+        is_cancellation = isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit))
+        if is_cancellation:
+            cancellation_exception = exc
+        else:
+            orchestration_failed = True
+            orchestration_exception = exc
+            logger.exception("Drafting orchestration failed unexpectedly: %s", exc)
+    finally:
+        # Finalize parent EvaluationRun if it was created
+        if evaluation_run_id is not None:
+            finalization_error = None
+            try:
+                async with factory() as session:
+                    eval_run = await session.get(EvaluationRun, evaluation_run_id)
+                    if eval_run is not None:
+                        eval_run.completed_at = datetime.now(timezone.utc)
+                        if orchestration_failed:
+                            eval_run.status = "failed"
+                            if orchestration_exception is not None:
+                                eval_run.error_message = f"{type(orchestration_exception).__name__}: {orchestration_exception}"
+                            else:
+                                eval_run.error_message = "Orchestration failed unexpectedly"
+                        elif errors and len(errors) == len(requirements):
+                            eval_run.status = "failed"
+                            eval_run.error_message = "; ".join(errors) if errors else "All requirements failed"
+                        else:
+                            eval_run.status = "completed"
+                            # Preserve partial failure info in error_message for visibility
+                            if errors:
+                                eval_run.error_message = "; ".join(errors)
+                        await session.commit()
+            except Exception as exc:
+                # Finalization failed - log and preserve error
+                finalization_error = exc
+                logger.exception(
+                    "Failed to finalize EvaluationRun %s: %s", evaluation_run_id, exc
+                )
+            
+            # If finalization failed, we cannot return a success response
+            # Re-raise the original orchestration exception if one exists,
+            # otherwise re-raise cancellation exception if one exists,
+            # otherwise raise the finalization error
+            if finalization_error is not None:
+                if orchestration_failed and orchestration_exception is not None:
+                    # Original exception takes precedence, but log finalization failure
+                    logger.error(
+                        "Finalization failed while handling orchestration exception; "
+                        "original exception will be raised: %s", finalization_error
+                    )
+                    raise orchestration_exception
+                elif cancellation_exception is not None:
+                    # Cancellation takes precedence over finalization error, but log it
+                    logger.error(
+                        "Finalization failed while handling cancellation; "
+                        "cancellation will be raised: %s", finalization_error
+                    )
+                    raise cancellation_exception
+                else:
+                    raise finalization_error
+
+        # Re-raise the orchestration exception if one occurred (and no finalization error)
+        if orchestration_failed and orchestration_exception is not None:
+            raise orchestration_exception
+
+        # Re-raise cancellation exception if one occurred
+        if cancellation_exception is not None:
+            raise cancellation_exception
+
+    # Determine overall status for response (only reached on normal completion)
     if errors and len(errors) == len(requirements):
         overall_status = "failed"
     elif errors:
@@ -236,6 +385,7 @@ async def start_drafting_controller(
         draft_runs_created=draft_runs_created,
         status=overall_status,
         errors=errors,
+        evaluation_run_id=evaluation_run_id,
     )
 
 

@@ -24,11 +24,34 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class ClaimType(str, Enum):
+    """Type of factual claim in a draft answer."""
+
+    CAPABILITY = "capability"
+    EXPERIENCE = "experience"
+    CERTIFICATION = "certification"
+    NUMERICAL = "numerical"
+    DATE = "date"
+    SECURITY = "security"
+    INTEGRATION = "integration"
+    GENERAL = "general"
+
+
+@dataclass
+class Claim:
+    """A factual claim with its associated evidence references."""
+
+    claim_text: str
+    claim_type: ClaimType
+    evidence_ids: List[str]
+
+
 class DraftResponseModel(BaseModel):
     """Pydantic model for structured draft response from LLM."""
 
     draft_answer: Optional[str] = Field(None, description="Generated draft answer")
-    citations: List[dict] = Field(default_factory=list, description="Evidence citations")
+    citations: List[dict] = Field(default_factory=list, description="Evidence citations (flat list for backward compatibility)")
+    claims: List[dict] = Field(default_factory=list, description="Individual factual claims with evidence associations")
     evidence_found: bool = Field(False, description="Whether evidence was found")
     uncertainty: str = Field("none", description="Uncertainty level")
     uncertainty_notes: List[str] = Field(default_factory=list, description="Uncertainty notes")
@@ -66,6 +89,8 @@ class RequirementDraft:
     uncertainty_notes: List[str]
     # The evidence passages used (for persistence)
     evidence_passages: List[EvidencePassage]
+    # Individual claims with their evidence associations (M6.4.2)
+    claims: List[Claim] = field(default_factory=list)
     # Independent per-citation verification results (M3.3). Populated by the
     # verification step after generation; empty when verification has not run.
     citation_verifications: List["CitationVerificationResult"] = field(
@@ -100,10 +125,23 @@ Format your response as JSON with these fields:
   "citations": [
     {"evidence_id": "chunk_id", "excerpt": "exact text from evidence", "score": 0.85}
   ],
+  "claims": [
+    {
+      "claim_text": "Specific factual claim from the answer",
+      "claim_type": "capability|experience|certification|numerical|date|security|integration|general",
+      "evidence_ids": ["chunk_id1", "chunk_id2"]
+    }
+  ],
   "evidence_found": true/false,
   "uncertainty": "supported|weak|none|conflicting",
   "uncertainty_notes": ["Note about gaps or conflicts"]
-}"""
+}
+
+Each claim in "claims" must:
+- Correspond to a distinct factual assertion in "draft_answer"
+- Reference ONLY evidence IDs from the provided passages (use the "Evidence N" numbers as identifiers)
+- Have at least one evidence_id (empty list means no supporting evidence for that claim)
+- Use claim_type that best describes the claim: capability (product/service feature), experience (years/projects), certification (standards/compliance), numerical (counts/metrics), date (timelines), security (security features), integration (compatibility), or general (other)"""
 
 
 def _format_evidence_for_prompt(passages: List[EvidencePassage]) -> str:
@@ -190,6 +228,57 @@ def _ground_citations(
     return grounded
 
 
+def _ground_claims(
+    raw_claims: list, passages: List[EvidencePassage]
+) -> List[Claim]:
+    """Ground model-produced claims against the retrieved passages.
+
+    A claim's evidence_ids are validated against retrieved passages. Claims with
+    no valid evidence_ids are preserved (with empty evidence_ids) to indicate
+    unsupported claims. Invalid evidence_ids are dropped from the claim.
+
+    Args:
+        raw_claims: List of claim dicts from LLM response.
+        passages: Retrieved evidence passages for this requirement.
+
+    Returns:
+        List of Claim objects with validated evidence_ids.
+    """
+    by_chunk_id = {p.chunk_id: p for p in passages if p.chunk_id}
+
+    grounded_claims: List[Claim] = []
+    for c in raw_claims:
+        if not isinstance(c, dict):
+            continue
+        claim_text = c.get("claim_text")
+        claim_type_str = c.get("claim_type", "general")
+        raw_evidence_ids = c.get("evidence_ids", [])
+
+        if not claim_text:
+            continue
+
+        # Validate claim_type
+        try:
+            claim_type = ClaimType(claim_type_str.lower())
+        except ValueError:
+            claim_type = ClaimType.GENERAL
+
+        # Filter evidence_ids to only those that exist in retrieved passages
+        valid_evidence_ids = [
+            eid for eid in raw_evidence_ids
+            if isinstance(eid, str) and eid in by_chunk_id
+        ]
+
+        grounded_claims.append(
+            Claim(
+                claim_text=claim_text,
+                claim_type=claim_type,
+                evidence_ids=valid_evidence_ids,
+            )
+        )
+    return grounded_claims
+
+
 def _parse_draft_response(response_text: str) -> dict:
     """Parse the LLM's JSON response, with fallback for malformed output."""
     import json
@@ -259,6 +348,7 @@ def generate_draft_for_requirement(
                 uncertainty=UncertaintyLevel.NONE,
                 uncertainty_notes=["AI provider unavailable"],
                 evidence_passages=passages,
+                claims=[],
             )
 
     if not passages:
@@ -273,6 +363,7 @@ def generate_draft_for_requirement(
             uncertainty=UncertaintyLevel.NONE,
             uncertainty_notes=["No relevant company knowledge passages retrieved"],
             evidence_passages=passages,
+            claims=[],
         )
 
     # Build prompt and generate
@@ -298,6 +389,9 @@ def generate_draft_for_requirement(
         # substring of that passage (drops fabricated IDs and quotations).
         citations = _ground_citations(parsed.get("citations", []), passages)
 
+        # Ground claims against retrieved passages: validate evidence_ids
+        claims = _ground_claims(parsed.get("claims", []), passages)
+
         # Map uncertainty string to enum
         uncertainty_str = parsed.get("uncertainty", "none").lower()
         try:
@@ -322,6 +416,7 @@ def generate_draft_for_requirement(
             uncertainty=uncertainty,
             uncertainty_notes=parsed.get("uncertainty_notes", []),
             evidence_passages=passages,
+            claims=claims,
         )
 
     except Exception as exc:
@@ -336,4 +431,5 @@ def generate_draft_for_requirement(
             uncertainty=UncertaintyLevel.NONE,
             uncertainty_notes=[f"Generation error: {type(exc).__name__}: {exc}"],
             evidence_passages=passages,
+            claims=[],
         )

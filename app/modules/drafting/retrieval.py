@@ -185,8 +185,9 @@ def retrieve_evidence_for_requirement(
 
     except Exception as exc:
         logger.exception("Evidence retrieval failed for requirement: %s", exc)
-        # Return empty list on error - caller can decide how to handle
-        return []
+        # Propagate retrieval failures so callers can distinguish between
+        # "no evidence found" (empty list) and "retrieval errored" (exception).
+        raise
 
 
 async def retrieve_evidence_for_requirement_async(
@@ -250,5 +251,6 @@ async def retrieve_evidence_for_requirement_async(
 
     except Exception as exc:
         logger.exception("Evidence retrieval failed for requirement: %s", exc)
-        # Return empty list on error - caller can decide how to handle
-        return []
+        # Propagate retrieval failures so callers can distinguish between
+        # "no evidence found" (empty list) and "retrieval errored" (exception).
+        raise

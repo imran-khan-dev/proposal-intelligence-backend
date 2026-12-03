@@ -56,8 +56,9 @@ async def draft_for_requirement(
     workspace_id: uuid.UUID,
     embedder: Optional[EmbeddingProvider] = None,
     store: Optional[VectorStore] = None,
-    provider=None,  # AIProvider for draft generation
+    provider=None,
     top_k: int = 5,
+    rfp_document_ids: set[uuid.UUID] = None,
 ) -> DraftingResult:
     """Retrieve evidence and generate a draft for a single requirement.
 
@@ -70,6 +71,14 @@ async def draft_for_requirement(
         store: Vector store (optional, creates workspace-scoped if None).
         provider: AI provider for draft generation (optional, uses RFP provider if None).
         top_k: Maximum evidence passages to retrieve.
+        rfp_document_ids: Set of document UUIDs associated with RFP records in
+            the workspace. Citation verification will reject citations to these
+            documents even if their source_type is "company_knowledge"
+            (defense-in-depth against inconsistent records). This parameter is
+            required. Callers with database access MUST query Rfp.document_id
+            and pass the set. Callers without database access MUST pass an
+            empty set if they know no RFP-associated documents exist in the
+            workspace. Passing None is not allowed.
 
     Returns:
         DraftingResult with the draft, evidence, and metadata.
@@ -79,6 +88,14 @@ async def draft_for_requirement(
         embedder = get_embedding_provider()
     if store is None:
         store = _scoped_vector_store(workspace_id)
+
+    if rfp_document_ids is None:
+        raise ValueError(
+            "rfp_document_ids is required. "
+            "Callers with database access must query Rfp.document_id and pass the set. "
+            "Callers without database access must pass an empty set if they "
+            "know no RFP-associated documents exist."
+        )
 
     # Build retrieval query (same logic as retrieval module)
     from app.modules.drafting.retrieval import _build_retrieval_query
@@ -115,7 +132,7 @@ async def draft_for_requirement(
     # Independently verify each citation against the retrieved evidence
     # (M3.3). This runs after generation and never alters the draft answer.
     draft.citation_verifications = verify_citations(
-        draft.citations, passages, workspace_id
+        draft.citations, passages, workspace_id, rfp_document_ids
     )
 
     # Assign a conservative compliance status from verified evidence only
@@ -139,6 +156,7 @@ async def draft_for_all_requirements(
     store: Optional[VectorStore] = None,
     provider=None,
     top_k: int = 5,
+    rfp_document_ids: set[uuid.UUID] = None,
 ) -> List[DraftingResult]:
     """Generate drafts for all requirements in a document.
 
@@ -152,10 +170,24 @@ async def draft_for_all_requirements(
         store: Vector store (optional).
         provider: AI provider for draft generation (optional).
         top_k: Maximum evidence passages per requirement.
+        rfp_document_ids: Set of document UUIDs associated with RFP records in
+            the workspace. Passed to draft_for_requirement for defense-in-depth
+            citation verification. This parameter is required. Callers with
+            database access MUST query Rfp.document_id and pass the set.
+            Callers without database access MUST pass an empty set if they
+            know no RFP-associated documents exist. Passing None is not allowed.
 
     Returns:
         List of DraftingResult, one per requirement.
     """
+    if rfp_document_ids is None:
+        raise ValueError(
+            "rfp_document_ids is required. "
+            "Callers with database access must query Rfp.document_id and pass the set. "
+            "Callers without database access must pass an empty set if they "
+            "know no RFP-associated documents exist."
+        )
+
     results = []
     for req in requirements:
         try:
@@ -166,6 +198,7 @@ async def draft_for_all_requirements(
                 store=store,
                 provider=provider,
                 top_k=top_k,
+                rfp_document_ids=rfp_document_ids,
             )
             results.append(result)
         except Exception as exc:

@@ -91,6 +91,7 @@ class DraftGenerationRunRecord(BaseModel):
     errors: List[str] = Field(default_factory=list, description="Errors from the run")
     created_at: datetime = Field(..., description="Creation timestamp")
     updated_at: datetime = Field(..., description="Last update timestamp")
+    evaluation_run_id: Optional[UUID] = Field(None, description="Parent evaluation run ID")
 
 
 class EvidenceRetrievalRunRecord(BaseModel):
@@ -105,6 +106,7 @@ class EvidenceRetrievalRunRecord(BaseModel):
     errors: List[str] = Field(default_factory=list, description="Errors from the run")
     created_at: datetime = Field(..., description="Creation timestamp")
     updated_at: datetime = Field(..., description="Last update timestamp")
+    evaluation_run_id: Optional[UUID] = Field(None, description="Parent evaluation run ID")
 
 
 class EvidenceRecordResponse(BaseModel):
@@ -145,6 +147,7 @@ class StartDraftingResponse(BaseModel):
     draft_runs_created: int = Field(..., description="Number of draft generation runs created")
     status: str = Field(..., description="Overall status: completed|partial_failure")
     errors: List[str] = Field(default_factory=list, description="Any errors encountered")
+    evaluation_run_id: Optional[UUID] = Field(None, description="Parent evaluation run ID for first-class RFP drafting")
 
 
 class DraftListResponse(BaseModel):

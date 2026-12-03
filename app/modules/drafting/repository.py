@@ -39,6 +39,7 @@ class DraftingRepository(ABC):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         query_text: str,
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> "EvidenceRetrievalRunRecord":
         """Create a pending evidence retrieval run."""
         ...
@@ -87,6 +88,7 @@ class DraftingRepository(ABC):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         retrieval_run_id: Optional[uuid.UUID],
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> "DraftGenerationRunRecord":
         """Create a pending draft generation run."""
         ...
@@ -154,6 +156,7 @@ class EvidenceRetrievalRunRecord(BaseModel):
     errors: List[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
+    evaluation_run_id: Optional[uuid.UUID] = None
 
 
 class EvidenceRecordRecord(BaseModel):
@@ -192,6 +195,7 @@ class DraftGenerationRunRecord(BaseModel):
     errors: List[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
+    evaluation_run_id: Optional[uuid.UUID] = None
 
 
 # --- Conversion Helpers ---
@@ -232,6 +236,7 @@ def _evidence_run_to_record(run: EvidenceRetrievalRun) -> EvidenceRetrievalRunRe
         errors=list(run.errors or []),
         created_at=run.created_at,
         updated_at=run.updated_at,
+        evaluation_run_id=run.evaluation_run_id,
     )
 
 
@@ -273,6 +278,7 @@ def _draft_run_to_record(run: DraftGenerationRun) -> DraftGenerationRunRecord:
         errors=list(run.errors or []),
         created_at=run.created_at,
         updated_at=run.updated_at,
+        evaluation_run_id=run.evaluation_run_id,
     )
 
 
@@ -291,6 +297,7 @@ class PostgresDraftingRepository(DraftingRepository):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         query_text: str,
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> EvidenceRetrievalRunRecord:
         async with self._session_factory() as session:
             run = EvidenceRetrievalRun(
@@ -300,6 +307,7 @@ class PostgresDraftingRepository(DraftingRepository):
                 status="running",
                 evidence_count=0,
                 errors=[],
+                evaluation_run_id=evaluation_run_id,
             )
             session.add(run)
             await session.commit()
@@ -389,12 +397,14 @@ class PostgresDraftingRepository(DraftingRepository):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         retrieval_run_id: Optional[uuid.UUID],
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> DraftGenerationRunRecord:
         async with self._session_factory() as session:
             run = DraftGenerationRun(
                 workspace_id=workspace_id,
                 requirement_id=requirement_id,
                 retrieval_run_id=retrieval_run_id,
+                evaluation_run_id=evaluation_run_id,
                 status="running",
                 draft_answer=None,
                 citations=[],
@@ -515,6 +525,7 @@ class InMemoryDraftingRepository(DraftingRepository):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         query_text: str,
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> EvidenceRetrievalRunRecord:
         run_id = uuid.uuid4()
         record = EvidenceRetrievalRunRecord(
@@ -527,6 +538,7 @@ class InMemoryDraftingRepository(DraftingRepository):
             errors=[],
             created_at=datetime.now(),
             updated_at=datetime.now(),
+            evaluation_run_id=evaluation_run_id,
         )
         self._evidence_runs[run_id] = record
         self._evidence_records[run_id] = []
@@ -596,6 +608,7 @@ class InMemoryDraftingRepository(DraftingRepository):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         retrieval_run_id: Optional[uuid.UUID],
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> DraftGenerationRunRecord:
         run_id = uuid.uuid4()
         record = DraftGenerationRunRecord(
@@ -603,6 +616,7 @@ class InMemoryDraftingRepository(DraftingRepository):
             workspace_id=workspace_id,
             requirement_id=requirement_id,
             retrieval_run_id=retrieval_run_id,
+            evaluation_run_id=evaluation_run_id,
             status="running",
             draft_answer=None,
             citations=[],
