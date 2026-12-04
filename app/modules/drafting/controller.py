@@ -530,6 +530,8 @@ async def list_drafts_controller(
                         excluded_claims=list(draft_run.excluded_claims or []),
                         review_notes=list(draft_run.review_notes or []),
                         claim_semantic_results=list(draft_run.claim_semantic_results or []),
+                        edited_answer=draft_run.edited_answer,
+                        answer_is_edited=draft_run.edited_answer is not None,
                         citations=[
                             EvidenceCitationResponse(
                                 evidence_id=c.get("evidence_id", ""),
@@ -547,7 +549,6 @@ async def list_drafts_controller(
                         compliance_status=draft_run.compliance_status or "needs_review",
                         compliance_rationale=draft_run.compliance_rationale
                         or "Assessment not available for this draft.",
-                        edited_answer=draft_run.edited_answer,
                     )
                 )
         except Exception as exc:
@@ -627,41 +628,42 @@ async def get_draft_controller(
     # Build draft response
     draft_response = None
     if draft_run and draft_run.draft_answer is not None:
-        # Determine integrity: use LEGACY_UNVERIFIED for legacy drafts with NULL integrity
-        integrity = draft_run.integrity
-        if integrity is None:
-            integrity = LEGACY_UNVERIFIED
+            # Determine integrity: use LEGACY_UNVERIFIED for legacy drafts with NULL integrity
+            integrity = draft_run.integrity
+            if integrity is None:
+                integrity = LEGACY_UNVERIFIED
 
-        draft_response = RequirementDraftResponse(
-            requirement_id=draft_run.requirement_id,
-            requirement_key=requirement.requirement_key,
-            requirement_text=requirement.text,
-            draft_answer=draft_run.draft_answer,
-            composed_answer=draft_run.composed_answer,
-            composed_segments=list(draft_run.composed_segments or []),
-            integrity=integrity,
-            excluded_claims=list(draft_run.excluded_claims or []),
-            review_notes=list(draft_run.review_notes or []),
-            claim_semantic_results=list(draft_run.claim_semantic_results or []),
-            citations=[
-                EvidenceCitationResponse(
-                    evidence_id=c.get("evidence_id", ""),
-                    excerpt=c.get("excerpt", ""),
-                    score=c.get("score", 0.0),
-                )
-                for c in draft_run.citations
-            ],
-            evidence_found=draft_run.evidence_found,
-            uncertainty=draft_run.uncertainty,
-            uncertainty_notes=draft_run.uncertainty_notes,
-            citation_verifications=await _enrich_citation_verifications_with_source_status(
-                draft_run.citations, ws_uuid
-            ),
-            compliance_status=draft_run.compliance_status or "needs_review",
-            compliance_rationale=draft_run.compliance_rationale
-            or "Assessment not available for this draft.",
-            edited_answer=draft_run.edited_answer,
-        )
+            draft_response = RequirementDraftResponse(
+                requirement_id=draft_run.requirement_id,
+                requirement_key=requirement.requirement_key,
+                requirement_text=requirement.text,
+                draft_answer=draft_run.draft_answer,
+                composed_answer=draft_run.composed_answer,
+                composed_segments=list(draft_run.composed_segments or []),
+                integrity=integrity,
+                excluded_claims=list(draft_run.excluded_claims or []),
+                review_notes=list(draft_run.review_notes or []),
+                claim_semantic_results=list(draft_run.claim_semantic_results or []),
+                edited_answer=draft_run.edited_answer,
+                answer_is_edited=draft_run.edited_answer is not None,
+                citations=[
+                    EvidenceCitationResponse(
+                        evidence_id=c.get("evidence_id", ""),
+                        excerpt=c.get("excerpt", ""),
+                        score=c.get("score", 0.0),
+                    )
+                    for c in draft_run.citations
+                ],
+                evidence_found=draft_run.evidence_found,
+                uncertainty=draft_run.uncertainty,
+                uncertainty_notes=draft_run.uncertainty_notes,
+                citation_verifications=await _enrich_citation_verifications_with_source_status(
+                    draft_run.citations, ws_uuid
+                ),
+                compliance_status=draft_run.compliance_status or "needs_review",
+                compliance_rationale=draft_run.compliance_rationale
+                or "Assessment not available for this draft.",
+            )
     else:
         draft_response = RequirementDraftResponse(
             requirement_id=requirement_id,
@@ -810,4 +812,5 @@ async def edit_answer_controller(
         excluded_claims=list(updated_run.excluded_claims or []),
         review_notes=list(updated_run.review_notes or []),
         claim_semantic_results=list(updated_run.claim_semantic_results or []),
+        answer_is_edited=updated_run.edited_answer is not None,
     )

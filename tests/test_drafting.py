@@ -3143,11 +3143,11 @@ class TestStructuredAnswerAPIContract:
             retrieval_run_id=None,
             draft_answer="Legacy draft",
             composed_answer=None,
-            composed_segments=None,
+            composed_segments=[],
             integrity=None,  # Legacy: NULL in database
-            excluded_claims=None,
-            review_notes=None,
-            claim_semantic_results=None,
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
             citations=[],
             evidence_found=False,
             uncertainty="none",
@@ -3282,3 +3282,794 @@ class TestStructuredAnswerAPIContract:
         assert response.excluded_claims == [{"excluded": True}]
         assert response.review_notes == ["Note"]
         assert response.claim_semantic_results == [{"result": "data"}]
+
+
+# --- M6.5.5.1 Structured Answer Controller Contract Tests ---
+
+class TestStructuredAnswerControllerContract:
+    """Controller-level tests for the structured answer API contract (M6.5.5.1)."""
+
+    @pytest.mark.asyncio
+    async def test_list_drafts_controller_populates_all_six_fields(self):
+        """list_drafts_controller returns all six structured fields from persisted records."""
+        from app.modules.drafting.controller import list_drafts_controller
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.modules.requirements.schema import RequirementRecord
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        # Create requirement
+        requirements = _make_requirements(doc_id)
+        run_id = await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_id = await req_repo.get_requirement_id(ws, doc_id, requirements[0].requirement_key)
+
+        # Create a draft run with all six structured fields populated with distinct values
+        run_record = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Original draft answer",
+            composed_answer="Composed answer from composition engine",
+            composed_segments=[{"claim_text": "Claim 1", "evidence_ids": ["chunk_1"]}],
+            integrity="fully_composed",
+            excluded_claims=[{"claim_text": "Excluded claim", "reason": "No supporting evidence"}],
+            review_notes=["Review note 1", "Review note 2"],
+            claim_semantic_results=[{"claim_text": "Claim 1", "status": "supported", "explanation": "Evidence supports claim"}],
+            citations=[{"evidence_id": "chunk_1", "excerpt": "Evidence text", "score": 0.9}],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="All claims verified",
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record.run_id] = run_record
+
+        # Patch controller dependencies
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+            patch("app.modules.drafting.controller.list_requirements", new=AsyncMock(return_value=requirements)),
+        ]
+
+        with patches[0], patches[1], patches[2]:
+            response = await list_drafts_controller(doc_id, workspace_id=str(ws))
+
+        assert len(response.drafts) == 1
+        draft = response.drafts[0]
+
+        # Assert all six structured fields are present with correct values
+        assert draft.composed_answer == "Composed answer from composition engine"
+        assert draft.composed_segments == [{"claim_text": "Claim 1", "evidence_ids": ["chunk_1"]}]
+        assert draft.integrity == "fully_composed"
+        assert draft.excluded_claims == [{"claim_text": "Excluded claim", "reason": "No supporting evidence"}]
+        assert draft.review_notes == ["Review note 1", "Review note 2"]
+        assert draft.claim_semantic_results == [{"claim_text": "Claim 1", "status": "supported", "explanation": "Evidence supports claim"}]
+
+        # Verify no silent default replacement
+        assert draft.composed_answer != "Original draft answer"
+        assert draft.composed_segments != []
+
+    @pytest.mark.asyncio
+    async def test_get_draft_controller_populates_all_six_fields(self):
+        """get_draft_controller returns all six structured fields from persisted record."""
+        from app.modules.drafting.controller import get_draft_controller
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.modules.requirements.schema import RequirementRecord
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_key = requirements[0].requirement_key
+        req_id = await req_repo.get_requirement_id(ws, doc_id, req_key)
+
+        # Create draft run with distinct structured values
+        run_record = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Detail draft answer",
+            composed_answer="Detail composed answer",
+            composed_segments=[{"segment": "detail data", "claim_id": "claim_1"}],
+            integrity="partially_composed",
+            excluded_claims=[{"excluded_claim": "detail reason"}],
+            review_notes=["Detail review note"],
+            claim_semantic_results=[{"semantic": "detail result"}],
+            citations=[{"evidence_id": "chunk_1", "excerpt": "Detail excerpt", "score": 0.85}],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Detail rationale",
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record.run_id] = run_record
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+        ]
+
+        with patches[0], patches[1]:
+            response = await get_draft_controller(doc_id, req_key, workspace_id=str(ws))
+
+        req_resp = response.requirement
+
+        # Assert all six structured fields
+        assert req_resp.composed_answer == "Detail composed answer"
+        assert req_resp.composed_segments == [{"segment": "detail data", "claim_id": "claim_1"}]
+        assert req_resp.integrity == "partially_composed"
+        assert req_resp.excluded_claims == [{"excluded_claim": "detail reason"}]
+        assert req_resp.review_notes == ["Detail review note"]
+        assert req_resp.claim_semantic_results == [{"semantic": "detail result"}]
+
+    @pytest.mark.asyncio
+    async def test_list_drafts_legacy_integrity_maps_to_legacy_unverified(self):
+        """list_drafts_controller maps NULL integrity to LEGACY_UNVERIFIED."""
+        from app.modules.drafting.controller import list_drafts_controller
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.modules.requirements.schema import RequirementRecord
+        from app.modules.drafting.schema import LEGACY_UNVERIFIED
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_id = await req_repo.get_requirement_id(ws, doc_id, requirements[0].requirement_key)
+
+        # Create legacy draft run with NULL integrity
+        run_record = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Legacy draft answer",
+            composed_answer=None,
+            composed_segments=[],
+            integrity=None,  # Legacy: NULL in database
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
+            citations=[],
+            evidence_found=False,
+            uncertainty="none",
+            uncertainty_notes=[],
+            compliance_status=None,
+            compliance_rationale=None,
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record.run_id] = run_record
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+            patch("app.modules.drafting.controller.list_requirements", new=AsyncMock(return_value=requirements)),
+        ]
+
+        with patches[0], patches[1], patches[2]:
+            response = await list_drafts_controller(doc_id, workspace_id=str(ws))
+
+        assert len(response.drafts) == 1
+        draft = response.drafts[0]
+
+        # Controller should map NULL integrity to LEGACY_UNVERIFIED
+        assert draft.integrity == LEGACY_UNVERIFIED
+        assert draft.integrity is not None
+
+    @pytest.mark.asyncio
+    async def test_get_draft_legacy_integrity_maps_to_legacy_unverified(self):
+        """get_draft_controller maps NULL integrity to LEGACY_UNVERIFIED."""
+        from app.modules.drafting.controller import get_draft_controller
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.modules.requirements.schema import RequirementRecord
+        from app.modules.drafting.schema import LEGACY_UNVERIFIED
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_key = requirements[0].requirement_key
+        req_id = await req_repo.get_requirement_id(ws, doc_id, req_key)
+
+        run_record = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Legacy detail draft",
+            composed_answer=None,
+            composed_segments=[],
+            integrity=None,
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
+            citations=[],
+            evidence_found=False,
+            uncertainty="none",
+            uncertainty_notes=[],
+            compliance_status=None,
+            compliance_rationale=None,
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record.run_id] = run_record
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+        ]
+
+        with patches[0], patches[1]:
+            response = await get_draft_controller(doc_id, req_key, workspace_id=str(ws))
+
+        assert response.requirement.integrity == LEGACY_UNVERIFIED
+
+    @pytest.mark.asyncio
+    async def test_edit_answer_controller_preserves_all_structured_fields(self):
+        """edit_answer_controller returns all six original structured fields plus new edited_answer."""
+        from app.modules.drafting.controller import edit_answer_controller
+        from app.modules.drafting.schema import EditAnswerRequest, LEGACY_UNVERIFIED
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.modules.requirements.schema import RequirementRecord
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_key = requirements[0].requirement_key
+        req_id = await req_repo.get_requirement_id(ws, doc_id, req_key)
+
+        # Create draft run with full structured metadata
+        original_composed = "Original composed answer with claims"
+        original_integrity = "fully_composed"
+        original_segments = [{"claim_text": "Claim 1", "evidence_ids": ["chunk_1"]}]
+        original_excluded = [{"claim_text": "Excluded", "reason": "No evidence"}]
+        original_review = ["Original review note 1", "Original review note 2"]
+        original_semantic = [{"claim_text": "Claim 1", "status": "supported"}]
+
+        run_record = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Original AI draft answer",
+            composed_answer=original_composed,
+            composed_segments=original_segments,
+            integrity=original_integrity,
+            excluded_claims=original_excluded,
+            review_notes=original_review,
+            claim_semantic_results=original_semantic,
+            citations=[{"evidence_id": "chunk_1", "excerpt": "Evidence text", "score": 0.9}],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="All claims supported",
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record.run_id] = run_record
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+        ]
+
+        with patches[0], patches[1]:
+            request = EditAnswerRequest(edited_answer="User manually edited answer")
+            response = await edit_answer_controller(doc_id, req_key, request, workspace_id=str(ws))
+
+        # Assert edited_answer is updated
+        assert response.edited_answer == "User manually edited answer"
+
+        # Assert ALL six original structured fields are preserved unchanged
+        assert response.draft_answer == "Original AI draft answer"
+        assert response.composed_answer == original_composed
+        assert response.composed_segments == original_segments
+        assert response.integrity == original_integrity
+        assert response.excluded_claims == original_excluded
+        assert response.review_notes == original_review
+        assert response.claim_semantic_results == original_semantic
+
+        # Assert no generation/retrieval/verification/assessment was triggered
+        # (The repository update_edited_answer only modifies edited_answer and updated_at)
+        # This is implicitly verified by the preservation of all original fields
+
+    @pytest.mark.asyncio
+    async def test_edit_answer_legacy_integrity_maps_to_legacy_unverified(self):
+        """edit_answer_controller maps NULL integrity to LEGACY_UNVERIFIED in response."""
+        from app.modules.drafting.controller import edit_answer_controller
+        from app.modules.drafting.schema import EditAnswerRequest, LEGACY_UNVERIFIED
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.modules.requirements.schema import RequirementRecord
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_key = requirements[0].requirement_key
+        req_id = await req_repo.get_requirement_id(ws, doc_id, req_key)
+
+        run_record = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Legacy draft",
+            composed_answer=None,
+            composed_segments=[],
+            integrity=None,
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
+            citations=[],
+            evidence_found=False,
+            uncertainty="none",
+            uncertainty_notes=[],
+            compliance_status=None,
+            compliance_rationale=None,
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record.run_id] = run_record
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+        ]
+
+        with patches[0], patches[1]:
+            request = EditAnswerRequest(edited_answer="Edited legacy answer")
+            response = await edit_answer_controller(doc_id, req_key, request, workspace_id=str(ws))
+
+        assert response.integrity == LEGACY_UNVERIFIED
+
+
+# --- M6.5.6 Manual Edit Indicator Tests ---
+
+class TestManualEditIndicator:
+    """Tests for the answer_is_edited field (M6.5.6)."""
+
+    @pytest.mark.asyncio
+    async def test_unedited_answer_returns_false(self):
+        """Unedited answer → answer_is_edited is False in detail response."""
+        from app.modules.drafting.controller import get_draft_controller
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_key = requirements[0].requirement_key
+        req_id = await req_repo.get_requirement_id(ws, doc_id, req_key)
+
+        run_record = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Original AI draft",
+            composed_answer="Composed answer",
+            composed_segments=[{"claim": "test"}],
+            integrity="fully_composed",
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
+            citations=[],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Rationale",
+            edited_answer=None,  # No edit
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record.run_id] = run_record
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+        ]
+
+        with patches[0], patches[1]:
+            response = await get_draft_controller(doc_id, req_key, workspace_id=str(ws))
+
+        assert response.requirement.answer_is_edited is False
+        assert response.requirement.edited_answer is None
+
+    @pytest.mark.asyncio
+    async def test_edited_answer_returns_true_in_detail_and_edit_responses(self):
+        """Edited answer → answer_is_edited is True in both detail and edit responses."""
+        from app.modules.drafting.controller import get_draft_controller, edit_answer_controller
+        from app.modules.drafting.schema import EditAnswerRequest
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_key = requirements[0].requirement_key
+        req_id = await req_repo.get_requirement_id(ws, doc_id, req_key)
+
+        run_record = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Original AI draft",
+            composed_answer="Composed answer",
+            composed_segments=[{"claim": "test"}],
+            integrity="fully_composed",
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
+            citations=[],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Rationale",
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record.run_id] = run_record
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+        ]
+
+        # First, edit the answer
+        with patches[0], patches[1]:
+            edit_request = EditAnswerRequest(edited_answer="User edited answer")
+            edit_response = await edit_answer_controller(doc_id, req_key, edit_request, workspace_id=str(ws))
+
+        # Edit response should have answer_is_edited = True
+        assert edit_response.answer_is_edited is True
+        assert edit_response.edited_answer == "User edited answer"
+
+        # Then, get the draft detail - should also show answer_is_edited = True
+        with patches[0], patches[1]:
+            detail_response = await get_draft_controller(doc_id, req_key, workspace_id=str(ws))
+
+        assert detail_response.requirement.answer_is_edited is True
+        assert detail_response.requirement.edited_answer == "User edited answer"
+
+    @pytest.mark.asyncio
+    async def test_repeated_edit_remains_true_only_edited_answer_changes(self):
+        """Repeated edit → answer_is_edited remains True, only edited_answer changes."""
+        from app.modules.drafting.controller import edit_answer_controller
+        from app.modules.drafting.schema import EditAnswerRequest
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_key = requirements[0].requirement_key
+        req_id = await req_repo.get_requirement_id(ws, doc_id, req_key)
+
+        run_record = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Original AI draft",
+            composed_answer="Composed answer",
+            composed_segments=[{"claim": "test"}],
+            integrity="fully_composed",
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
+            citations=[],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Rationale",
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record.run_id] = run_record
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+        ]
+
+        # First edit
+        with patches[0], patches[1]:
+            edit_request1 = EditAnswerRequest(edited_answer="First edit")
+            response1 = await edit_answer_controller(doc_id, req_key, edit_request1, workspace_id=str(ws))
+
+        assert response1.answer_is_edited is True
+        assert response1.edited_answer == "First edit"
+
+        # Second edit
+        with patches[0], patches[1]:
+            edit_request2 = EditAnswerRequest(edited_answer="Second edit")
+            response2 = await edit_answer_controller(doc_id, req_key, edit_request2, workspace_id=str(ws))
+
+        assert response2.answer_is_edited is True
+        assert response2.edited_answer == "Second edit"
+        # Original draft_answer and other metadata should be preserved
+        assert response2.draft_answer == "Original AI draft"
+        assert response2.composed_answer == "Composed answer"
+        assert response2.integrity == "fully_composed"
+
+    @pytest.mark.asyncio
+    async def test_legacy_record_with_null_integrity_and_edit_returns_legacy_unverified_and_true(self):
+        """Legacy record with NULL integrity and an edit → LEGACY_UNVERIFIED plus answer_is_edited True."""
+        from app.modules.drafting.controller import get_draft_controller, edit_answer_controller
+        from app.modules.drafting.schema import EditAnswerRequest, LEGACY_UNVERIFIED
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_key = requirements[0].requirement_key
+        req_id = await req_repo.get_requirement_id(ws, doc_id, req_key)
+
+        run_record = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Legacy draft answer",
+            composed_answer=None,
+            composed_segments=[],
+            integrity=None,  # Legacy NULL
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
+            citations=[],
+            evidence_found=False,
+            uncertainty="none",
+            uncertainty_notes=[],
+            compliance_status=None,
+            compliance_rationale=None,
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record.run_id] = run_record
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+        ]
+
+        # Edit the legacy draft
+        with patches[0], patches[1]:
+            edit_request = EditAnswerRequest(edited_answer="Edited legacy answer")
+            edit_response = await edit_answer_controller(doc_id, req_key, edit_request, workspace_id=str(ws))
+
+        assert edit_response.integrity == LEGACY_UNVERIFIED
+        assert edit_response.answer_is_edited is True
+        assert edit_response.edited_answer == "Edited legacy answer"
+
+        # Detail response should also show both
+        with patches[0], patches[1]:
+            detail_response = await get_draft_controller(doc_id, req_key, workspace_id=str(ws))
+
+        assert detail_response.requirement.integrity == LEGACY_UNVERIFIED
+        assert detail_response.requirement.answer_is_edited is True
+
+    @pytest.mark.asyncio
+    async def test_list_response_distinguishes_edited_and_unedited(self):
+        """List response correctly distinguishes edited and unedited answers."""
+        from app.modules.drafting.controller import list_drafts_controller
+        from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_id_1 = await req_repo.get_requirement_id(ws, doc_id, requirements[0].requirement_key)
+        req_id_2 = await req_repo.get_requirement_id(ws, doc_id, requirements[1].requirement_key)
+
+        # First requirement: unedited
+        run_record_1 = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id_1,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Draft 1",
+            composed_answer="Composed 1",
+            composed_segments=[],
+            integrity="fully_composed",
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
+            citations=[],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Rationale",
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record_1.run_id] = run_record_1
+
+        # Second requirement: edited
+        run_record_2 = DraftGenerationRunRecord(
+            run_id=uuid.uuid4(),
+            workspace_id=ws,
+            requirement_id=req_id_2,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer="Draft 2",
+            composed_answer="Composed 2",
+            composed_segments=[],
+            integrity="fully_composed",
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
+            citations=[],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Rationale",
+            edited_answer="User edited draft 2",
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+        drafting_repo._draft_runs[run_record_2.run_id] = run_record_2
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+            patch("app.modules.drafting.controller.list_requirements", new=AsyncMock(return_value=requirements)),
+        ]
+
+        with patches[0], patches[1], patches[2]:
+            response = await list_drafts_controller(doc_id, workspace_id=str(ws))
+
+        assert len(response.drafts) == 2
+        # Find each by requirement_key
+        draft_1 = next(d for d in response.drafts if d.requirement_key == requirements[0].requirement_key)
+        draft_2 = next(d for d in response.drafts if d.requirement_key == requirements[1].requirement_key)
+
+        assert draft_1.answer_is_edited is False
+        assert draft_1.edited_answer is None
+
+        assert draft_2.answer_is_edited is True
+        assert draft_2.edited_answer == "User edited draft 2"
+
+    @pytest.mark.asyncio
+    async def test_no_draft_returns_false(self):
+        """No-draft response → answer_is_edited is False."""
+        from app.modules.drafting.controller import get_draft_controller
+        from app.modules.drafting.repository import InMemoryDraftingRepository
+        from app.modules.requirements.repository import InMemoryRequirementRepository
+
+        ws = WS_UUID_CTRL
+        doc_id = DOC_ID
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        requirements = _make_requirements(doc_id)
+        await _populate_requirement_repo(req_repo, ws, doc_id, requirements)
+
+        req_key = requirements[0].requirement_key
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+        ]
+
+        with patches[0], patches[1]:
+            response = await get_draft_controller(doc_id, req_key, workspace_id=str(ws))
+
+        assert response.requirement.answer_is_edited is False
+        assert response.requirement.edited_answer is None
+        assert response.requirement.draft_answer is None

@@ -87,6 +87,8 @@ class RequirementDraftResponse(BaseModel):
     ``citations``, ``citation_verifications``, and the compliance metadata all
     describe the original generated answer and its generation-time verification.
     Manual editing does not re-verify or re-assess the edited text.
+
+    ``answer_is_edited`` indicates whether the user has provided a manual edit.
     """
 
     requirement_id: UUID = Field(..., description="Database UUID of the requirement")
@@ -117,6 +119,9 @@ class RequirementDraftResponse(BaseModel):
     )
     edited_answer: Optional[str] = Field(
         None, description="User's manually edited answer (separate from AI draft)"
+    )
+    answer_is_edited: bool = Field(
+        False, description="True if user has provided a manual edit (edited_answer is not None)"
     )
     citations: List[EvidenceCitationResponse] = Field(default_factory=list, description="Evidence citations")
     evidence_found: bool = Field(..., description="Whether supporting evidence was found")
@@ -264,6 +269,8 @@ class EditAnswerResponse(BaseModel):
 
     Returns the original composition and verification metadata unchanged.
     Manual editing does not re-verify or re-assess the edited text.
+
+    ``answer_is_edited`` indicates whether the user has provided a manual edit.
     """
 
     requirement_id: UUID = Field(..., description="Database UUID of the requirement")
@@ -277,3 +284,6 @@ class EditAnswerResponse(BaseModel):
     excluded_claims: List[dict] = Field(default_factory=list, description="Excluded claims")
     review_notes: List[str] = Field(default_factory=list, description="Review notes")
     claim_semantic_results: List[dict] = Field(default_factory=list, description="Semantic results")
+    answer_is_edited: bool = Field(
+        False, description="True if user has provided a manual edit (edited_answer is not None)"
+    )
