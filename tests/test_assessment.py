@@ -38,6 +38,7 @@ from app.modules.drafting.semantic_verification import (
     ClaimSemanticVerificationResult,
     SemanticSupportStatus,
     SemanticVerificationExecutionStatus,
+    SemanticVerificationModel,
 )
 from app.modules.requirements.schema import RequirementRecord
 from app.rag.store import InMemoryVectorStore, VectorRecord
@@ -586,6 +587,12 @@ class _CombinedProvider(AIProvider):
             return DraftResponseModel(**self._draft)
         if response_model is ComplianceAssessmentModel:
             return ComplianceAssessmentModel(**self._assessment)
+        if response_model is SemanticVerificationModel:
+            # Return a successful semantic verification for the claim
+            return SemanticVerificationModel(
+                status=SemanticSupportStatus.SUPPORTED.value,
+                explanation="Claim is fully supported by the evidence."
+            )
         raise ValueError(response_model)
 
     def chat_with_tools(self, messages, tools):
@@ -647,6 +654,13 @@ class TestServiceAssessment:
                 "citations": [
                     {"evidence_id": "chunk_1",
                      "excerpt": "SAML 2.0 single sign-on", "score": 0.9}
+                ],
+                "claims": [
+                    {
+                        "claim_text": "We support SAML 2.0 single sign-on.",
+                        "claim_type": "capability",
+                        "evidence_ids": ["chunk_1"]
+                    }
                 ],
                 "evidence_found": True,
                 "uncertainty": "supported",

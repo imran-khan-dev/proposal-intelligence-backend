@@ -191,6 +191,13 @@ class DraftGenerationRunRecord(BaseModel):
     compliance_rationale: Optional[str] = None
     # User's manually edited answer (separate from AI-generated draft_answer).
     edited_answer: Optional[str] = None
+    # Composed answer metadata (M6.5.3.2)
+    composed_answer: Optional[str] = None
+    composed_segments: List[dict] = Field(default_factory=list)
+    integrity: Optional[str] = None
+    excluded_claims: List[dict] = Field(default_factory=list)
+    review_notes: List[str] = Field(default_factory=list)
+    claim_semantic_results: List[dict] = Field(default_factory=list)
     status: str
     errors: List[str] = Field(default_factory=list)
     created_at: datetime
@@ -224,6 +231,7 @@ def _citations_with_verification(draft: RequirementDraft) -> List[dict]:
             }
         )
     return serialized
+
 
 def _evidence_run_to_record(run: EvidenceRetrievalRun) -> EvidenceRetrievalRunRecord:
     return EvidenceRetrievalRunRecord(
@@ -274,6 +282,12 @@ def _draft_run_to_record(run: DraftGenerationRun) -> DraftGenerationRunRecord:
         compliance_status=run.compliance_status,
         compliance_rationale=run.compliance_rationale,
         edited_answer=run.edited_answer,
+        composed_answer=run.composed_answer,
+        composed_segments=list(run.composed_segments or []),
+        integrity=run.integrity,
+        excluded_claims=list(run.excluded_claims or []),
+        review_notes=list(run.review_notes or []),
+        claim_semantic_results=list(run.claim_semantic_results or []),
         status=run.status,
         errors=list(run.errors or []),
         created_at=run.created_at,
@@ -440,6 +454,12 @@ class PostgresDraftingRepository(DraftingRepository):
                     else None
                 )
                 run.compliance_rationale = draft.compliance_rationale
+                run.composed_answer = draft.draft_answer
+                run.composed_segments = list(draft.composed_segments or [])
+                run.integrity = draft.integrity
+                run.excluded_claims = list(draft.excluded_claims or [])
+                run.review_notes = list(draft.review_notes or [])
+                run.claim_semantic_results = list(draft.claim_semantic_results or [])
                 await session.commit()
 
     async def fail_draft_run(self, run_id: uuid.UUID, errors: List[str]) -> None:
@@ -653,6 +673,12 @@ class InMemoryDraftingRepository(DraftingRepository):
                 else None
             )
             record.compliance_rationale = draft.compliance_rationale
+            record.composed_answer = draft.draft_answer
+            record.composed_segments = list(draft.composed_segments or [])
+            record.integrity = draft.integrity
+            record.excluded_claims = list(draft.excluded_claims or [])
+            record.review_notes = list(draft.review_notes or [])
+            record.claim_semantic_results = list(draft.claim_semantic_results or [])
             record.updated_at = datetime.now()
 
     async def fail_draft_run(self, run_id: uuid.UUID, errors: List[str]) -> None:

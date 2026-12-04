@@ -29,6 +29,7 @@ from app.modules.drafting.semantic_verification import (
     ClaimSemanticVerificationResult,
     verify_claims_semantically,
 )
+from app.modules.drafting.composition import compose_answer, CompositionResult, AnswerIntegrity
 from app.modules.requirements.schema import RequirementRecord
 from app.rag.store import VectorStore
 from app.rag.store_factory import get_vector_store
@@ -151,6 +152,48 @@ async def draft_for_requirement(
     assessment = assess_requirement_compliance(draft, provider)
     draft.compliance_status = assessment.status
     draft.compliance_rationale = assessment.rationale
+
+    # Deterministic answer composition from verified claims (M6.5.3).
+    # Populates composed answer metadata without mutating the original draft.
+    composition: CompositionResult = compose_answer(
+        claims=draft.claims,
+        citation_verifications=draft.citation_verifications,
+        semantic_results=draft.claim_semantic_verifications,
+    )
+    draft.composed_segments = [
+        {"claim_id": str(s.claim_id), "claim_text": s.claim_text, "evidence_ids": s.evidence_ids}
+        for s in composition.composed_segments
+    ]
+    draft.integrity = composition.integrity.value
+    draft.excluded_claims = [
+        {"claim_id": str(e.claim_id), "reason": e.reason}
+        for e in composition.excluded_claims
+    ]
+    draft.review_notes = composition.review_notes
+    draft.claim_semantic_results = [
+        {
+            "claim_id": str(sr.claim_id),
+            "status": sr.status.value if sr.status else None,
+            "explanation": sr.explanation,
+            "evidence_ids": sr.evidence_ids,
+            "execution_status": sr.execution_status.value,
+        }
+        for sr in draft.claim_semantic_verifications
+    ]
+
+    # Fail-closed: when composition has no supported content or verification
+    # is incomplete, replace the draft answer with the fail-closed message.
+    if composition.integrity in (
+        AnswerIntegrity.NO_SUPPORTED_CONTENT,
+        AnswerIntegrity.VERIFICATION_INCOMPLETE,
+    ):
+        draft.draft_answer = (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+    elif composition.composed_answer is not None:
+        # Use composed answer when fully/partially composed
+        draft.draft_answer = composition.composed_answer
 
     return DraftingResult(
         requirement=requirement,

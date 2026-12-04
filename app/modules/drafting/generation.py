@@ -107,6 +107,13 @@ class RequirementDraft:
     # assessment step after verification; ``None`` when not yet assessed.
     compliance_status: Optional["ComplianceStatus"] = None
     compliance_rationale: Optional[str] = None
+    # Composed answer metadata (M6.5.3). Populated by the composition step
+    # after assessment; empty when composition has not run.
+    composed_segments: List[dict] = field(default_factory=list)
+    integrity: Optional[str] = None
+    excluded_claims: List[dict] = field(default_factory=list)
+    review_notes: List[str] = field(default_factory=list)
+    claim_semantic_results: List[dict] = field(default_factory=list)
 
 
 # System prompt for draft generation

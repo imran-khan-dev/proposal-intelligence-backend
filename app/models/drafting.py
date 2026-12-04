@@ -287,6 +287,35 @@ class DraftGenerationRun(Base):
         Text,
         nullable=True,
     )
+    # Composed answer metadata (M6.5.3.2)
+    composed_answer: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    composed_segments: Mapped[Optional[list]] = mapped_column(
+        "composed_segments",
+        JSONB,
+        nullable=True,
+    )
+    integrity: Mapped[Optional[str]] = mapped_column(
+        String(32),
+        nullable=True,
+    )
+    excluded_claims: Mapped[Optional[list]] = mapped_column(
+        "excluded_claims",
+        JSONB,
+        nullable=True,
+    )
+    review_notes: Mapped[Optional[list]] = mapped_column(
+        "review_notes",
+        JSONB,
+        nullable=True,
+    )
+    claim_semantic_results: Mapped[Optional[list]] = mapped_column(
+        "claim_semantic_results",
+        JSONB,
+        nullable=True,
+    )
     # pending | running | completed | failed
     status: Mapped[str] = mapped_column(
         String(32),

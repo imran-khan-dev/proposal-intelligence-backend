@@ -29,6 +29,9 @@ Guarantees
   are left untouched; only assessment fields are added.
 * Semantic verification (M6.4.2.3) can constrain the assessment ceiling but
   never overrides failed citation verification or upgrades an assessment.
+* Composition integrity (M6.5.3.2): an empty or incompletely composed answer
+  cannot support an affirmative compliance determination. Legacy drafts without
+  composition metadata (integrity is None) retain historical behavior.
 
 This is assessment only: no human-review workflow, export, dashboard, or agent
 loop. The existing AI provider abstraction is reused for the structured
@@ -52,6 +55,7 @@ from app.modules.drafting.semantic_verification import (
     SemanticSupportStatus,
     SemanticVerificationExecutionStatus,
 )
+from app.modules.drafting.composition import AnswerIntegrity
 
 logger = logging.getLogger(__name__)
 
@@ -302,6 +306,21 @@ def assess_requirement_compliance(
     if provider is None:
         return _needs_review(
             "Assessment provider unavailable; compliance could not be determined.",
+            supporting=len(verified),
+            total=total,
+        )
+
+    # Integrity gate: an empty or incompletely composed answer cannot support
+    # an affirmative compliance determination. Legacy drafts without
+    # composition metadata (integrity is None) retain historical behavior.
+    integrity = getattr(draft, "integrity", None)
+    if integrity in (
+        AnswerIntegrity.NO_SUPPORTED_CONTENT.value,
+        AnswerIntegrity.VERIFICATION_INCOMPLETE.value,
+    ):
+        return _needs_review(
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition.",
             supporting=len(verified),
             total=total,
         )

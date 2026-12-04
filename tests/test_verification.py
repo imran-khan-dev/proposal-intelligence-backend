@@ -310,8 +310,12 @@ class TestServiceAttachesVerification:
 
         assert len(result.draft.citation_verifications) == 1
         assert result.draft.citation_verifications[0].verified is True
-        # Draft answer is preserved by verification.
-        assert result.draft.draft_answer == "We support SAML 2.0 single sign-on."
+        # Composition runs even without claims; no supported content -> fail-closed message.
+        assert result.draft.draft_answer == (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+        assert result.draft.integrity == "no_supported_content"
 
     @pytest.mark.asyncio
     async def test_verification_flags_rfp_source_in_flow(self):
@@ -396,8 +400,12 @@ class TestServiceAttachesVerification:
             rfp_document_ids=set(),
         )
 
-        # Draft answer and citation are preserved.
-        assert result.draft.draft_answer == "We support SAML 2.0 single sign-on."
+        # Composition runs even without claims; no supported content -> fail-closed message.
+        assert result.draft.draft_answer == (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+        assert result.draft.integrity == "no_supported_content"
         assert len(result.draft.citations) == 1
         # Verification fails with the workspace-unknown reason.
         assert len(result.draft.citation_verifications) == 1
@@ -411,7 +419,11 @@ class TestServiceAttachesVerification:
         await repo.complete_draft_run(run.run_id, result.draft)
         stored = await repo.get_draft_run(run.run_id)
         assert stored is not None
-        assert stored.draft_answer == "We support SAML 2.0 single sign-on."
+        assert stored.draft_answer == (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+        assert stored.integrity == "no_supported_content"
         assert len(stored.citations) == 1
         assert stored.citations[0]["verified"] is False
         assert stored.citations[0]["reason"] == REASON_WORKSPACE_UNKNOWN
