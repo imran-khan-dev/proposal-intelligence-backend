@@ -8,6 +8,10 @@ from enum import Enum
 from pydantic import BaseModel, Field
 
 
+# API-level integrity representation for legacy drafts.
+LEGACY_UNVERIFIED = "legacy_unverified"
+
+
 class SourceDocumentStatus(str, Enum):
     """Current availability status of a source document.
 
@@ -73,12 +77,44 @@ class CitationVerificationResponse(BaseModel):
 
 
 class RequirementDraftResponse(BaseModel):
-    """A draft response for a single requirement with evidence citations."""
+    """A draft response for a single requirement with evidence citations.
+
+    ``draft_answer`` is the original AI-generated answer. ``edited_answer`` is
+    the user's manually edited answer, when present.
+
+    ``integrity``, ``composed_answer``, ``composed_segments``,
+    ``excluded_claims``, ``review_notes``, ``claim_semantic_results``,
+    ``citations``, ``citation_verifications``, and the compliance metadata all
+    describe the original generated answer and its generation-time verification.
+    Manual editing does not re-verify or re-assess the edited text.
+    """
 
     requirement_id: UUID = Field(..., description="Database UUID of the requirement")
     requirement_key: str = Field(..., description="Stable requirement identifier")
     requirement_text: str = Field(..., description="Original requirement text")
-    draft_answer: Optional[str] = Field(None, description="Generated draft answer (null if no evidence)")
+    draft_answer: Optional[str] = Field(None, description="Original AI-generated draft answer (null if no evidence)")
+    # Composed answer metadata (M6.5.3.2) - always equals draft_answer for new drafts.
+    composed_answer: Optional[str] = Field(None, description="Deterministically composed answer (equals draft_answer)")
+    composed_segments: List[dict] = Field(
+        default_factory=list,
+        description="Composed segments with claim text and evidence IDs",
+    )
+    integrity: Optional[str] = Field(
+        None,
+        description=(
+            "Composition integrity: fully_composed|partially_composed|no_supported_content|"
+            "verification_incomplete|legacy_unverified. Null for pre-M6.5.3.2 drafts."
+        ),
+    )
+    excluded_claims: List[dict] = Field(
+        default_factory=list, description="Claims excluded from composition with reasons"
+    )
+    review_notes: List[str] = Field(
+        default_factory=list, description="Review notes from composition"
+    )
+    claim_semantic_results: List[dict] = Field(
+        default_factory=list, description="Semantic verification results for each claim"
+    )
     edited_answer: Optional[str] = Field(
         None, description="User's manually edited answer (separate from AI draft)"
     )
@@ -107,6 +143,8 @@ class DraftGenerationRunRecord(BaseModel):
     requirement_id: UUID = Field(..., description="Requirement UUID")
     retrieval_run_id: Optional[UUID] = Field(None, description="Linked evidence retrieval run ID")
     draft_answer: Optional[str] = Field(None, description="Generated draft answer")
+    # Composed answer metadata (M6.5.3.2) - equals draft_answer for new drafts.
+    composed_answer: Optional[str] = Field(None, description="Deterministically composed answer (equals draft_answer)")
     citations: List[dict] = Field(default_factory=list, description="Evidence citations")
     evidence_found: bool = Field(..., description="Whether evidence was found")
     uncertainty: str = Field(..., description="Uncertainty level")
@@ -117,6 +155,12 @@ class DraftGenerationRunRecord(BaseModel):
     compliance_rationale: Optional[str] = Field(None, description="Assessment rationale")
     # User's manually edited answer (separate from AI-generated draft_answer).
     edited_answer: Optional[str] = Field(None, description="User's manually edited answer")
+    # Composed answer metadata (M6.5.3.2)
+    composed_segments: List[dict] = Field(default_factory=list, description="Composed segments")
+    integrity: Optional[str] = Field(None, description="Composition integrity")
+    excluded_claims: List[dict] = Field(default_factory=list, description="Excluded claims")
+    review_notes: List[str] = Field(default_factory=list, description="Review notes")
+    claim_semantic_results: List[dict] = Field(default_factory=list, description="Semantic results")
     status: str = Field(..., description="pending|running|completed|failed")
     errors: List[str] = Field(default_factory=list, description="Errors from the run")
     created_at: datetime = Field(..., description="Creation timestamp")
@@ -216,9 +260,20 @@ class EditAnswerRequest(BaseModel):
 
 
 class EditAnswerResponse(BaseModel):
-    """Response after saving a manually edited answer."""
+    """Response after saving a manually edited answer.
+
+    Returns the original composition and verification metadata unchanged.
+    Manual editing does not re-verify or re-assess the edited text.
+    """
 
     requirement_id: UUID = Field(..., description="Database UUID of the requirement")
     requirement_key: str = Field(..., description="Stable requirement identifier")
     edited_answer: Optional[str] = Field(None, description="Saved edited answer")
     updated_at: datetime = Field(..., description="Last update timestamp")
+    draft_answer: Optional[str] = Field(None, description="Original AI-generated draft answer")
+    composed_answer: Optional[str] = Field(None, description="Deterministically composed answer")
+    composed_segments: List[dict] = Field(default_factory=list, description="Composed segments")
+    integrity: Optional[str] = Field(None, description="Composition integrity")
+    excluded_claims: List[dict] = Field(default_factory=list, description="Excluded claims")
+    review_notes: List[str] = Field(default_factory=list, description="Review notes")
+    claim_semantic_results: List[dict] = Field(default_factory=list, description="Semantic results")

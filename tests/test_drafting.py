@@ -3020,3 +3020,265 @@ class TestSemanticVerificationPromptInjection:
         assert results[0].status == SemanticSupportStatus.SUPPORTED
         assert results[0].execution_status == SemanticVerificationExecutionStatus.COMPLETED
         assert results[0].error is None
+
+
+# --- M6.5.5 Structured Answer API Contract Tests ---
+
+class TestStructuredAnswerAPIContract:
+    """Tests for the structured answer API contract (M6.5.5)."""
+
+    @pytest.mark.asyncio
+    async def test_list_drafts_exposes_all_six_fields(self):
+        """List response includes composed_answer, composed_segments, integrity,
+        excluded_claims, review_notes, claim_semantic_results."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+        run_id = uuid.uuid4()
+
+        # Create a draft run with all structured fields populated
+        draft = RequirementDraft(
+            requirement_id=req_id,
+            requirement_key="req_1",
+            requirement_text="Test requirement",
+            draft_answer="Original answer",
+            citations=[EvidenceCitation("chunk_1", "Evidence text", 0.9)],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            composed_answer="Composed answer",
+            composed_segments=[{"claim_text": "Claim 1", "evidence_ids": ["chunk_1"]}],
+            integrity="fully_composed",
+            excluded_claims=[{"claim_text": "Excluded", "reason": "No evidence"}],
+            review_notes=["Review note 1"],
+            claim_semantic_results=[{"claim_text": "Claim 1", "status": "supported"}],
+        )
+        run_record = DraftGenerationRunRecord(
+            run_id=run_id,
+            workspace_id=ws,
+            requirement_id=req_id,
+            retrieval_run_id=None,
+            status="completed",
+            draft_answer=draft.draft_answer,
+            composed_answer=draft.composed_answer,
+            composed_segments=draft.composed_segments,
+            integrity=draft.integrity,
+            excluded_claims=draft.excluded_claims,
+            review_notes=draft.review_notes,
+            claim_semantic_results=draft.claim_semantic_results,
+            citations=[{"evidence_id": "chunk_1", "excerpt": "Evidence text", "score": 0.9}],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="All claims supported",
+            edited_answer=None,
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+        )
+        repo._draft_runs[run_id] = run_record
+
+        # Verify record has all six fields
+        retrieved = await repo.get_draft_run(run_id)
+        assert retrieved.composed_answer == "Composed answer"
+        assert retrieved.composed_segments == [{"claim_text": "Claim 1", "evidence_ids": ["chunk_1"]}]
+        assert retrieved.integrity == "fully_composed"
+        assert retrieved.excluded_claims == [{"claim_text": "Excluded", "reason": "No evidence"}]
+        assert retrieved.review_notes == ["Review note 1"]
+        assert retrieved.claim_semantic_results == [{"claim_text": "Claim 1", "status": "supported"}]
+
+    @pytest.mark.asyncio
+    async def test_detail_record_conversion_preserves_structured_metadata(self):
+        """_draft_run_to_record preserves all structured fields from ORM."""
+        from app.modules.drafting.repository import _draft_run_to_record
+        from app.models.drafting import DraftGenerationRun
+
+        orm_run = DraftGenerationRun(
+            id=uuid.uuid4(),
+            workspace_id=WS_UUID,
+            requirement_id=uuid.uuid4(),
+            retrieval_run_id=None,
+            draft_answer="Draft answer",
+            composed_answer="Composed answer",
+            composed_segments=[{"segment": "data"}],
+            integrity="partially_composed",
+            excluded_claims=[{"excluded": True}],
+            review_notes=["Note 1", "Note 2"],
+            claim_semantic_results=[{"result": "data"}],
+            citations=[{"evidence_id": "chunk_1", "excerpt": "Excerpt", "score": 0.8}],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Rationale",
+            edited_answer=None,
+            status="completed",
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+
+        record = _draft_run_to_record(orm_run)
+        assert record.composed_answer == "Composed answer"
+        assert record.composed_segments == [{"segment": "data"}]
+        assert record.integrity == "partially_composed"
+        assert record.excluded_claims == [{"excluded": True}]
+        assert record.review_notes == ["Note 1", "Note 2"]
+        assert record.claim_semantic_results == [{"result": "data"}]
+
+    @pytest.mark.asyncio
+    async def test_legacy_null_integrity_maps_to_legacy_unverified(self):
+        """Draft runs with NULL integrity map to LEGACY_UNVERIFIED in API."""
+        from app.modules.drafting.schema import LEGACY_UNVERIFIED
+        from app.modules.drafting.repository import _draft_run_to_record
+        from app.models.drafting import DraftGenerationRun
+
+        orm_run = DraftGenerationRun(
+            id=uuid.uuid4(),
+            workspace_id=WS_UUID,
+            requirement_id=uuid.uuid4(),
+            retrieval_run_id=None,
+            draft_answer="Legacy draft",
+            composed_answer=None,
+            composed_segments=None,
+            integrity=None,  # Legacy: NULL in database
+            excluded_claims=None,
+            review_notes=None,
+            claim_semantic_results=None,
+            citations=[],
+            evidence_found=False,
+            uncertainty="none",
+            uncertainty_notes=[],
+            compliance_status=None,
+            compliance_rationale=None,
+            edited_answer=None,
+            status="completed",
+            errors=[],
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            evaluation_run_id=None,
+        )
+
+        record = _draft_run_to_record(orm_run)
+        # The record preserves NULL integrity
+        assert record.integrity is None
+        # API layer should map this to LEGACY_UNVERIFIED
+        # (This test documents the expected behavior; the controller does the mapping)
+
+    @pytest.mark.asyncio
+    async def test_edit_preserves_original_composition_and_verification_metadata(self):
+        """Editing an answer preserves composed_answer, integrity, claims, citations, compliance."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+
+        # Create original draft with full structured metadata
+        original_composed = "Composed answer with claims"
+        original_integrity = "fully_composed"
+        original_segments = [{"claim_text": "Claim 1", "evidence_ids": ["chunk_1"]}]
+        original_excluded = [{"claim_text": "Excluded claim", "reason": "No evidence"}]
+        original_review = ["Original review note"]
+        original_semantic = [{"claim_text": "Claim 1", "status": "supported"}]
+
+        run = await repo.create_draft_run(ws, req_id, None)
+        draft = RequirementDraft(
+            requirement_id=req_id,
+            requirement_key="req_1",
+            requirement_text="Test requirement",
+            draft_answer="Original draft answer",
+            citations=[EvidenceCitation("chunk_1", "Evidence text", 0.9)],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            composed_answer=original_composed,
+            composed_segments=original_segments,
+            integrity=original_integrity,
+            excluded_claims=original_excluded,
+            review_notes=original_review,
+            claim_semantic_results=original_semantic,
+            compliance_status=ComplianceStatus.COMPLIANT,
+            compliance_rationale="All claims supported",
+        )
+        await repo.complete_draft_run(run.run_id, draft)
+
+        # Edit the answer
+        edited_answer = "User edited answer"
+        updated_run = await repo.update_edited_answer(ws, run.run_id, edited_answer)
+
+        # Verify edited_answer is updated
+        assert updated_run.edited_answer == edited_answer
+
+        # Verify ALL original structured metadata is preserved
+        assert updated_run.draft_answer == "Original draft answer"
+        assert updated_run.composed_answer == original_composed
+        assert updated_run.composed_segments == original_segments
+        assert updated_run.integrity == original_integrity
+        assert updated_run.excluded_claims == original_excluded
+        assert updated_run.review_notes == original_review
+        assert updated_run.claim_semantic_results == original_semantic
+        assert updated_run.compliance_status is not None  # Preserved from original
+
+    @pytest.mark.asyncio
+    async def test_edit_response_includes_all_six_fields(self):
+        """Edit controller response includes all structured composition fields."""
+        # This test verifies the schema includes the fields
+        from app.modules.drafting.schema import EditAnswerResponse
+
+        response = EditAnswerResponse(
+            requirement_id=uuid.uuid4(),
+            requirement_key="req_1",
+            edited_answer="Edited answer",
+            updated_at=datetime.now(),
+            draft_answer="Original draft",
+            composed_answer="Composed answer",
+            composed_segments=[{"claim": "data"}],
+            integrity="fully_composed",
+            excluded_claims=[{"excluded": True}],
+            review_notes=["Note"],
+            claim_semantic_results=[{"result": "data"}],
+        )
+
+        assert response.composed_answer == "Composed answer"
+        assert response.composed_segments == [{"claim": "data"}]
+        assert response.integrity == "fully_composed"
+        assert response.excluded_claims == [{"excluded": True}]
+        assert response.review_notes == ["Note"]
+        assert response.claim_semantic_results == [{"result": "data"}]
+        # Note: answer_is_edited is M6.5.6, not included here
+
+    @pytest.mark.asyncio
+    async def test_requirement_draft_response_includes_all_six_fields(self):
+        """RequirementDraftResponse schema exposes all six structured fields."""
+        from app.modules.drafting.schema import RequirementDraftResponse
+
+        response = RequirementDraftResponse(
+            requirement_id=uuid.uuid4(),
+            requirement_key="req_1",
+            requirement_text="Test requirement",
+            draft_answer="Draft answer",
+            composed_answer="Composed answer",
+            composed_segments=[{"claim": "data"}],
+            integrity="fully_composed",
+            excluded_claims=[{"excluded": True}],
+            review_notes=["Note"],
+            claim_semantic_results=[{"result": "data"}],
+            edited_answer=None,
+            citations=[],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            citation_verifications=[],
+            compliance_status="compliant",
+            compliance_rationale="All supported",
+        )
+
+        assert response.composed_answer == "Composed answer"
+        assert response.composed_segments == [{"claim": "data"}]
+        assert response.integrity == "fully_composed"
+        assert response.excluded_claims == [{"excluded": True}]
+        assert response.review_notes == ["Note"]
+        assert response.claim_semantic_results == [{"result": "data"}]

@@ -25,6 +25,7 @@ from app.modules.drafting.schema import (
     DraftingStatusResponse,
     EvidenceCitationResponse,
     EvidencePassageResponse,
+    LEGACY_UNVERIFIED,
     RequirementDraftResponse,
     SingleDraftResponse,
     SourceDocumentStatus,
@@ -512,12 +513,23 @@ async def list_drafts_controller(
                 requirement_id=requirement_id,
             )
             if draft_run and draft_run.draft_answer is not None:
+                # Determine integrity: use LEGACY_UNVERIFIED for legacy drafts with NULL integrity
+                integrity = draft_run.integrity
+                if integrity is None:
+                    integrity = LEGACY_UNVERIFIED
+
                 drafts.append(
                     RequirementDraftResponse(
                         requirement_id=draft_run.requirement_id,
                         requirement_key=req.requirement_key,
                         requirement_text=req.text,
                         draft_answer=draft_run.draft_answer,
+                        composed_answer=draft_run.composed_answer,
+                        composed_segments=list(draft_run.composed_segments or []),
+                        integrity=integrity,
+                        excluded_claims=list(draft_run.excluded_claims or []),
+                        review_notes=list(draft_run.review_notes or []),
+                        claim_semantic_results=list(draft_run.claim_semantic_results or []),
                         citations=[
                             EvidenceCitationResponse(
                                 evidence_id=c.get("evidence_id", ""),
@@ -615,11 +627,22 @@ async def get_draft_controller(
     # Build draft response
     draft_response = None
     if draft_run and draft_run.draft_answer is not None:
+        # Determine integrity: use LEGACY_UNVERIFIED for legacy drafts with NULL integrity
+        integrity = draft_run.integrity
+        if integrity is None:
+            integrity = LEGACY_UNVERIFIED
+
         draft_response = RequirementDraftResponse(
             requirement_id=draft_run.requirement_id,
             requirement_key=requirement.requirement_key,
             requirement_text=requirement.text,
             draft_answer=draft_run.draft_answer,
+            composed_answer=draft_run.composed_answer,
+            composed_segments=list(draft_run.composed_segments or []),
+            integrity=integrity,
+            excluded_claims=list(draft_run.excluded_claims or []),
+            review_notes=list(draft_run.review_notes or []),
+            claim_semantic_results=list(draft_run.claim_semantic_results or []),
             citations=[
                 EvidenceCitationResponse(
                     evidence_id=c.get("evidence_id", ""),
@@ -645,6 +668,12 @@ async def get_draft_controller(
             requirement_key=requirement.requirement_key,
             requirement_text=requirement.text,
             draft_answer=None,
+            composed_answer=None,
+            composed_segments=[],
+            integrity=None,
+            excluded_claims=[],
+            review_notes=[],
+            claim_semantic_results=[],
             edited_answer=None,
             citations=[],
             evidence_found=False,
@@ -774,4 +803,11 @@ async def edit_answer_controller(
         requirement_key=requirement_key,
         edited_answer=updated_run.edited_answer,
         updated_at=updated_run.updated_at,
+        draft_answer=updated_run.draft_answer,
+        composed_answer=updated_run.composed_answer,
+        composed_segments=list(updated_run.composed_segments or []),
+        integrity=updated_run.integrity if updated_run.integrity is not None else LEGACY_UNVERIFIED,
+        excluded_claims=list(updated_run.excluded_claims or []),
+        review_notes=list(updated_run.review_notes or []),
+        claim_semantic_results=list(updated_run.claim_semantic_results or []),
     )
