@@ -34,6 +34,11 @@ from app.modules.drafting.verification import (
     REASON_WRONG_WORKSPACE,
     CitationVerificationResult,
 )
+from app.modules.drafting.semantic_verification import (
+    ClaimSemanticVerificationResult,
+    SemanticSupportStatus,
+    SemanticVerificationExecutionStatus,
+)
 from app.modules.requirements.schema import RequirementRecord
 from app.rag.store import InMemoryVectorStore, VectorRecord
 
@@ -77,6 +82,7 @@ def _draft(
     citations=None,
     verifications=None,
     answer="We support SAML 2.0 single sign-on.",
+    semantic_results=None,
 ):
     citations = citations if citations is not None else [
         EvidenceCitation("chunk_1", "SAML 2.0 single sign-on", 0.9)
@@ -93,7 +99,275 @@ def _draft(
         uncertainty_notes=[],
         evidence_passages=[_passage()],
         citation_verifications=verifications,
+        claim_semantic_verifications=semantic_results or [],
     )
+
+
+def _semantic_result(
+    status: SemanticSupportStatus,
+    execution_status: SemanticVerificationExecutionStatus = SemanticVerificationExecutionStatus.COMPLETED,
+    evidence_ids=None,
+):
+    """Create a semantic verification result for testing."""
+    return ClaimSemanticVerificationResult(
+        claim_text="Test claim",
+        claim_type="capability",
+        evidence_ids=evidence_ids or ["chunk_1"],
+        execution_status=execution_status,
+        claim_id=uuid.uuid4(),
+        status=status if execution_status == SemanticVerificationExecutionStatus.COMPLETED else None,
+        explanation="Test explanation",
+        error=None if execution_status == SemanticVerificationExecutionStatus.COMPLETED else "Test error",
+    )
+
+
+class TestSemanticVerificationIntegration:
+    """Tests for semantic verification integration with compliance assessment."""
+
+    def test_all_claims_supported_no_downgrade(self):
+        """All claims supported -> assessment not downgraded."""
+        provider = _AssessmentProvider("compliant", "all claims supported")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.SUPPORTED),
+                _semantic_result(SemanticSupportStatus.SUPPORTED),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.COMPLIANT
+
+    def test_supported_and_partially_supported_caps_at_partially(self):
+        """Supported + partially_supported -> max PARTIALLY_COMPLIANT."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.SUPPORTED),
+                _semantic_result(SemanticSupportStatus.PARTIALLY_SUPPORTED),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.PARTIALLY_COMPLIANT
+
+    def test_supported_and_unsupported_caps_at_partially(self):
+        """Supported + unsupported -> max PARTIALLY_COMPLIANT."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.SUPPORTED),
+                _semantic_result(SemanticSupportStatus.UNSUPPORTED),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.PARTIALLY_COMPLIANT
+
+    def test_all_unsupported_caps_at_non_compliant(self):
+        """All claims unsupported -> max NON_COMPLIANT."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.UNSUPPORTED),
+                _semantic_result(SemanticSupportStatus.UNSUPPORTED),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.NON_COMPLIANT
+
+    def test_supported_and_contradicted_caps_at_partially(self):
+        """Supported + contradicted -> max PARTIALLY_COMPLIANT."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.SUPPORTED),
+                _semantic_result(SemanticSupportStatus.CONTRADICTED),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.PARTIALLY_COMPLIANT
+
+    def test_all_contradicted_caps_at_non_compliant(self):
+        """All claims contradicted -> max NON_COMPLIANT."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.CONTRADICTED),
+                _semantic_result(SemanticSupportStatus.CONTRADICTED),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.NON_COMPLIANT
+
+    def test_supported_and_uncertain_caps_at_partially(self):
+        """Supported + uncertain -> max PARTIALLY_COMPLIANT."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.SUPPORTED),
+                _semantic_result(SemanticSupportStatus.UNCERTAIN),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.PARTIALLY_COMPLIANT
+
+    def test_all_uncertain_caps_at_needs_review(self):
+        """All claims uncertain -> max NEEDS_REVIEW (not PARTIALLY_COMPLIANT)."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.UNCERTAIN),
+                _semantic_result(SemanticSupportStatus.UNCERTAIN),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.NEEDS_REVIEW
+
+    def test_all_uncertain_with_original_non_compliant_remains_non_compliant(self):
+        """All uncertain with original NON_COMPLIANT -> remains NON_COMPLIANT (no upgrade)."""
+        provider = _AssessmentProvider("non_compliant", "provider says non-compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.UNCERTAIN),
+                _semantic_result(SemanticSupportStatus.UNCERTAIN),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.NON_COMPLIANT
+
+    def test_all_uncertain_with_original_needs_review_remains_needs_review(self):
+        """All uncertain with original NEEDS_REVIEW -> remains NEEDS_REVIEW."""
+        provider = _AssessmentProvider("needs_review", "provider says needs review")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.UNCERTAIN),
+                _semantic_result(SemanticSupportStatus.UNCERTAIN),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.NEEDS_REVIEW
+
+    def test_all_uncertain_plus_failed_execution_caps_at_partially(self):
+        """All uncertain with some failed execution -> max PARTIALLY_COMPLIANT (conservative)."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.UNCERTAIN),
+                _semantic_result(
+                    SemanticSupportStatus.UNCERTAIN,
+                    execution_status=SemanticVerificationExecutionStatus.FAILED,
+                ),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        # Failed execution caps at PARTIALLY_COMPLIANT (Rule F takes precedence)
+        assert result.status == ComplianceStatus.PARTIALLY_COMPLIANT
+
+    def test_one_failed_semantic_verification_caps_at_partially(self):
+        """One failed semantic verification among supported -> max PARTIALLY_COMPLIANT."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.SUPPORTED),
+                _semantic_result(
+                    SemanticSupportStatus.SUPPORTED,
+                    execution_status=SemanticVerificationExecutionStatus.FAILED,
+                ),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.PARTIALLY_COMPLIANT
+
+    def test_all_failed_semantic_verification_caps_at_partially(self):
+        """All semantic verifications failed -> max PARTIALLY_COMPLIANT."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(
+                    SemanticSupportStatus.SUPPORTED,
+                    execution_status=SemanticVerificationExecutionStatus.FAILED,
+                ),
+                _semantic_result(
+                    SemanticSupportStatus.SUPPORTED,
+                    execution_status=SemanticVerificationExecutionStatus.FAILED,
+                ),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.PARTIALLY_COMPLIANT
+
+    def test_no_semantic_results_legacy_assessment_unchanged(self):
+        """No semantic results -> existing assessment behavior preserved."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(semantic_results=[])
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.COMPLIANT
+
+    def test_citation_verification_failure_not_overridden_by_semantic_support(self):
+        """Failed citation verification cannot be overridden by semantic support."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            verifications=[_failed("chunk_1")],  # Citation failed verification
+            semantic_results=[_semantic_result(SemanticSupportStatus.SUPPORTED)],
+        )
+        # No verified citations -> needs_review regardless of semantic results
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.NEEDS_REVIEW
+
+    def test_citation_verification_failure_still_takes_precedence_over_semantic(self):
+        """Citation verification failure -> NEEDS_REVIEW regardless of semantic support."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            verifications=[_failed("chunk_1")],  # Citation failed verification
+            semantic_results=[_semantic_result(SemanticSupportStatus.SUPPORTED)],
+        )
+        # No verified citations -> needs_review regardless of semantic results
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.NEEDS_REVIEW
+
+    def test_semantic_cannot_upgrade_existing_unsupported_assessment(self):
+        """Semantic verification cannot upgrade an already unsupported assessment."""
+        provider = _AssessmentProvider("non_compliant", "provider says non_compliant")
+        draft = _draft(
+            uncertainty=UncertaintyLevel.SUPPORTED,  # Required for non_compliant
+            semantic_results=[_semantic_result(SemanticSupportStatus.SUPPORTED)],
+        )
+        result = assess_requirement_compliance(draft, provider)
+        # Provider says non_compliant, semantic says supported -> should stay non_compliant
+        # (ceiling is None for all supported, so no constraint)
+        assert result.status == ComplianceStatus.NON_COMPLIANT
+
+    def test_semantic_cannot_upgrade_needs_review(self):
+        """Semantic verification cannot upgrade a needs_review assessment."""
+        provider = _AssessmentProvider("needs_review", "insufficient evidence")
+        draft = _draft(
+            semantic_results=[_semantic_result(SemanticSupportStatus.SUPPORTED)],
+        )
+        result = assess_requirement_compliance(draft, provider)
+        # Provider says needs_review, semantic says supported -> stays needs_review
+        assert result.status == ComplianceStatus.NEEDS_REVIEW
+
+    def test_claims_with_no_grounded_evidence_unsupported(self):
+        """Claims with no grounded evidence yield unsupported semantic status."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.UNSUPPORTED, evidence_ids=["chunk_999"]),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        assert result.status == ComplianceStatus.NON_COMPLIANT
+
+    def test_multiple_claims_independent_semantic_results(self):
+        """Multiple claims with independent semantic results."""
+        provider = _AssessmentProvider("compliant", "provider says compliant")
+        draft = _draft(
+            semantic_results=[
+                _semantic_result(SemanticSupportStatus.SUPPORTED, evidence_ids=["chunk_1"]),
+                _semantic_result(SemanticSupportStatus.PARTIALLY_SUPPORTED, evidence_ids=["chunk_2"]),
+                _semantic_result(SemanticSupportStatus.SUPPORTED, evidence_ids=["chunk_3"]),
+            ]
+        )
+        result = assess_requirement_compliance(draft, provider)
+        # Supported + partially_supported -> PARTIALLY_COMPLIANT
+        assert result.status == ComplianceStatus.PARTIALLY_COMPLIANT
 
 
 class _AssessmentProvider(AIProvider):

@@ -8,13 +8,13 @@ generate the draft, or re-verify citations; it reuses those results.
 Status model
 ------------
 ``compliant``            Verified evidence adequately demonstrates the company
-                         meets the requirement.
+                          meets the requirement.
 ``partially_compliant``  Verified evidence demonstrates only partial coverage or
-                         identifies limitations.
+                          identifies limitations.
 ``non_compliant``        Verified evidence explicitly establishes the company
-                         cannot meet the requirement.
+                          cannot meet the requirement.
 ``needs_review``         Evidence is insufficient, ambiguous, conflicting, or
-                         otherwise cannot support a reliable conclusion.
+                          otherwise cannot support a reliable conclusion.
 
 Guarantees
 ----------
@@ -27,6 +27,8 @@ Guarantees
   a definitive class.
 * The original requirement, draft answer, citations, and verification results
   are left untouched; only assessment fields are added.
+* Semantic verification (M6.4.2.3) can constrain the assessment ceiling but
+  never overrides failed citation verification or upgrades an assessment.
 
 This is assessment only: no human-review workflow, export, dashboard, or agent
 loop. The existing AI provider abstraction is reused for the structured
@@ -45,6 +47,11 @@ from pydantic import BaseModel, Field
 
 from app.ai.provider import AIProvider
 from app.modules.drafting.generation import RequirementDraft, UncertaintyLevel
+from app.modules.drafting.semantic_verification import (
+    ClaimSemanticVerificationResult,
+    SemanticSupportStatus,
+    SemanticVerificationExecutionStatus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +70,15 @@ _EVIDENCE_BACKED_STATUSES = {
     ComplianceStatus.COMPLIANT,
     ComplianceStatus.PARTIALLY_COMPLIANT,
     ComplianceStatus.NON_COMPLIANT,
+}
+
+# Strength ordering for capping assessment by semantic ceiling.
+# Higher = stronger positive assessment.
+_COMPLIANCE_STRENGTH = {
+    ComplianceStatus.COMPLIANT: 3,
+    ComplianceStatus.PARTIALLY_COMPLIANT: 2,
+    ComplianceStatus.NON_COMPLIANT: 1,
+    ComplianceStatus.NEEDS_REVIEW: 0,
 }
 
 
@@ -139,6 +155,113 @@ def _needs_review(rationale: str, supporting: int, total: int) -> ComplianceAsse
         supporting_citation_count=supporting,
         total_citation_count=total,
     )
+
+
+def _evaluate_semantic_ceiling(
+    semantic_results: List[ClaimSemanticVerificationResult],
+) -> Optional[ComplianceStatus]:
+    """Evaluate the maximum compliance status allowed by semantic verification results.
+
+    Args:
+        semantic_results: List of per-claim semantic verification results.
+
+    Returns:
+        The ceiling ComplianceStatus, or None if no constraint (backward compatible).
+    """
+    if not semantic_results:
+        return None
+
+    completed = [
+        r
+        for r in semantic_results
+        if r.execution_status == SemanticVerificationExecutionStatus.COMPLETED
+    ]
+    failed = [
+        r
+        for r in semantic_results
+        if r.execution_status == SemanticVerificationExecutionStatus.FAILED
+    ]
+
+    has_failed = len(failed) > 0
+
+    # Rule F: All failed -> no semantic judgment, cap at PARTIALLY_COMPLIANT
+    if not completed:
+        return ComplianceStatus.PARTIALLY_COMPLIANT
+
+    statuses = [r.status for r in completed]
+
+    # Rule D: Any contradicted claim
+    if SemanticSupportStatus.CONTRADICTED in statuses:
+        if SemanticSupportStatus.SUPPORTED in statuses:
+            ceiling = ComplianceStatus.PARTIALLY_COMPLIANT
+        else:
+            ceiling = ComplianceStatus.NON_COMPLIANT
+    # Rule C: All unsupported
+    elif all(s == SemanticSupportStatus.UNSUPPORTED for s in statuses):
+        ceiling = ComplianceStatus.NON_COMPLIANT
+    # Rule A: All supported
+    elif all(s == SemanticSupportStatus.SUPPORTED for s in statuses):
+        ceiling = None  # No constraint
+    # Rule B: Supported + partially_supported
+    elif (
+        SemanticSupportStatus.SUPPORTED in statuses
+        and SemanticSupportStatus.PARTIALLY_SUPPORTED in statuses
+    ):
+        ceiling = ComplianceStatus.PARTIALLY_COMPLIANT
+    # Rule C: Supported + unsupported
+    elif (
+        SemanticSupportStatus.SUPPORTED in statuses
+        and SemanticSupportStatus.UNSUPPORTED in statuses
+    ):
+        ceiling = ComplianceStatus.PARTIALLY_COMPLIANT
+    # Rule E: Supported + uncertain
+    elif (
+        SemanticSupportStatus.SUPPORTED in statuses
+        and SemanticSupportStatus.UNCERTAIN in statuses
+    ):
+        ceiling = ComplianceStatus.PARTIALLY_COMPLIANT
+    # Rule E: Only uncertain (no supported)
+    elif (
+        SemanticSupportStatus.UNCERTAIN in statuses
+        and SemanticSupportStatus.SUPPORTED not in statuses
+    ):
+        ceiling = ComplianceStatus.NEEDS_REVIEW
+    # Only partially_supported (no supported)
+    elif SemanticSupportStatus.PARTIALLY_SUPPORTED in statuses:
+        ceiling = ComplianceStatus.PARTIALLY_COMPLIANT
+    # Mix of unsupported and uncertain (no supported, no partially)
+    elif SemanticSupportStatus.UNSUPPORTED in statuses:
+        ceiling = ComplianceStatus.NON_COMPLIANT
+    else:
+        ceiling = ComplianceStatus.NEEDS_REVIEW
+
+    # Rule F: Any failed execution caps at PARTIALLY_COMPLIANT
+    if has_failed:
+        if ceiling is None or ceiling in (ComplianceStatus.COMPLIANT, ComplianceStatus.NEEDS_REVIEW):
+            ceiling = ComplianceStatus.PARTIALLY_COMPLIANT
+
+    return ceiling
+
+
+def _cap_assessment_status(
+    provider_status: ComplianceStatus, ceiling: Optional[ComplianceStatus]
+) -> ComplianceStatus:
+    """Cap the provider's assessment status at the semantic ceiling."""
+    if ceiling is None:
+        return provider_status
+
+    # Special case: NEEDS_REVIEW ceiling should not upgrade NON_COMPLIANT
+    # NON_COMPLIANT is a definitive negative; NEEDS_REVIEW is indeterminate.
+    # Downgrading NON_COMPLIANT to NEEDS_REVIEW would be an upgrade.
+    if ceiling == ComplianceStatus.NEEDS_REVIEW and provider_status == ComplianceStatus.NON_COMPLIANT:
+        return provider_status
+
+    provider_strength = _COMPLIANCE_STRENGTH.get(provider_status, 0)
+    ceiling_strength = _COMPLIANCE_STRENGTH.get(ceiling, 0)
+
+    if provider_strength > ceiling_strength:
+        return ceiling
+    return provider_status
 
 
 def assess_requirement_compliance(
@@ -247,6 +370,18 @@ def assess_requirement_compliance(
             supporting=len(verified),
             total=total,
         )
+
+    # Apply semantic verification ceiling (M6.4.2.4).
+    # Semantic results can constrain the assessment but never override
+    # failed citation verification or upgrade the assessment.
+    semantic_results = getattr(draft, "claim_semantic_verifications", None)
+    if semantic_results:
+        ceiling = _evaluate_semantic_ceiling(semantic_results)
+        if ceiling is not None:
+            original_status = status
+            status = _cap_assessment_status(status, ceiling)
+            if status != original_status:
+                rationale = f"{rationale} (constrained by semantic verification: {original_status.value} -> {status.value})"
 
     return ComplianceAssessment(
         status=status,
