@@ -982,13 +982,13 @@ class TestPostgresStructuredAnswerPersistence:
             requirement_key="doc1:p1:1-10",
             requirement_text="The system must support SAML 2.0 single sign-on.",
             draft_answer="We support SAML 2.0 single sign-on.",
+            composed_answer="We support SAML 2.0 single sign-on.",
             citations=[EvidenceCitation("chunk_1", "SAML 2.0 single sign-on", 0.9)],
             evidence_found=True,
             uncertainty=UncertaintyLevel.SUPPORTED,
             uncertainty_notes=[],
             evidence_passages=[],
         )
-        draft.composed_answer = "We support SAML 2.0 single sign-on."
         draft.composed_segments = [
             {"claim_id": "c1", "claim_text": "We support SAML 2.0 single sign-on.", "evidence_ids": ["chunk_1"]}
         ]
@@ -1155,6 +1155,204 @@ class TestPostgresStructuredAnswerPersistence:
         assert updated.claim_semantic_results == before.claim_semantic_results == [
             {"claim_id": "c2", "status": "unsupported", "explanation": "No grounding."}
         ]
+
+    async def test_no_supported_content_composed_answer_is_null(
+        self, repo, db_engine, clean_tables
+    ):
+        """When integrity is NO_SUPPORTED_CONTENT, composed_answer is NULL while
+        draft_answer contains the fail-closed message."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            run = ExtractionRun(
+                workspace_id=WS_A,
+                doc_id="doc1",
+                status="completed",
+                requirement_count=1,
+                errors=[],
+            )
+            session.add(run)
+            await session.flush()
+            req = Requirement(
+                workspace_id=WS_A,
+                run_id=run.id,
+                requirement_key="doc1:p1:1-10",
+                doc_id="doc1",
+                text="The system must support SAML 2.0 single sign-on.",
+                page_number=1,
+                character_start=1,
+                character_end=10,
+                modality="mandatory",
+                category="security",
+                confidence=0.9,
+                extraction_method="rule",
+            )
+            session.add(req)
+            await session.commit()
+            requirement_id = req.id
+
+        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        # NO_SUPPORTED_CONTENT: no claims were supported
+        draft = RequirementDraft(
+            requirement_id=requirement_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="The system must support SAML 2.0 single sign-on.",
+            draft_answer=(
+                "No supported composed content; compliance cannot be determined "
+                "from an empty or incomplete composition."
+            ),
+            composed_answer=None,  # No supported claims -> no composed answer
+            citations=[],
+            evidence_found=False,
+            uncertainty=UncertaintyLevel.NONE,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="no_supported_content",
+        )
+        await repo.complete_draft_run(draft_run.run_id, draft)
+
+        retrieved = await repo.get_draft_run(draft_run.run_id)
+        assert retrieved is not None
+        # composed_answer must be NULL/None, NOT the fail-closed message
+        assert retrieved.composed_answer is None
+        # draft_answer must contain the fail-closed message
+        assert retrieved.draft_answer == (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+        assert retrieved.integrity == "no_supported_content"
+
+    async def test_verification_incomplete_composed_answer_is_null(
+        self, repo, db_engine, clean_tables
+    ):
+        """When integrity is VERIFICATION_INCOMPLETE, composed_answer is NULL while
+        draft_answer contains the fail-closed message."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            run = ExtractionRun(
+                workspace_id=WS_A,
+                doc_id="doc1",
+                status="completed",
+                requirement_count=1,
+                errors=[],
+            )
+            session.add(run)
+            await session.flush()
+            req = Requirement(
+                workspace_id=WS_A,
+                run_id=run.id,
+                requirement_key="doc1:p1:1-10",
+                doc_id="doc1",
+                text="The system must support SAML 2.0 single sign-on.",
+                page_number=1,
+                character_start=1,
+                character_end=10,
+                modality="mandatory",
+                category="security",
+                confidence=0.9,
+                extraction_method="rule",
+            )
+            session.add(req)
+            await session.commit()
+            requirement_id = req.id
+
+        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        # VERIFICATION_INCOMPLETE: missing citation verification
+        draft = RequirementDraft(
+            requirement_id=requirement_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="The system must support SAML 2.0 single sign-on.",
+            draft_answer=(
+                "No supported composed content; compliance cannot be determined "
+                "from an empty or incomplete composition."
+            ),
+            composed_answer=None,  # Verification incomplete -> no composed answer
+            citations=[EvidenceCitation("chunk_1", "SAML 2.0 single sign-on", 0.9)],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="verification_incomplete",
+        )
+        await repo.complete_draft_run(draft_run.run_id, draft)
+
+        retrieved = await repo.get_draft_run(draft_run.run_id)
+        assert retrieved is not None
+        # composed_answer must be NULL/None, NOT the fail-closed message
+        assert retrieved.composed_answer is None
+        # draft_answer must contain the fail-closed message
+        assert retrieved.draft_answer == (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+        assert retrieved.integrity == "verification_incomplete"
+
+    async def test_partial_composition_different_values(
+        self, repo, db_engine, clean_tables
+    ):
+        """When integrity is PARTIALLY_COMPOSED, composed_answer contains only
+        supported claims, draft_answer is the same (both composed_answer)."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            run = ExtractionRun(
+                workspace_id=WS_A,
+                doc_id="doc1",
+                status="completed",
+                requirement_count=1,
+                errors=[],
+            )
+            session.add(run)
+            await session.flush()
+            req = Requirement(
+                workspace_id=WS_A,
+                run_id=run.id,
+                requirement_key="doc1:p1:1-10",
+                doc_id="doc1",
+                text="The system must support SAML 2.0 single sign-on.",
+                page_number=1,
+                character_start=1,
+                character_end=10,
+                modality="mandatory",
+                category="security",
+                confidence=0.9,
+                extraction_method="rule",
+            )
+            session.add(req)
+            await session.commit()
+            requirement_id = req.id
+
+        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        # PARTIALLY_COMPOSED: only claim A is supported, B is excluded
+        draft = RequirementDraft(
+            requirement_id=requirement_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="The system must support SAML 2.0 single sign-on.",
+            draft_answer="We support SAML 2.0 single sign-on.",
+            composed_answer="We support SAML 2.0 single sign-on.",
+            citations=[
+                EvidenceCitation("chunk_1", "SAML 2.0 single sign-on", 0.9),
+                EvidenceCitation("chunk_2", "Some other claim", 0.8),
+            ],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="partially_composed",
+            composed_segments=[
+                {"claim_id": "c1", "claim_text": "We support SAML 2.0 single sign-on.", "evidence_ids": ["chunk_1"]}
+            ],
+            excluded_claims=[{"claim_id": "c2", "reason": "semantic_unsupported"}],
+        )
+        await repo.complete_draft_run(draft_run.run_id, draft)
+
+        retrieved = await repo.get_draft_run(draft_run.run_id)
+        assert retrieved is not None
+        # Both should equal the supported claim only (claim A)
+        assert retrieved.composed_answer == "We support SAML 2.0 single sign-on."
+        assert retrieved.draft_answer == "We support SAML 2.0 single sign-on."
+        assert retrieved.integrity == "partially_composed"
+        # Excluded claim should not appear in composed_segments
+        assert len(retrieved.composed_segments) == 1
+        assert retrieved.composed_segments[0]["claim_text"] == "We support SAML 2.0 single sign-on."
 
 
 class TestPostgresDocumentTrash:

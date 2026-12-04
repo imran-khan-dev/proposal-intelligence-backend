@@ -454,7 +454,7 @@ class PostgresDraftingRepository(DraftingRepository):
                     else None
                 )
                 run.compliance_rationale = draft.compliance_rationale
-                run.composed_answer = draft.draft_answer
+                run.composed_answer = draft.composed_answer
                 run.composed_segments = list(draft.composed_segments or [])
                 run.integrity = draft.integrity
                 run.excluded_claims = list(draft.excluded_claims or [])
@@ -673,7 +673,7 @@ class InMemoryDraftingRepository(DraftingRepository):
                 else None
             )
             record.compliance_rationale = draft.compliance_rationale
-            record.composed_answer = draft.draft_answer
+            record.composed_answer = draft.composed_answer
             record.composed_segments = list(draft.composed_segments or [])
             record.integrity = draft.integrity
             record.excluded_claims = list(draft.excluded_claims or [])

@@ -684,3 +684,199 @@ class TestRfpDocumentIdsRequired:
         )
         assert len(results) == 1
         assert results[0].draft.citation_verifications[0].verified is True
+
+
+class TestInMemoryComposedAnswerPersistence:
+    """InMemoryDraftingRepository tests for composed_answer vs draft_answer distinction."""
+
+    @pytest.mark.asyncio
+    async def test_composed_answer_persists_separately_from_draft_answer(self):
+        """InMemory repo stores composed_answer independently from draft_answer."""
+        from app.modules.drafting.repository import InMemoryDraftingRepository
+        from app.modules.drafting.generation import RequirementDraft, EvidenceCitation, UncertaintyLevel
+
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+        run = await repo.create_draft_run(WS_A, req_id, None)
+
+        # Different values for composed_answer and draft_answer
+        draft = RequirementDraft(
+            requirement_id=req_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="Test requirement.",
+            draft_answer="User-facing answer with fail-closed message.",
+            composed_answer="Verified composed answer from supported claims.",
+            citations=[EvidenceCitation("chunk_1", "verified text", 0.9)],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="fully_composed",
+        )
+        await repo.complete_draft_run(run.run_id, draft)
+
+        stored = await repo.get_draft_run(run.run_id)
+        assert stored is not None
+        # Both fields should retain their distinct values
+        assert stored.draft_answer == "User-facing answer with fail-closed message."
+        assert stored.composed_answer == "Verified composed answer from supported claims."
+
+    @pytest.mark.asyncio
+    async def test_no_supported_content_composed_answer_none(self):
+        """When integrity is NO_SUPPORTED_CONTENT, composed_answer is None."""
+        from app.modules.drafting.repository import InMemoryDraftingRepository
+        from app.modules.drafting.generation import RequirementDraft, EvidenceCitation, UncertaintyLevel
+
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+        run = await repo.create_draft_run(WS_A, req_id, None)
+
+        fail_closed_msg = (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+        draft = RequirementDraft(
+            requirement_id=req_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="Test requirement.",
+            draft_answer=fail_closed_msg,
+            composed_answer=None,  # No supported claims
+            citations=[],
+            evidence_found=False,
+            uncertainty=UncertaintyLevel.NONE,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="no_supported_content",
+        )
+        await repo.complete_draft_run(run.run_id, draft)
+
+        stored = await repo.get_draft_run(run.run_id)
+        assert stored is not None
+        # composed_answer must be None, NOT the fail-closed message
+        assert stored.composed_answer is None
+        assert stored.draft_answer == fail_closed_msg
+        assert stored.integrity == "no_supported_content"
+
+    @pytest.mark.asyncio
+    async def test_verification_incomplete_composed_answer_none(self):
+        """When integrity is VERIFICATION_INCOMPLETE, composed_answer is None."""
+        from app.modules.drafting.repository import InMemoryDraftingRepository
+        from app.modules.drafting.generation import RequirementDraft, EvidenceCitation, UncertaintyLevel
+
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+        run = await repo.create_draft_run(WS_A, req_id, None)
+
+        fail_closed_msg = (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+        draft = RequirementDraft(
+            requirement_id=req_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="Test requirement.",
+            draft_answer=fail_closed_msg,
+            composed_answer=None,  # Verification incomplete
+            citations=[EvidenceCitation("chunk_1", "some text", 0.9)],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="verification_incomplete",
+        )
+        await repo.complete_draft_run(run.run_id, draft)
+
+        stored = await repo.get_draft_run(run.run_id)
+        assert stored is not None
+        # composed_answer must be None, NOT the fail-closed message
+        assert stored.composed_answer is None
+        assert stored.draft_answer == fail_closed_msg
+        assert stored.integrity == "verification_incomplete"
+
+    @pytest.mark.asyncio
+    async def test_partial_composition_both_fields_equal(self):
+        """When partially composed, both fields equal the supported claims only."""
+        from app.modules.drafting.repository import InMemoryDraftingRepository
+        from app.modules.drafting.generation import RequirementDraft, EvidenceCitation, UncertaintyLevel
+
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+        run = await repo.create_draft_run(WS_A, req_id, None)
+
+        composed = "Supported claim A only."
+        draft = RequirementDraft(
+            requirement_id=req_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="Test requirement.",
+            draft_answer=composed,
+            composed_answer=composed,
+            citations=[
+                EvidenceCitation("chunk_1", "Supported claim A only.", 0.9),
+                EvidenceCitation("chunk_2", "Unsupported claim B", 0.8),
+            ],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="partially_composed",
+            composed_segments=[
+                {"claim_id": "c1", "claim_text": "Supported claim A only.", "evidence_ids": ["chunk_1"]}
+            ],
+            excluded_claims=[{"claim_id": "c2", "reason": "semantic_unsupported"}],
+        )
+        await repo.complete_draft_run(run.run_id, draft)
+
+        stored = await repo.get_draft_run(run.run_id)
+        assert stored is not None
+        # Both should equal the composed answer (supported claims only)
+        assert stored.draft_answer == composed
+        assert stored.composed_answer == composed
+        assert stored.integrity == "partially_composed"
+        # Excluded claim should not appear in composed_segments
+        assert len(stored.composed_segments) == 1
+        assert stored.composed_segments[0]["claim_text"] == composed
+
+    @pytest.mark.asyncio
+    async def test_manual_edit_preserves_composed_answer(self):
+        """update_edited_answer preserves composed_answer and other structured fields."""
+        from app.modules.drafting.repository import InMemoryDraftingRepository
+        from app.modules.drafting.generation import RequirementDraft, EvidenceCitation, UncertaintyLevel
+
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+        run = await repo.create_draft_run(WS_A, req_id, None)
+
+        draft = RequirementDraft(
+            requirement_id=req_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="Test requirement.",
+            draft_answer="Original answer.",
+            composed_answer="Original composed answer.",
+            citations=[EvidenceCitation("chunk_1", "Original text", 0.9)],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="fully_composed",
+            composed_segments=[
+                {"claim_id": "c1", "claim_text": "Original answer.", "evidence_ids": ["chunk_1"]}
+            ],
+        )
+        await repo.complete_draft_run(run.run_id, draft)
+
+        # Edit the answer
+        updated = await repo.update_edited_answer(
+            workspace_id=WS_A,
+            run_id=run.run_id,
+            edited_answer="User edited answer.",
+        )
+
+        # edited_answer updated
+        assert updated.edited_answer == "User edited answer."
+        # Original draft_answer preserved
+        assert updated.draft_answer == "Original answer."
+        # composed_answer and all structured fields preserved
+        assert updated.composed_answer == "Original composed answer."
+        assert updated.integrity == "fully_composed"
+        assert len(updated.composed_segments) == 1
+        assert updated.composed_segments[0]["claim_text"] == "Original answer."

@@ -109,6 +109,7 @@ class RequirementDraft:
     compliance_rationale: Optional[str] = None
     # Composed answer metadata (M6.5.3). Populated by the composition step
     # after assessment; empty when composition has not run.
+    composed_answer: Optional[str] = None
     composed_segments: List[dict] = field(default_factory=list)
     integrity: Optional[str] = None
     excluded_claims: List[dict] = field(default_factory=list)

@@ -180,6 +180,9 @@ async def draft_for_requirement(
         }
         for sr in draft.claim_semantic_verifications
     ]
+    # Persist the composed answer from supported claims only (may be None).
+    # This is separate from draft_answer which may contain fail-closed messages.
+    draft.composed_answer = composition.composed_answer
 
     # Fail-closed: when composition has no supported content or verification
     # is incomplete, replace the draft answer with the fail-closed message.
