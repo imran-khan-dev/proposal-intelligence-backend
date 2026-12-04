@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.ai.embeddings import EmbeddingProvider
 from app.core.database import get_async_session_factory
@@ -508,8 +508,14 @@ async def async_permanently_delete_document(
     Temp files created during PDF extraction are cleaned up during ingestion.
     Consequently, no physical file deletion is part of this operation.
 
-    Database deletion is performed within a single async session.  Chunks are
-    removed via the ORM cascade (``cascade="all, delete-orphan"``) and the
+    Database deletion is performed within a single async session.  Before
+    deleting the Document, this function nullifies ``Requirement.document_id``
+    and ``ExtractionRun.document_id`` for all rows referencing the document.
+    This preserves historical requirements, extraction runs, and all dependent
+    drafting records (``DraftGenerationRun``, ``EvidenceRetrievalRun``,
+    ``EvidenceRecord``), including draft answers, citations with verification
+    outcomes, evidence records, and compliance assessments.  Chunks are removed
+    via the ORM cascade (``cascade="all, delete-orphan"``) and the
     database-level ``ondelete="CASCADE"`` foreign key on
     ``document_chunks.document_id``.  If the commit fails, the session is
     rolled back, preventing partial deletion.
@@ -552,7 +558,39 @@ async def async_permanently_delete_document(
         if rfp_result.scalar_one_or_none() is not None:
             return None
 
-        await session.delete(document)
+        doc_db_id = document.id
+        conn = await session.connection()
+
+        # 1. Nullify Requirement.document_id so requirements survive
+        # Document deletion (which would otherwise cascade-delete via
+        # Requirement.document_id ON DELETE CASCADE).
+        await conn.execute(
+            text(
+                "UPDATE requirements SET document_id = NULL "
+                "WHERE document_id = :doc_id"
+            ),
+            {"doc_id": doc_db_id},
+        )
+
+        # 2. Nullify ExtractionRun.document_id so extraction runs survive
+        # Document deletion (which would otherwise cascade-delete via
+        # ExtractionRun.document_id ON DELETE CASCADE, which would then
+        # cascade-delete their Requirements via Requirement.run_id ON DELETE CASCADE).
+        await conn.execute(
+            text(
+                "UPDATE extraction_runs SET document_id = NULL "
+                "WHERE document_id = :doc_id"
+            ),
+            {"doc_id": doc_db_id},
+        )
+
+        # 3. Delete the Document row; chunks are removed via the
+        # established ORM cascade (all, delete-orphan) and DB-level
+        # ON DELETE CASCADE on document_chunks.document_id.
+        await conn.execute(
+            Document.__table__.delete().where(Document.id == doc_db_id)
+        )
+
         await session.commit()
 
         # Invalidate BM25 cache for this workspace/source_type

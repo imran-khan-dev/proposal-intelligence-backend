@@ -27,6 +27,7 @@ from app.modules.drafting.schema import (
     EvidencePassageResponse,
     RequirementDraftResponse,
     SingleDraftResponse,
+    SourceDocumentStatus,
     StartDraftingRequest,
     StartDraftingResponse,
 )
@@ -49,6 +50,90 @@ from app.models.document import Document
 logger = logging.getLogger(__name__)
 
 
+async def _enrich_citation_verifications_with_source_status(
+    citations: list,
+    workspace_id: uuid.UUID,
+) -> list:
+    """Enrich citation verification responses with current source document status.
+
+    Collects unique source_doc_id values from citations, performs a single batch
+    query on Document table scoped to the workspace, and maps each citation to
+    its source's current lifecycle_status.
+
+    Source availability is resolved using the workspace-scoped stable
+    ``Document.doc_id`` (not the Document UUID). Known limitation: if a document
+    is permanently deleted and another document is later ingested with the same
+    workspace and ``doc_id``, historical citations may resolve to the replacement
+    document's current status. This does not mean the original source has been
+    restored.
+
+    Args:
+        citations: List of citation dicts from stored draft runs (must have 'source_doc_id' key).
+        workspace_id: UUID of the workspace to scope the Document lookup.
+
+    Returns:
+        List of CitationVerificationResponse with source_document_status populated.
+    """
+    if not citations:
+        return []
+
+    # Collect unique, non-empty source_doc_id values
+    source_doc_ids = {
+        c.get("source_doc_id")
+        for c in citations
+        if isinstance(c, dict) and c.get("source_doc_id")
+    }
+
+    # Map lifecycle_status to response enum values
+    status_map = {
+        "active": SourceDocumentStatus.ACTIVE,
+        "trashed": SourceDocumentStatus.TRASHED,
+        "permanently_deleted": SourceDocumentStatus.PERMANENTLY_DELETED,
+    }
+
+    # Build doc_status_map from batch query if we have source_doc_ids to look up
+    doc_status_map = {}
+    if source_doc_ids:
+        # Single batch query for Document.lifecycle_status by stable doc_id
+        factory = get_async_session_factory()
+        async with factory() as session:
+            stmt = select(Document.doc_id, Document.lifecycle_status).where(
+                Document.workspace_id == workspace_id,
+                Document.doc_id.in_(source_doc_ids),
+            )
+            result = await session.execute(stmt)
+            doc_status_map = {row.doc_id: row.lifecycle_status for row in result}
+
+    # Build enriched responses
+    enriched = []
+    for c in citations:
+        if not isinstance(c, dict) or c.get("verified") is None:
+            continue
+        source_doc_id = c.get("source_doc_id")
+        if source_doc_id:
+            current_status = doc_status_map.get(source_doc_id)
+            if current_status:
+                source_document_status = status_map.get(current_status, SourceDocumentStatus.UNKNOWN)
+            else:
+                # Citation has source_doc_id but no matching Document row → permanently deleted
+                source_document_status = SourceDocumentStatus.PERMANENTLY_DELETED
+        else:
+            source_document_status = SourceDocumentStatus.UNKNOWN
+
+        enriched.append(
+            CitationVerificationResponse(
+                evidence_id=c.get("evidence_id", ""),
+                excerpt=c.get("excerpt", ""),
+                verified=bool(c.get("verified")),
+                reason=c.get("reason", ""),
+                source_doc_id=source_doc_id,
+                workspace_id=c.get("workspace_id"),
+                source_document_status=source_document_status,
+            )
+        )
+    return enriched
+
+
 def _resolve_workspace_id(workspace_id: Optional[str] = None) -> uuid.UUID:
     """Return the server-resolved workspace; never trust client input."""
     if workspace_id:
@@ -69,13 +154,15 @@ def _scoped_store(workspace_id: uuid.UUID):
     return store
 
 
-def _citation_verifications_from_stored(citations: list) -> List[CitationVerificationResponse]:
+def _citation_verifications_from_stored(citations: list) -> list:
     """Build verification responses from persisted citation dicts (M3.3).
 
     Citations stored before verification ran (no ``verified`` key) yield an
     empty list so legacy drafts remain readable.
     """
-    results: List[CitationVerificationResponse] = []
+    # This is kept for backward compatibility but no longer used directly
+    # in controller response paths. Use _enrich_citation_verifications_with_source_status instead.
+    results: list = []
     for c in citations or []:
         if not isinstance(c, dict) or c.get("verified") is None:
             continue
@@ -87,6 +174,7 @@ def _citation_verifications_from_stored(citations: list) -> List[CitationVerific
                 reason=c.get("reason", ""),
                 source_doc_id=c.get("source_doc_id"),
                 workspace_id=c.get("workspace_id"),
+                source_document_status=None,
             )
         )
     return results
@@ -441,8 +529,8 @@ async def list_drafts_controller(
                         evidence_found=draft_run.evidence_found,
                         uncertainty=draft_run.uncertainty,
                         uncertainty_notes=draft_run.uncertainty_notes,
-                        citation_verifications=_citation_verifications_from_stored(
-                            draft_run.citations
+                        citation_verifications=await _enrich_citation_verifications_with_source_status(
+                            draft_run.citations, ws_uuid
                         ),
                         compliance_status=draft_run.compliance_status or "needs_review",
                         compliance_rationale=draft_run.compliance_rationale
@@ -543,8 +631,8 @@ async def get_draft_controller(
             evidence_found=draft_run.evidence_found,
             uncertainty=draft_run.uncertainty,
             uncertainty_notes=draft_run.uncertainty_notes,
-            citation_verifications=_citation_verifications_from_stored(
-                draft_run.citations
+            citation_verifications=await _enrich_citation_verifications_with_source_status(
+                draft_run.citations, ws_uuid
             ),
             compliance_status=draft_run.compliance_status or "needs_review",
             compliance_rationale=draft_run.compliance_rationale

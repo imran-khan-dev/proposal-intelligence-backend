@@ -3,8 +3,27 @@
 from typing import List, Optional
 from uuid import UUID
 from datetime import datetime
+from enum import Enum
 
 from pydantic import BaseModel, Field
+
+
+class SourceDocumentStatus(str, Enum):
+    """Current availability status of a source document.
+
+    This is resolved at response time by looking up the workspace-scoped
+    stable ``Document.doc_id`` (not the Document UUID).
+
+    Known limitation: if a document is permanently deleted and another document
+    is later ingested with the same workspace and ``doc_id``, historical
+    citations may resolve to the replacement document's current status.
+    This does not mean the original source has been restored.
+    """
+
+    ACTIVE = "active"
+    TRASHED = "trashed"
+    PERMANENTLY_DELETED = "permanently_deleted"
+    UNKNOWN = "unknown"
 
 
 class EvidencePassageResponse(BaseModel):
@@ -40,6 +59,17 @@ class CitationVerificationResponse(BaseModel):
     reason: str = Field(..., description="Concise verification reason")
     source_doc_id: Optional[str] = Field(None, description="Matched source document ID")
     workspace_id: Optional[str] = Field(None, description="Workspace recorded on the source passage")
+    source_document_status: Optional[SourceDocumentStatus] = Field(
+        None,
+        description=(
+            "Current availability of the source document. "
+            "Resolved via workspace-scoped stable Document.doc_id. "
+            "Known limitation: if a document is permanently deleted and another "
+            "is later ingested with the same workspace and doc_id, historical "
+            "citations may resolve to the replacement document's status. "
+            "This does not mean the original source has been restored."
+        ),
+    )
 
 
 class RequirementDraftResponse(BaseModel):

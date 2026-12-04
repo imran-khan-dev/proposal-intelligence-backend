@@ -549,6 +549,22 @@ async def async_permanently_delete_rfp(
     4. Delete the backing ``Document`` row; associated chunks are removed via
        the established ORM cascade and DB-level ``ON DELETE CASCADE``.
 
+    Drafting records linked to the surviving requirements are preserved:
+
+    - ``EvidenceRetrievalRun`` rows (``requirement_id`` FK cascades on delete,
+      but requirements survive permanent deletion, so these runs remain).
+    - ``EvidenceRecord`` rows (child of ``EvidenceRetrievalRun`` via
+      ``delete-orphan`` cascade; preserved as long as their run survives).
+    - ``DraftGenerationRun`` rows (``requirement_id`` FK cascades on delete,
+      but requirements survive permanent deletion, so these runs remain,
+      including their ``draft_answer``, ``citations`` with verification
+      outcomes, and ``compliance_status``/``compliance_rationale``).
+
+    Historical drafting content — draft answers, citations, citation
+    verification results, evidence records, and compliance assessments — is
+    therefore retained across RFP permanent deletion because the requirement
+    rows they reference are preserved rather than deleted.
+
     The RFP's backing Document is subordinate and must not survive permanent
     deletion.  This method does not call the company-Document permanent-delete
     service, which has different eligibility rules.
