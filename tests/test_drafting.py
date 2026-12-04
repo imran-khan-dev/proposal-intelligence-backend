@@ -26,6 +26,12 @@ from app.modules.drafting.generation import (
     UncertaintyLevel,
     generate_draft_for_requirement,
 )
+from app.modules.drafting.semantic_verification import (
+    Claim,
+    SemanticSupportStatus,
+    SemanticVerificationExecutionStatus,
+)
+
 from app.modules.drafting.assessment import ComplianceStatus
 from app.modules.drafting.retrieval import (
     EvidencePassage,
@@ -94,6 +100,37 @@ class FakeProvider(AIProvider):
     def chat_with_tools(self, messages: list, tools: list):
         raise NotImplementedError
 
+
+        self._semantic_call_count = 0
+        self._assessment_response = assessment_response
+
+    def generate_structured(self, system_prompt: str, user_text: str, response_model: type):
+        self.calls += 1
+        from app.modules.drafting.generation import DraftResponseModel
+        from app.modules.drafting.semantic_verification import SemanticVerificationModel
+        from app.modules.drafting.assessment import ComplianceAssessmentModel
+        
+        if response_model is SemanticVerificationModel:
+            self._semantic_call_count += 1
+            if self._semantic_call_count <= len(self._semantic_responses):
+                return SemanticVerificationModel(**self._semantic_responses[self._semantic_call_count - 1])
+            # Default fallback
+            return SemanticVerificationModel(status="uncertain", explanation="No response configured")
+        
+        if response_model is ComplianceAssessmentModel:
+            if self._assessment_response:
+                return ComplianceAssessmentModel(**self._assessment_response)
+            # Default fallback
+            return ComplianceAssessmentModel(status="needs_review", rationale="No assessment response configured")
+        
+        return DraftResponseModel(**self._response)
+
+
+def _make_vector_store_with_docs() -> InMemoryVectorStore:
+    """Create an in-memory vector store with some test documents."""
+
+def _make_vector_store_with_docs() -> InMemoryVectorStore:
+    """Create an in-memory vector store with some test documents."""
 
 def _make_vector_store_with_docs() -> InMemoryVectorStore:
     """Create an in-memory vector store with some test documents."""
@@ -4753,3 +4790,1380 @@ class TestDraftingController:
 
         # CancelledError should propagate, not finalization error
         # Finalization failure should be logged
+
+# --- Semantic Verification Tests (M6.4.2.3) ---
+
+    async def test_evidence_run_lifecycle(self):
+        """Evidence run can be created, completed, and retrieved."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+
+        # Create
+        run = await repo.create_evidence_run(ws, req_id, "test query")
+        assert run.status == "running"
+        assert run.query_text == "test query"
+
+        # Complete with passages
+        passages = [
+            EvidencePassage(
+                text="Evidence text",
+                score=0.8,
+                rank=1,
+                source_doc_id="doc_1",
+                source_filename="test.pdf",
+                chunk_id="chunk_1",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=12,
+                section_path="1",
+                metadata={},
+            )
+        ]
+        await repo.complete_evidence_run(run.run_id, len(passages), passages)
+
+        # Retrieve
+        completed = await repo.get_evidence_run(run.run_id)
+        assert completed.status == "completed"
+        assert completed.evidence_count == 1
+
+        # List evidence
+        evidence = await repo.list_evidence_for_run(run.run_id)
+        assert len(evidence) == 1
+        assert evidence[0].text == "Evidence text"
+        assert evidence[0].score == 0.8
+
+    @pytest.mark.asyncio
+    async def test_draft_run_lifecycle(self):
+        """Draft run can be created, completed, and retrieved."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+        evidence_run_id = uuid.uuid4()
+
+        # Create
+        run = await repo.create_draft_run(ws, req_id, evidence_run_id)
+        assert run.status == "running"
+
+        # Complete with draft
+        draft = RequirementDraft(
+            requirement_id=req_id,
+            requirement_key="req_1",
+            requirement_text="Test requirement",
+            draft_answer="Test answer",
+            citations=[EvidenceCitation("chunk_1", "Evidence text", 0.8)],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+        )
+        await repo.complete_draft_run(run.run_id, draft)
+
+        # Retrieve
+        completed = await repo.get_draft_run(run.run_id)
+        assert completed.status == "completed"
+        assert completed.draft_answer == "Test answer"
+        assert completed.evidence_found is True
+        assert completed.uncertainty == "supported"
+
+    @pytest.mark.asyncio
+    async def test_latest_runs_per_requirement(self):
+        """Can get latest runs for a specific requirement."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+
+        # Create two evidence runs
+        run1 = await repo.create_evidence_run(ws, req_id, "query 1")
+        await repo.complete_evidence_run(run1.run_id, 0, [])
+        run2 = await repo.create_evidence_run(ws, req_id, "query 2")
+        await repo.complete_evidence_run(run2.run_id, 0, [])
+
+        latest = await repo.get_latest_evidence_run(ws, req_id)
+        assert latest.run_id == run2.run_id
+
+        # Same for draft runs
+        draft_run1 = await repo.create_draft_run(ws, req_id, None)
+        await repo.complete_draft_run(draft_run1.run_id, RequirementDraft(
+            requirement_id=req_id, requirement_key="k", requirement_text="t",
+            draft_answer="a1", citations=[], evidence_found=False,
+            uncertainty=UncertaintyLevel.NONE, uncertainty_notes=[], evidence_passages=[]
+        ))
+        draft_run2 = await repo.create_draft_run(ws, req_id, None)
+        await repo.complete_draft_run(draft_run2.run_id, RequirementDraft(
+            requirement_id=req_id, requirement_key="k", requirement_text="t",
+            draft_answer="a2", citations=[], evidence_found=False,
+            uncertainty=UncertaintyLevel.NONE, uncertainty_notes=[], evidence_passages=[]
+        ))
+
+        latest_draft = await repo.get_latest_draft_run(ws, req_id)
+        assert latest_draft.run_id == draft_run2.run_id
+
+    @pytest.mark.asyncio
+    async def test_workspace_isolation(self):
+        """Runs are isolated by workspace."""
+        repo = InMemoryDraftingRepository()
+        ws_a = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
+        ws_b = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
+        req_id = uuid.uuid4()
+
+        await repo.create_evidence_run(ws_a, req_id, "query a")
+        await repo.create_evidence_run(ws_b, req_id, "query b")
+
+        runs_a = await repo.get_latest_evidence_run(ws_a, req_id)
+        runs_b = await repo.get_latest_evidence_run(ws_b, req_id)
+
+        assert runs_a.query_text == "query a"
+        assert runs_b.query_text == "query b"
+
+
+# --- Service Integration Tests ---
+
+class TestDraftingService:
+    """Tests for the drafting service orchestrating retrieval + generation."""
+
+    @pytest.mark.asyncio
+    async def test_draft_for_requirement_end_to_end(self):
+        """Full flow: retrieve evidence then generate draft."""
+        store = _make_vector_store_with_docs()
+        embedder = FakeEmbedder()
+        provider = FakeProvider()
+        req = _make_requirement()
+
+        result = await draft_for_requirement(
+            requirement=req,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=store,
+            provider=provider,
+            top_k=3,
+            rfp_document_ids=set(),
+        )
+
+        assert isinstance(result, DraftingResult)
+        assert result.requirement.requirement_key == req.requirement_key
+        assert result.draft.draft_answer is not None
+        assert result.draft.evidence_found is True
+        assert result.evidence_count > 0
+        assert result.retrieval_query != ""
+
+    @pytest.mark.asyncio
+    async def test_draft_for_requirement_no_evidence(self):
+        """Flow works when no evidence is found."""
+        store = InMemoryVectorStore()  # Empty
+        embedder = FakeEmbedder()
+        provider = FakeProvider()
+        req = _make_requirement()
+
+        result = await draft_for_requirement(
+            requirement=req,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=store,
+            provider=provider,
+            top_k=3,
+            rfp_document_ids=set(),
+        )
+
+        assert result.draft.evidence_found is False
+        assert result.draft.draft_answer == "No supporting evidence found in company knowledge base."
+        assert result.evidence_count == 0
+
+    @pytest.mark.asyncio
+    async def test_draft_for_all_requirements(self):
+        """Can process multiple requirements at once."""
+        from app.modules.drafting.service import draft_for_all_requirements
+
+        store = _make_vector_store_with_docs()
+        embedder = FakeEmbedder()
+        provider = FakeProvider()
+        req1 = _make_requirement()
+        req2 = RequirementRecord(
+            requirement_key="doc1:p1:200-250",
+            doc_id="doc1",
+            text="The system shall provide role-based access control.",
+            section_title="Auth",
+            section_path="2.2",
+            page_number=1,
+            character_start=200,
+            character_end=250,
+            modality="mandatory",
+            category="security",
+            cross_references=[],
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="rule",
+        )
+
+        results = await draft_for_all_requirements(
+            requirements=[req1, req2],
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=store,
+            provider=provider,
+            top_k=3,
+            rfp_document_ids=set(),
+        )
+
+        assert len(results) == 2
+
+    @pytest.mark.asyncio
+    async def test_draft_for_requirement_retrieval_exception_propagates(self):
+        """Retrieval exception propagates through service and creates failed draft."""
+        from app.modules.drafting.service import draft_for_requirement
+        from app.modules.drafting.retrieval import retrieve_evidence_for_requirement
+        from unittest.mock import patch
+        
+        store = _make_vector_store_with_docs()
+        embedder = FakeEmbedder()
+        provider = FakeProvider()
+        req = _make_requirement()
+        
+        # Mock retrieval to raise an exception
+        with patch('app.modules.drafting.service.retrieve_evidence_for_requirement') as mock_retrieve:
+            mock_retrieve.side_effect = RuntimeError("Vector store connection failed")
+            
+            # Exception should propagate (not caught at service level for this error)
+            with pytest.raises(RuntimeError, match="Vector store connection failed"):
+                await draft_for_requirement(
+                    requirement=req,
+                    workspace_id=WS_UUID,
+                    embedder=embedder,
+                    store=store,
+                    provider=provider,
+                    top_k=3,
+                    rfp_document_ids=set(),
+                )
+
+    @pytest.mark.asyncio
+    async def test_draft_for_all_requirements_partial_failure(self):
+        """draft_for_all_requirements catches per-requirement exceptions."""
+        from app.modules.drafting.service import draft_for_all_requirements
+        from unittest.mock import patch
+        
+        store = _make_vector_store_with_docs()
+        embedder = FakeEmbedder()
+        provider = FakeProvider()
+        req1 = _make_requirement()
+        req2 = RequirementRecord(
+            requirement_key="doc1:p1:200-250",
+            doc_id="doc1",
+            text="The system shall provide role-based access control.",
+            section_title="Auth",
+            section_path="2.2",
+            page_number=1,
+            character_start=200,
+            character_end=250,
+            modality="mandatory",
+            category="security",
+            cross_references=[],
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="rule",
+        )
+        
+        # Mock retrieval to fail for req1 only
+        with patch('app.modules.drafting.service.retrieve_evidence_for_requirement') as mock_retrieve:
+            def side_effect(requirement_text, *args, **kwargs):
+                if requirement_text == req1.text:
+                    raise RuntimeError("Vector store connection failed")
+                # For req2, return empty list (no evidence)
+                from app.modules.drafting.retrieval import EvidencePassage
+                return []
+            
+            mock_retrieve.side_effect = side_effect
+            
+            results = await draft_for_all_requirements(
+                requirements=[req1, req2],
+                workspace_id=WS_UUID,
+                embedder=embedder,
+                store=store,
+                provider=provider,
+                top_k=3,
+                rfp_document_ids=set(),
+            )
+            
+            assert len(results) == 2
+            # req1 should have failed draft
+            r1 = next(r for r in results if r.requirement.requirement_key == req1.requirement_key)
+            assert r1.draft.draft_answer is None
+            assert "Drafting error" in r1.draft.uncertainty_notes[0]
+            # req2 should have evidence-gap draft
+            r2 = next(r for r in results if r.requirement.requirement_key == req2.requirement_key)
+            assert r2.draft.draft_answer == "No supporting evidence found in company knowledge base."
+
+    @pytest.mark.asyncio
+    async def test_retrieval_exception_not_misleading_success(self):
+        """Retrieval exception cannot produce a misleading successful draft."""
+        from app.modules.drafting.service import draft_for_requirement
+        from unittest.mock import patch
+        
+        store = _make_vector_store_with_docs()
+        embedder = FakeEmbedder()
+        provider = FakeProvider()
+        req = _make_requirement()
+        
+        with patch('app.modules.drafting.service.retrieve_evidence_for_requirement') as mock_retrieve:
+            mock_retrieve.side_effect = RuntimeError("Vector store connection failed")
+            
+            with pytest.raises(RuntimeError):
+                await draft_for_requirement(
+                    requirement=req,
+                    workspace_id=WS_UUID,
+                    embedder=embedder,
+                    store=store,
+                    provider=provider,
+                    top_k=3,
+                    rfp_document_ids=set(),
+                )
+            
+            # If we were to catch the exception (as draft_for_all_requirements does),
+            # the resulting draft would NOT be a misleading success
+            from app.modules.drafting.generation import RequirementDraft, UncertaintyLevel
+            failed_draft = RequirementDraft(
+                requirement_id=uuid.uuid4(),
+                requirement_key=req.requirement_key,
+                requirement_text=req.text,
+                draft_answer=None,
+                citations=[],
+                evidence_found=False,
+                uncertainty=UncertaintyLevel.NONE,
+                uncertainty_notes=["Drafting error: RuntimeError: Vector store connection failed"],
+                evidence_passages=[],
+            )
+            # Failed draft has no answer, no citations, evidence_found=False
+            assert failed_draft.draft_answer is None
+            assert failed_draft.citations == []
+            assert failed_draft.evidence_found is False
+
+
+# --- RFP Source Passages Not Mistaken for Company Evidence ---
+
+class TestSourceSeparation:
+    """Tests ensuring RFP source passages are never used as company evidence."""
+
+    def test_retrieval_only_searches_company_knowledge(self):
+        """Retrieval only searches the vector store (company knowledge), not RFP source."""
+        # The vector store only contains company knowledge documents
+        # RFP documents are never added to this store
+        store = _make_vector_store_with_docs()
+        embedder = FakeEmbedder()
+        req = _make_requirement()
+
+        passages = retrieve_evidence_for_requirement(
+            requirement_text=req.text,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=store,
+            top_k=5,
+        )
+
+        # All results should be from company knowledge (the test docs)
+        for p in passages:
+            assert p.source_doc_id in {"doc_1", "doc_2", "doc_3"}
+            # None should be the RFP document
+            assert p.source_doc_id != "doc1"  # RFP doc_id
+
+    def test_requirement_source_kept_separate(self):
+        """Requirement's own source reference is not used as evidence."""
+        # The requirement has its own source (page_number, character offsets)
+        # These should never appear in evidence passages
+        store = _make_vector_store_with_docs()
+        embedder = FakeEmbedder()
+        req = _make_requirement()
+
+        passages = retrieve_evidence_for_requirement(
+            requirement_text=req.text,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=store,
+            top_k=5,
+        )
+
+        for p in passages:
+            # Evidence should have its own source references
+            assert p.source_doc_id != req.doc_id
+            assert p.page_number != req.page_number or p.character_start != req.character_start
+
+
+# --- M3.2: Company-Knowledge-Only Retrieval Filter ---
+
+class _ControlledEmbedder(EmbeddingProvider):
+    """Embedder returning preset vectors keyed by exact text (dimension 4)."""
+
+    dimension = 4
+
+    def __init__(self, mapping: dict):
+        self._mapping = mapping
+
+    def embed(self, texts: List[str]) -> List[List[float]]:
+        return [self._mapping.get(t, [0.0, 0.0, 0.0, 1.0]) for t in texts]
+
+
+def _make_mixed_store() -> InMemoryVectorStore:
+    """Store with an RFP doc and a company-knowledge doc in the same workspace.
+
+    The RFP chunk's embedding is the strongest semantic match for the query
+    vector, so without a source-type filter it would rank first.
+    """
+    store = InMemoryVectorStore()
+    records = [
+        VectorRecord(
+            id="rfp_chunk",
+            text="The system must support SAML 2.0 single sign-on.",
+            embedding=[0.9, 0.1, 0.0, 0.0],
+            metadata={
+                "doc_id": "rfp_doc",
+                "chunk_index": 0,
+                "source_filename": "rfp.pdf",
+                "workspace_id": "test_ws",
+                "source_type": "rfp",
+            },
+        ),
+        VectorRecord(
+            id="comp_chunk",
+            text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
+            embedding=[0.0, 1.0, 0.0, 0.0],
+            metadata={
+                "doc_id": "comp_doc",
+                "chunk_index": 0,
+                "source_filename": "company.pdf",
+                "workspace_id": "test_ws",
+                "source_type": "company_knowledge",
+            },
+        ),
+    ]
+    store.add(records)
+    return store
+
+
+_QUERY_TEXT = "The system must support SAML 2.0 single sign-on."
+_QUERY_EMBEDDING = [1.0, 0.0, 0.0, 0.0]
+
+
+class TestSourceTypeFilter:
+    """Drafting retrieval must search only company knowledge documents."""
+
+    def test_rfp_is_strongest_match_but_never_returned(self):
+        """Even when the RFP passage is the strongest match, it is excluded."""
+        store = _make_mixed_store()
+
+        # Sanity: without a filter the RFP chunk ranks first (strongest match).
+        unfiltered = store.search(_QUERY_EMBEDDING, k=5)
+        assert unfiltered[0].record.id == "rfp_chunk"
+
+        embedder = _ControlledEmbedder({_QUERY_TEXT: _QUERY_EMBEDDING})
+        passages = retrieve_evidence_for_requirement(
+            requirement_text=_QUERY_TEXT,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=store,
+            top_k=5,
+        )
+
+        # Only the company-knowledge passage is returned.
+        assert len(passages) == 1
+        assert passages[0].chunk_id == "comp_chunk"
+        assert passages[0].source_doc_id == "comp_doc"
+        assert all(p.source_doc_id != "rfp_doc" for p in passages)
+        assert all(p.metadata.get("source_type") == "company_knowledge" for p in passages)
+
+    def test_company_only_store_unaffected(self):
+        """A store with only company knowledge still returns results."""
+        store = _make_vector_store_with_docs()
+        embedder = FakeEmbedder()
+        req = _make_requirement()
+
+        passages = retrieve_evidence_for_requirement(
+            requirement_text=req.text,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=store,
+            top_k=5,
+        )
+        assert len(passages) > 0
+        assert all(p.metadata.get("source_type") == "company_knowledge" for p in passages)
+
+    def test_source_type_filter_preserves_workspace_isolation(self):
+        """The source-type filter does not weaken workspace isolation.
+
+        Two workspaces each have their own store; searching workspace A with
+        the company-knowledge filter returns only A's company passage and
+        never B's, while still excluding A's own RFP passage.
+        """
+        store_a = InMemoryVectorStore()
+        store_a.add([
+            VectorRecord(
+                id="a_rfp",
+                text="The system must support SAML 2.0 single sign-on.",
+                embedding=[0.9, 0.1, 0.0, 0.0],
+                metadata={"doc_id": "a_rfp_doc", "chunk_index": 0,
+                          "workspace_id": "ws_a", "source_type": "rfp"},
+            ),
+            VectorRecord(
+                id="a_comp",
+                text="Workspace A company knowledge about SAML.",
+                embedding=[0.0, 1.0, 0.0, 0.0],
+                metadata={"doc_id": "a_comp_doc", "chunk_index": 0,
+                          "workspace_id": "ws_a", "source_type": "company_knowledge"},
+            ),
+        ])
+        store_b = InMemoryVectorStore()
+        store_b.add([
+            VectorRecord(
+                id="b_comp",
+                text="Workspace B company knowledge about SAML.",
+                embedding=[0.0, 1.0, 0.0, 0.0],
+                metadata={"doc_id": "b_comp_doc", "chunk_index": 0,
+                          "workspace_id": "ws_b", "source_type": "company_knowledge"},
+            ),
+        ])
+
+        embedder = _ControlledEmbedder({_QUERY_TEXT: _QUERY_EMBEDDING})
+
+        passages_a = retrieve_evidence_for_requirement(
+            requirement_text=_QUERY_TEXT,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=store_a,
+            top_k=5,
+        )
+        assert [p.chunk_id for p in passages_a] == ["a_comp"]
+        assert all(p.metadata.get("workspace_id") == "ws_a" for p in passages_a)
+        assert all(p.source_doc_id != "a_rfp_doc" for p in passages_a)
+
+        passages_b = retrieve_evidence_for_requirement(
+            requirement_text=_QUERY_TEXT,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=store_b,
+            top_k=5,
+        )
+        assert [p.chunk_id for p in passages_b] == ["b_comp"]
+        assert all(p.metadata.get("workspace_id") == "ws_b" for p in passages_b)
+
+
+# --- M3.2: Draft Provenance (grounded citations) ---
+
+class TestCitationProvenance:
+    """Generated citations must reference only retrieved evidence."""
+
+    def _passage(self, text="Our platform supports SAML 2.0 SSO.", score=0.9):
+        return EvidencePassage(
+            text=text,
+            score=score,
+            rank=1,
+            source_doc_id="doc_1",
+            source_filename="platform.pdf",
+            chunk_id="chunk_1",
+            chunk_index=0,
+            page_number=1,
+            character_start=0,
+            character_end=len(text),
+            section_path="2.1",
+            metadata={},
+        )
+
+    def test_fabricated_evidence_id_dropped(self):
+        """A citation referencing an unknown evidence_id is discarded."""
+        provider = FakeProvider({
+            "draft_answer": "We have SAML 2.0 SSO.",
+            "citations": [
+                {"evidence_id": "chunk_999", "excerpt": "SAML 2.0 SSO", "score": 0.9}
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": [],
+        })
+
+        draft = generate_draft_for_requirement(
+            requirement_text="The system must support SAML 2.0 SSO.",
+            requirement_key="req_fab_id",
+            requirement_id=uuid.uuid4(),
+            passages=[self._passage()],
+            provider=provider,
+        )
+
+        assert draft.citations == []
+        assert draft.evidence_found is False
+        assert draft.draft_answer == "No supporting evidence found in company knowledge base."
+
+    def test_fabricated_quotation_dropped(self):
+        """A citation whose excerpt is not in the passage is discarded."""
+        provider = FakeProvider({
+            "draft_answer": "We are ISO 9001 certified.",
+            "citations": [
+                {"evidence_id": "chunk_1",
+                 "excerpt": "We are ISO 9001 certified", "score": 0.9}
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": [],
+        })
+
+        draft = generate_draft_for_requirement(
+            requirement_text="The system must support SAML 2.0 SSO.",
+            requirement_key="req_fab_quote",
+            requirement_id=uuid.uuid4(),
+            passages=[self._passage()],
+            provider=provider,
+        )
+
+        assert draft.citations == []
+        assert draft.evidence_found is False
+
+    def test_valid_citation_kept_with_passage_score(self):
+        """A grounded citation is kept and takes the passage's score."""
+        provider = FakeProvider({
+            "draft_answer": "We support SAML 2.0 SSO.",
+            "citations": [
+                {"evidence_id": "chunk_1", "excerpt": "SAML 2.0 SSO", "score": 0.99}
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": [],
+        })
+
+        draft = generate_draft_for_requirement(
+            requirement_text="The system must support SAML 2.0 SSO.",
+            requirement_key="req_valid",
+            requirement_id=uuid.uuid4(),
+            passages=[self._passage(score=0.9)],
+            provider=provider,
+        )
+
+        assert len(draft.citations) == 1
+        assert draft.citations[0].evidence_id == "chunk_1"
+        assert draft.citations[0].excerpt == "SAML 2.0 SSO"
+        # Score comes from the retrieved passage, not the model.
+        assert draft.citations[0].score == 0.9
+        assert draft.evidence_found is True
+
+
+
+# --- Manual answer editing (Milestone 1) ---
+
+
+class TestEditAnswerRepository:
+    """Tests for manually editing an AI-generated answer (PUT .../answer).
+
+    The AI-generated draft_answer is preserved; the user's edit is stored
+    separately in `edited_answer` and workspace isolation is enforced.
+    """
+
+    @pytest.mark.asyncio
+    async def test_update_edited_answer_preserves_ai_original(self):
+        """Editing an answer stores the edit separately; draft_answer is unchanged."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+        evidence_run_id = uuid.uuid4()
+
+        draft_run = await repo.create_draft_run(ws, req_id, evidence_run_id)
+        draft = RequirementDraft(
+            requirement_id=req_id,
+            requirement_key="req_1",
+            requirement_text="The system must support SAML 2.0 SSO.",
+            draft_answer="AI generated answer",
+            citations=[EvidenceCitation("chunk_1", "Evidence text", 0.8)],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+        )
+        await repo.complete_draft_run(draft_run.run_id, draft)
+
+        updated = await repo.update_edited_answer(
+            workspace_id=ws,
+            run_id=draft_run.run_id,
+            edited_answer="User edited answer",
+        )
+
+        assert updated.edited_answer == "User edited answer"
+        # AI original is never overwritten by a manual edit
+        assert updated.draft_answer == "AI generated answer"
+
+    @pytest.mark.asyncio
+    async def test_update_edited_answer_workspace_isolation(self):
+        """Updating an answer from a different workspace must fail."""
+        repo = InMemoryDraftingRepository()
+        ws_a = WS_UUID
+        ws_b = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
+        req_id = uuid.uuid4()
+
+        draft_run = await repo.create_draft_run(ws_a, req_id, None)
+
+        with pytest.raises(ValueError, match="does not belong to workspace"):
+            await repo.update_edited_answer(
+                workspace_id=ws_b,
+                run_id=draft_run.run_id,
+                edited_answer="Cross-workspace edit",
+            )
+
+    @pytest.mark.asyncio
+    async def test_update_edited_answer_unknown_run(self):
+        """Updating an unknown draft run raises ValueError."""
+        repo = InMemoryDraftingRepository()
+        with pytest.raises(ValueError, match="not found"):
+            await repo.update_edited_answer(
+                workspace_id=WS_UUID,
+                run_id=uuid.uuid4(),
+                edited_answer="Some answer",
+            )
+
+    @pytest.mark.asyncio
+    async def test_new_draft_run_has_no_edited_answer(self):
+        """New draft runs start with edited_answer=None (no review fields)."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+
+        draft_run = await repo.create_draft_run(ws, req_id, None)
+        assert draft_run.edited_answer is None
+
+
+# --- EvaluationRun Integration Tests ---
+
+
+class TestEvaluationRunIntegration:
+    """Tests for EvaluationRun integration with drafting workflow."""
+
+    @pytest.mark.asyncio
+    async def test_create_evidence_run_with_evaluation_run_id(self):
+        """Evidence run can be created with optional evaluation_run_id."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+        eval_run_id = uuid.uuid4()
+
+        run = await repo.create_evidence_run(ws, req_id, "test query", evaluation_run_id=eval_run_id)
+        assert run.evaluation_run_id == eval_run_id
+
+    @pytest.mark.asyncio
+    async def test_create_draft_run_with_evaluation_run_id(self):
+        """Draft run can be created with optional evaluation_run_id."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+        eval_run_id = uuid.uuid4()
+
+        run = await repo.create_draft_run(ws, req_id, None, evaluation_run_id=eval_run_id)
+        assert run.evaluation_run_id == eval_run_id
+
+    @pytest.mark.asyncio
+    async def test_evidence_run_without_evaluation_run_id(self):
+        """Evidence run works without evaluation_run_id (legacy path)."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+
+        run = await repo.create_evidence_run(ws, req_id, "test query")
+        assert run.evaluation_run_id is None
+
+    @pytest.mark.asyncio
+    async def test_draft_run_without_evaluation_run_id(self):
+        """Draft run works without evaluation_run_id (legacy path)."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+
+        run = await repo.create_draft_run(ws, req_id, None)
+        assert run.evaluation_run_id is None
+
+    @pytest.mark.asyncio
+    async def test_multiple_runs_same_evaluation_run(self):
+        """Multiple evidence and draft runs can reference the same evaluation run."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id_1 = uuid.uuid4()
+        req_id_2 = uuid.uuid4()
+        eval_run_id = uuid.uuid4()
+
+        # Create multiple evidence runs with same evaluation_run_id
+        evidence_run_1 = await repo.create_evidence_run(ws, req_id_1, "query 1", evaluation_run_id=eval_run_id)
+        evidence_run_2 = await repo.create_evidence_run(ws, req_id_2, "query 2", evaluation_run_id=eval_run_id)
+        assert evidence_run_1.evaluation_run_id == eval_run_id
+        assert evidence_run_2.evaluation_run_id == eval_run_id
+
+        # Create multiple draft runs with same evaluation_run_id
+        draft_run_1 = await repo.create_draft_run(ws, req_id_1, evidence_run_1.run_id, evaluation_run_id=eval_run_id)
+        draft_run_2 = await repo.create_draft_run(ws, req_id_2, evidence_run_2.run_id, evaluation_run_id=eval_run_id)
+        assert draft_run_1.evaluation_run_id == eval_run_id
+        assert draft_run_2.evaluation_run_id == eval_run_id
+
+    @pytest.mark.asyncio
+    async def test_evaluation_run_id_persisted_in_records(self):
+        """EvaluationRun ID is included in persisted run records."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+        eval_run_id = uuid.uuid4()
+
+        evidence_run = await repo.create_evidence_run(ws, req_id, "test query", evaluation_run_id=eval_run_id)
+        draft_run = await repo.create_draft_run(ws, req_id, evidence_run.run_id, evaluation_run_id=eval_run_id)
+
+        # Verify records include evaluation_run_id
+        fetched_evidence = await repo.get_evidence_run(evidence_run.run_id)
+        fetched_draft = await repo.get_draft_run(draft_run.run_id)
+
+        assert fetched_evidence.evaluation_run_id == eval_run_id
+        assert fetched_draft.evaluation_run_id == eval_run_id
+
+    @pytest.mark.asyncio
+    async def test_evaluation_run_id_in_latest_runs(self):
+        """Latest runs queries return evaluation_run_id."""
+        repo = InMemoryDraftingRepository()
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+        eval_run_id = uuid.uuid4()
+
+        await repo.create_evidence_run(ws, req_id, "query 1", evaluation_run_id=eval_run_id)
+        await repo.create_draft_run(ws, req_id, None, evaluation_run_id=eval_run_id)
+
+        latest_evidence = await repo.get_latest_evidence_run(ws, req_id)
+        latest_draft = await repo.get_latest_draft_run(ws, req_id)
+
+        assert latest_evidence is not None
+        assert latest_evidence.evaluation_run_id == eval_run_id
+        assert latest_draft is not None
+        assert latest_draft.evaluation_run_id == eval_run_id
+
+
+# --- Controller Tests (M5.2.2) ---
+
+# Common test fixtures and helpers
+WS_UUID_CTRL = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
+DOC_ID = "test_doc_1"
+
+
+class _FakeProvider:
+    """Mock AI provider that returns predictable responses."""
+
+    def __init__(self, responses: List[dict] = None):
+        self._responses = responses or []
+        self.call_count = 0
+
+    def generate_structured(self, system_prompt: str, user_text: str, response_model: type):
+        self.call_count += 1
+        from app.modules.drafting.generation import DraftResponseModel
+        if self._responses:
+            resp = self._responses.pop(0)
+        else:
+            resp = {
+                "draft_answer": "We can meet this requirement using our existing platform.",
+                "citations": [
+                    {"evidence_id": "chunk_1", "excerpt": "Our platform supports SAML 2.0 single sign-on", "score": 0.9}
+                ],
+                "evidence_found": True,
+                "uncertainty": "supported",
+                "uncertainty_notes": []
+            }
+        return DraftResponseModel(**resp)
+
+    def chat_with_tools(self, messages: list, tools: list):
+        raise NotImplementedError
+
+
+class _FakeEmbedder(EmbeddingProvider):
+    """Deterministic embedding provider for tests."""
+
+    dimension = 384
+
+    def embed(self, texts: List[str]) -> List[List[float]]:
+        vectors = []
+        for t in texts:
+            h = hash(t)
+            vec = [(h >> (i * 8)) & 0xFF for i in range(384)]
+            norm = sum(v * v for v in vec) ** 0.5
+            if norm > 0:
+                vec = [v / norm for v in vec]
+            vectors.append(vec)
+        return vectors
+
+
+def _make_vector_store_with_docs() -> InMemoryVectorStore:
+    """Create an in-memory vector store with some test documents."""
+    store = InMemoryVectorStore()
+    records = [
+        VectorRecord(
+            id="chunk_1",
+            text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
+            embedding=[0.1] * 384,
+            metadata={
+                "doc_id": "doc_1",
+                "chunk_index": 0,
+                "page_number": 1,
+                "character_start": 0,
+                "character_end": 70,
+                "source_filename": "platform_capabilities.pdf",
+                "workspace_id": "test_ws",
+                "source_type": "company_knowledge",
+                "section_path": "2.1",
+            },
+        ),
+        VectorRecord(
+            id="chunk_2",
+            text="The system provides role-based access control with multi-factor authentication.",
+            embedding=[0.2] * 384,
+            metadata={
+                "doc_id": "doc_2",
+                "chunk_index": 0,
+                "page_number": 2,
+                "character_start": 0,
+                "character_end": 75,
+
+                "source_type": "company_knowledge",
+                "section_path": "3.1.1",
+            },
+        ),
+    ]
+    store.add(records)
+    return store
+
+
+def _make_requirements(doc_id: str = "test_doc_1") -> List[RequirementRecord]:
+    """Create test requirement records."""
+    return [
+        RequirementRecord(
+            requirement_key=f"{doc_id}:p1:100-150",
+            doc_id=doc_id,
+            text="The system must support SAML 2.0 single sign-on.",
+            section_title="Authentication Requirements",
+            section_path="2.1",
+            page_number=1,
+            character_start=100,
+            character_end=150,
+            modality="mandatory",
+            category="security",
+            cross_references=[],
+            confidence=0.95,
+            uncertainty_notes=[],
+            extraction_method="rule",
+        ),
+        RequirementRecord(
+            requirement_key=f"{doc_id}:p1:200-250",
+            doc_id=doc_id,
+            text="The system shall provide role-based access control.",
+            section_title="Auth",
+            section_path="2.2",
+            page_number=1,
+            character_start=200,
+            character_end=250,
+            modality="mandatory",
+            category="security",
+            cross_references=[],
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="rule",
+        ),
+    ]
+
+
+async def _populate_requirement_repo(
+    req_repo: InMemoryRequirementRepository,
+    workspace_id: uuid.UUID,
+    doc_id: str,
+    requirements: List[RequirementRecord],
+    rfp_id: Optional[uuid.UUID] = None,
+) -> str:
+    """Populate in-memory requirement repository with a completed run and requirements."""
+    run = await req_repo.create_run(workspace_id, doc_id, rfp_id)
+    await req_repo.save_requirements(run.run_id, workspace_id, doc_id, requirements, document_id=uuid.uuid4(), rfp_id=rfp_id)
+    await req_repo.complete_run(run.run_id, len(requirements))
+    return run.run_id
+
+
+def _make_mock_session_factory(rfp_result, created_eval_runs: List = None):
+    """Create a mock session factory for controller tests."""
+    from app.models.evaluation_run import EvaluationRun
+    import uuid
+    
+    if created_eval_runs is None:
+        created_eval_runs = []
+    
+    class MockSession:
+        def __init__(self):
+            self._eval_run = None
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def execute(self, stmt):
+            class MockResult:
+                def scalar_one_or_none(self):
+                    return rfp_result
+            return MockResult()
+        async def commit(self):
+            pass
+        async def refresh(self, obj):
+            # Set ID on EvaluationRun if not set (simulating DB flush)
+            if isinstance(obj, EvaluationRun) and obj.id is None:
+                obj.id = uuid.uuid4()
+        async def get(self, model, id):
+            if model == EvaluationRun:
+                for er in created_eval_runs:
+                    if er.id == id:
+                        return er
+            return None
+        def add(self, obj):
+            if isinstance(obj, EvaluationRun):
+                created_eval_runs.append(obj)
+    
+    def session_factory():
+        return MockSession()
+    return session_factory
+
+
+class TestDraftingController:
+    """Controller-level tests for EvaluationRun integration."""
+
+    @pytest.mark.asyncio
+    async def test_controller_creates_evaluation_run_for_rfp(self):
+        """Exactly one parent is created for one valid first-class RFP drafting attempt."""
+        from app.models.evaluation_run import EvaluationRun
+        from app.models.rfp import Rfp
+        from app.models.document import Document
+
+        # Setup in-memory repositories
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+        store = _make_vector_store_with_docs()
+        embedder = _FakeEmbedder()
+        provider = _FakeProvider()
+
+        # Mock RFP lookup - simulate an active RFP
+        rfp_id = uuid.uuid4()
+        mock_rfp = MagicMock(spec=Rfp)
+        mock_rfp.id = rfp_id
+        mock_rfp.workspace_id = WS_UUID_CTRL
+        mock_rfp.document_id = uuid.uuid4()
+        mock_rfp.status = "uploaded"
+        mock_rfp.trashed_at = None
+        mock_rfp.permanently_deleted_at = None
+
+        mock_doc = MagicMock(spec=Document)
+        mock_doc.doc_id = DOC_ID
+        mock_rfp.document = mock_doc
+
+        # Populate requirement repository with requirements
+        requirements = _make_requirements(DOC_ID)
+        await _populate_requirement_repo(req_repo, WS_UUID_CTRL, DOC_ID, requirements, rfp_id)
+
+        # Patch session factory to return our mock RFP
+        created_eval_runs = []
+        session_factory = _make_mock_session_factory(mock_rfp, created_eval_runs)
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+            patch("app.modules.drafting.controller.list_requirements", new=AsyncMock(return_value=requirements)),
+            patch("app.modules.drafting.controller._scoped_store", return_value=store),
+            patch("app.modules.drafting.controller.get_embedding_provider", return_value=embedder),
+            patch("app.modules.drafting.controller.get_rfp_provider", return_value=provider),
+            patch("app.modules.drafting.controller.get_async_session_factory", return_value=session_factory),
+        ]
+
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+            request = StartDraftingRequest(doc_id=DOC_ID, top_k=5)
+            response = await start_drafting_controller(request, workspace_id=str(WS_UUID_CTRL))
+
+        # Verify response includes evaluation_run_id
+        assert response.evaluation_run_id is not None
+        assert response.status == "completed"
+        assert response.requirements_processed == 2
+        assert response.evidence_runs_created == 2
+        assert response.draft_runs_created == 2
+
+
+
+        requirements = _make_requirements(DOC_ID)
+        await _populate_requirement_repo(req_repo, WS_UUID_CTRL, DOC_ID, requirements, rfp_id)
+
+        # Make drafting repo always fail on create_draft_run
+        async def failing_create_draft_run(*args, **kwargs):
+            raise RuntimeError("Provider down")
+        
+        drafting_repo.create_draft_run = failing_create_draft_run
+
+        session_factory = _make_mock_session_factory(mock_rfp, created_eval_runs)
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+            patch("app.modules.drafting.controller.list_requirements", new=AsyncMock(return_value=requirements)),
+            patch("app.modules.drafting.controller._scoped_store", return_value=store),
+            patch("app.modules.drafting.controller.get_embedding_provider", return_value=embedder),
+            patch("app.modules.drafting.controller.get_rfp_provider", return_value=provider),
+            patch("app.modules.drafting.controller.get_async_session_factory", return_value=session_factory),
+        ]
+
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+            request = StartDraftingRequest(doc_id=DOC_ID, top_k=5)
+            response = await start_drafting_controller(request, workspace_id=str(WS_UUID_CTRL))
+
+        # Response status should be failed
+        assert response.status == "failed"
+        assert len(response.errors) == 2  # Both requirements failed
+        assert response.evaluation_run_id is not None
+
+        # Parent should be failed with error summary
+        eval_run = created_eval_runs[0]
+        assert eval_run.status == "failed"
+        assert eval_run.error_message is not None
+        assert "RuntimeError" in eval_run.error_message
+
+    @pytest.mark.asyncio
+    async def test_controller_requirement_exception_caught_and_parent_finalized(self):
+        """An exception in requirement handling is caught, added to errors, and parent is finalized based on errors."""
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+        store = _make_vector_store_with_docs()
+        embedder = _FakeEmbedder()
+        provider = _FakeProvider()
+
+        rfp_id = uuid.uuid4()
+        mock_rfp = MagicMock()
+        mock_rfp.id = rfp_id
+        mock_rfp.workspace_id = WS_UUID_CTRL
+        mock_rfp.document_id = uuid.uuid4()
+        mock_rfp.status = "uploaded"
+        mock_rfp.trashed_at = None
+        mock_rfp.permanently_deleted_at = None
+        mock_rfp.document = MagicMock()
+        mock_rfp.document.doc_id = DOC_ID
+
+        created_eval_runs = []
+
+        requirements = _make_requirements(DOC_ID)
+        await _populate_requirement_repo(req_repo, WS_UUID_CTRL, DOC_ID, requirements, rfp_id)
+
+        # Make drafting repo fail on second create_evidence_run call
+        original_create_evidence_run = drafting_repo.create_evidence_run
+        call_count = [0]
+        
+        async def failing_create_evidence_run(*args, **kwargs):
+            call_count[0] += 1
+            if call_count[0] > 1:
+                raise RuntimeError("Unexpected database error")
+            return await original_create_evidence_run(*args, **kwargs)
+        
+        drafting_repo.create_evidence_run = failing_create_evidence_run
+
+        eval_run = created_eval_runs[0]
+        assert eval_run.status == "completed"
+        assert eval_run.error_message is not None
+        assert "RuntimeError" in eval_run.error_message
+        assert "Unexpected database error" in eval_run.error_message
+
+    @pytest.mark.asyncio
+    async def test_controller_trashed_rfp_excluded_from_drafting(self):
+        """A trashed RFP cannot be resolved for drafting."""
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+        store = _make_vector_store_with_docs()
+        embedder = _FakeEmbedder()
+        provider = _FakeProvider()
+
+        # Pass None to simulate query returning no results (trashed RFP filtered out)
+        requirements = _make_requirements(DOC_ID)
+        await _populate_requirement_repo(req_repo, WS_UUID_CTRL, DOC_ID, requirements)
+
+        session_factory = _make_mock_session_factory(None)
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+            patch("app.modules.drafting.controller.list_requirements", new=AsyncMock(return_value=requirements)),
+            patch("app.modules.drafting.controller._scoped_store", return_value=store),
+            patch("app.modules.drafting.controller.get_embedding_provider", return_value=embedder),
+            patch("app.modules.drafting.controller.get_rfp_provider", return_value=provider),
+            patch("app.modules.drafting.controller.get_async_session_factory", return_value=session_factory),
+        ]
+
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+            request = StartDraftingRequest(doc_id=DOC_ID, top_k=5)
+            response = await start_drafting_controller(request, workspace_id=str(WS_UUID_CTRL))
+
+        # Should fall back to legacy drafting (no evaluation run)
+        assert response.evaluation_run_id is None
+        assert response.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_controller_permanently_deleted_rfp_excluded(self):
+        """A permanently deleted RFP cannot be resolved for drafting."""
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+        store = _make_vector_store_with_docs()
+        embedder = _FakeEmbedder()
+        provider = _FakeProvider()
+
+        # Pass None to simulate query returning no results (permanently deleted RFP filtered out)
+        requirements = _make_requirements(DOC_ID)
+        await _populate_requirement_repo(req_repo, WS_UUID_CTRL, DOC_ID, requirements)
+
+        session_factory = _make_mock_session_factory(None)
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+            patch("app.modules.drafting.controller.list_requirements", new=AsyncMock(return_value=requirements)),
+            patch("app.modules.drafting.controller._scoped_store", return_value=store),
+            patch("app.modules.drafting.controller.get_embedding_provider", return_value=embedder),
+            patch("app.modules.drafting.controller.get_rfp_provider", return_value=provider),
+            patch("app.modules.drafting.controller.get_async_session_factory", return_value=session_factory),
+        ]
+
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+            request = StartDraftingRequest(doc_id=DOC_ID, top_k=5)
+            response = await start_drafting_controller(request, workspace_id=str(WS_UUID_CTRL))
+
+        # Should fall back to legacy drafting (no evaluation run)
+        assert response.evaluation_run_id is None
+        assert response.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_repeated_attempts_create_distinct_evaluation_runs(self):
+        """Two valid attempts create distinct parent IDs. Earlier parent and child records remain unchanged."""
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+        store = _make_vector_store_with_docs()
+        embedder = _FakeEmbedder()
+        provider = _FakeProvider()
+
+        rfp_id = uuid.uuid4()
+        mock_rfp = MagicMock()
+        mock_rfp.id = rfp_id
+        mock_rfp.workspace_id = WS_UUID_CTRL
+        mock_rfp.document_id = uuid.uuid4()
+        mock_rfp.status = "uploaded"
+        mock_rfp.trashed_at = None
+        mock_rfp.permanently_deleted_at = None
+        mock_rfp.document = MagicMock()
+        mock_rfp.document.doc_id = DOC_ID
+
+        created_eval_runs = []
+
+        requirements = _make_requirements(DOC_ID)
+        await _populate_requirement_repo(req_repo, WS_UUID_CTRL, DOC_ID, requirements, rfp_id)
+
+        session_factory = _make_mock_session_factory(mock_rfp, created_eval_runs)
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+            patch("app.modules.drafting.controller.list_requirements", new=AsyncMock(return_value=requirements)),
+            patch("app.modules.drafting.controller._scoped_store", return_value=store),
+            patch("app.modules.drafting.controller.get_embedding_provider", return_value=embedder),
+            patch("app.modules.drafting.controller.get_rfp_provider", return_value=provider),
+            patch("app.modules.drafting.controller.get_async_session_factory", return_value=session_factory),
+        ]
+
+        # First attempt
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+            request = StartDraftingRequest(doc_id=DOC_ID, top_k=5)
+            response1 = await start_drafting_controller(request, workspace_id=str(WS_UUID_CTRL))
+
+        eval_run_id_1 = response1.evaluation_run_id
+        assert eval_run_id_1 is not None
+
+        # Verify first attempt's child runs
+        req1_id = await req_repo.get_requirement_id(WS_UUID_CTRL, DOC_ID, requirements[0].requirement_key)
+        ev1 = await drafting_repo.get_latest_evidence_run(WS_UUID_CTRL, req1_id)
+        dr1 = await drafting_repo.get_latest_draft_run(WS_UUID_CTRL, req1_id)
+        assert ev1.evaluation_run_id == eval_run_id_1
+        assert dr1.evaluation_run_id == eval_run_id_1
+
+        # Second attempt
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+            request = StartDraftingRequest(doc_id=DOC_ID, top_k=5)
+            response2 = await start_drafting_controller(request, workspace_id=str(WS_UUID_CTRL))
+
+        eval_run_id_2 = response2.evaluation_run_id
+        assert eval_run_id_2 is not None
+        assert eval_run_id_2 != eval_run_id_1  # Distinct parent IDs
+
+        # Verify second attempt's child runs have new parent ID
+        ev2 = await drafting_repo.get_latest_evidence_run(WS_UUID_CTRL, req1_id)
+        dr2 = await drafting_repo.get_latest_draft_run(WS_UUID_CTRL, req1_id)
+        assert ev2.evaluation_run_id == eval_run_id_2
+        assert dr2.evaluation_run_id == eval_run_id_2
+
+        # Verify first attempt's runs still exist with original parent ID
+        all_ev_runs = []
+        all_dr_runs = []
+        for req in _make_requirements(DOC_ID):
+            req_id = await req_repo.get_requirement_id(WS_UUID_CTRL, DOC_ID, req.requirement_key)
+            # We need to check all runs, not just latest
+            # For InMemory, we can iterate through all runs
+            for ev in drafting_repo._evidence_runs.values():
+                if ev.requirement_id == req_id:
+                    all_ev_runs.append(ev)
+            for dr in drafting_repo._draft_runs.values():
+                if dr.requirement_id == req_id:
+                    all_dr_runs.append(dr)
+
+        # Find runs from first attempt
+        first_attempt_ev = [e for e in all_ev_runs if e.evaluation_run_id == eval_run_id_1]
+        first_attempt_dr = [d for d in all_dr_runs if d.evaluation_run_id == eval_run_id_1]
+        assert len(first_attempt_ev) == 2  # One per requirement
+        assert len(first_attempt_dr) == 2
+
+    @pytest.mark.asyncio
+    async def test_previous_manual_edit_survives_new_drafting_attempt(self):
+        """A manual edit from attempt 1 is preserved when attempt 2 creates new draft runs."""
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+        store = _make_vector_store_with_docs()
+        embedder = _FakeEmbedder()
+        provider = _FakeProvider()
+
+        rfp_id = uuid.uuid4()
+        mock_rfp = MagicMock()
+        mock_rfp.id = rfp_id
+        mock_rfp.workspace_id = WS_UUID_CTRL
+        mock_rfp.document_id = uuid.uuid4()
+        mock_rfp.status = "uploaded"
+        mock_rfp.trashed_at = None
+        mock_rfp.permanently_deleted_at = None
+        mock_rfp.document = MagicMock()
+        mock_rfp.document.doc_id = DOC_ID
+
+        created_eval_runs = []
+
+        requirements = _make_requirements(DOC_ID)
+        await _populate_requirement_repo(req_repo, WS_UUID_CTRL, DOC_ID, requirements, rfp_id)
+
+        session_factory = _make_mock_session_factory(mock_rfp, created_eval_runs)
+
+        patches = [
+            patch("app.modules.drafting.controller.PostgresRequirementRepository", return_value=req_repo),
+            patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=drafting_repo),
+            patch("app.modules.drafting.controller.list_requirements", new=AsyncMock(return_value=requirements)),
+            patch("app.modules.drafting.controller._scoped_store", return_value=store),
+            patch("app.modules.drafting.controller.get_embedding_provider", return_value=embedder),
+            patch("app.modules.drafting.controller.get_rfp_provider", return_value=provider),
+            patch("app.modules.drafting.controller.get_async_session_factory", return_value=session_factory),
+        ]
+
+        # First attempt
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+            request = StartDraftingRequest(doc_id=DOC_ID, top_k=5)
+            response1 = await start_drafting_controller(request, workspace_id=str(WS_UUID_CTRL))
+
+        eval_run_id_1 = response1.evaluation_run_id
+        req = requirements[0]
+        req_id = await req_repo.get_requirement_id(WS_UUID_CTRL, DOC_ID, req.requirement_key)
+        draft_run_1 = await drafting_repo.get_latest_draft_run(WS_UUID_CTRL, req_id)
+        original_ai_answer = draft_run_1.draft_answer
+        original_citations = draft_run_1.citations
+
+        # Manually edit the answer
+        edited_answer = "User edited answer"
+        updated_run = await drafting_repo.update_edited_answer(
+            workspace_id=WS_UUID_CTRL,
+            run_id=draft_run_1.run_id,
+            edited_answer=edited_answer,
+        )
+        assert updated_run.edited_answer == edited_answer
+        assert updated_run.draft_answer == original_ai_answer  # AI original preserved

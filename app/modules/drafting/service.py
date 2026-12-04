@@ -25,6 +25,10 @@ from app.modules.drafting.retrieval import (
 )
 from app.modules.drafting.assessment import assess_requirement_compliance
 from app.modules.drafting.verification import verify_citations
+from app.modules.drafting.semantic_verification import (
+    ClaimSemanticVerificationResult,
+    verify_claims_semantically,
+)
 from app.modules.requirements.schema import RequirementRecord
 from app.rag.store import VectorStore
 from app.rag.store_factory import get_vector_store
@@ -133,6 +137,13 @@ async def draft_for_requirement(
     # (M3.3). This runs after generation and never alters the draft answer.
     draft.citation_verifications = verify_citations(
         draft.citations, passages, workspace_id, rfp_document_ids
+    )
+
+    # Semantic verification of claims against their grounded evidence
+    # (M6.4.2.3). Runs after citation verification; does not alter draft
+    # answer, citations, or citation verifications.
+    draft.claim_semantic_verifications = verify_claims_semantically(
+        draft.claims, passages, provider
     )
 
     # Assign a conservative compliance status from verified evidence only

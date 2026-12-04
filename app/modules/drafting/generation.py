@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 if TYPE_CHECKING:
     from app.modules.drafting.verification import CitationVerificationResult
     from app.modules.drafting.assessment import ComplianceStatus
+    from app.modules.drafting.semantic_verification import ClaimSemanticVerificationResult
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ class Claim:
     claim_text: str
     claim_type: ClaimType
     evidence_ids: List[str]
+    claim_id: uuid.UUID = field(default_factory=uuid.uuid4)
 
 
 class DraftResponseModel(BaseModel):
@@ -94,6 +96,11 @@ class RequirementDraft:
     # Independent per-citation verification results (M3.3). Populated by the
     # verification step after generation; empty when verification has not run.
     citation_verifications: List["CitationVerificationResult"] = field(
+        default_factory=list
+    )
+    # Per-claim semantic verification results (M6.4.2.3). Populated by the
+    # semantic verification step after citation verification; empty when not run.
+    claim_semantic_verifications: List["ClaimSemanticVerificationResult"] = field(
         default_factory=list
     )
     # Requirement-level compliance assessment (M3.4). Populated by the
@@ -403,6 +410,12 @@ def generate_draft_for_requirement(
         # Ground claims against retrieved passages AND grounded citations:
         # validate evidence_ids against passages that have a grounded citation.
         claims = _ground_claims(parsed.get("claims", []), passages, citations)
+
+        # Assign stable, application-generated claim IDs after grounding.
+        # Claim IDs are never accepted from the LLM; they are generated here
+        # and preserved through semantic verification and composition.
+        for claim in claims:
+            claim.claim_id = uuid.uuid4()
 
         # Map uncertainty string to enum
         uncertainty_str = parsed.get("uncertainty", "none").lower()
