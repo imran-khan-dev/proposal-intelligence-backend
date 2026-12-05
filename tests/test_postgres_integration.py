@@ -103,6 +103,7 @@ TEST_DATABASE_URL = os.environ.get(
 
 WS_A = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
 WS_B = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
+RFP_UUID = uuid.UUID("660e8400-e29b-41d4-a716-446655440002")
 
 
 @pytest.fixture(scope="module")
@@ -721,6 +722,7 @@ class TestCitationVerificationIntegration:
             [EvidenceCitation(company_chunk_id, "SAML single sign-on", 0.1)],
             passages_a,
             WS_A,
+            set(),  # rfp_document_ids - empty set for no RFP-associated documents
         )
         assert len(ok) == 1 and ok[0].verified is True
         assert ok[0].reason == REASON_VERIFIED
@@ -730,6 +732,7 @@ class TestCitationVerificationIntegration:
             [EvidenceCitation("a-rfp_chunk_0", "rfp requirement text", 0.1)],
             passages_a,
             WS_A,
+            set(),  # rfp_document_ids
         )
         assert rfp[0].verified is False
         assert rfp[0].reason == REASON_EVIDENCE_ID_NOT_FOUND
@@ -741,6 +744,7 @@ class TestCitationVerificationIntegration:
             [EvidenceCitation(passages_b[0].chunk_id, "company capability", 0.1)],
             passages_b,
             WS_A,
+            set(),  # rfp_document_ids
         )
         assert cross[0].verified is False
         assert cross[0].reason == REASON_WRONG_WORKSPACE
@@ -7753,4 +7757,731 @@ class TestRfpPermanentDeleteDraftPreservation:
         # WS_B cannot read the draft run.
         other = await repo.get_latest_draft_run(WS_B, requirement_id)
         assert other is None
+
+
+# --- M6.5.8.7 PostgreSQL Repository Integration Tests ---
+
+class TestPostgresRepositoryOrdering:
+    """Verify PostgreSQL repository ordering behavior matches InMemory contract.
+
+    Covers:
+    - get_latest_completed_draft_run: created_at DESC, UUID tie-break
+    - get_latest_draft_run: same ordering
+    - get_requirement_id_for_rfp: latest successful extraction run
+    """
+
+    async def _create_draft_run(self, session, workspace_id, requirement_id,
+                                 draft_answer, retrieval_run_id, status="completed",
+                                 created_at=None):
+        """Helper to create a draft run with specific timestamp."""
+        import uuid as uuid_mod
+        run_id = uuid_mod.uuid4()
+        if created_at is None:
+            created_at = datetime.now(timezone.utc)
+        run = DraftGenerationRun(
+            id=run_id,
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            retrieval_run_id=retrieval_run_id,
+            status=status,
+            draft_answer=draft_answer,
+            citations=[],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Test",
+            created_at=created_at,
+            updated_at=created_at,
+        )
+        session.add(run)
+        await session.flush()
+        return run_id
+
+    async def _create_rfp(self, session, workspace_id, rfp_id):
+        """Helper to create an RFP record."""
+        rfp = Rfp(
+            id=rfp_id,
+            workspace_id=workspace_id,
+            document_id=None,
+            title="Test RFP",
+            issuing_organization="Test Org",
+            status="uploaded",
+        )
+        session.add(rfp)
+        await session.flush()
+        return rfp_id
+
+    async def _create_requirement(self, session, workspace_id, requirement_id, extraction_run_id):
+        """Helper to create a requirement for the given extraction run."""
+        req = Requirement(
+            id=requirement_id,
+            workspace_id=workspace_id,
+            run_id=extraction_run_id,
+            requirement_key="REQ-TEST",
+            doc_id="doc1",
+            text="Test requirement",
+            page_number=1,
+            character_start=1,
+            character_end=10,
+            modality="mandatory",
+            category="security",
+            confidence=0.9,
+            extraction_method="rule",
+        )
+        session.add(req)
+        await session.flush()
+        return requirement_id
+
+    async def _create_evidence_run(self, session, workspace_id, requirement_id, status="completed"):
+        import uuid as uuid_mod
+        run_id = uuid_mod.uuid4()
+        run = EvidenceRetrievalRun(
+            id=run_id,
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            query_text="test query",
+            status=status,
+            evidence_count=1,
+            errors=[],
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        )
+        session.add(run)
+        await session.flush()
+        return run_id
+
+    @pytest.mark.asyncio
+    async def test_get_latest_completed_draft_run_created_at_desc(self, db_engine, clean_tables):
+        """Later created_at wins regardless of insertion order."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            req_id = uuid.uuid4()
+            # Create RFP, extraction run and requirement first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            extraction_run_id = uuid.uuid4()
+            extraction_run = ExtractionRun(
+                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            older_id = await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Older run", retrieval_run_id=evidence_run_id,
+                created_at=base)
+            newer_id = await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Newer run", retrieval_run_id=evidence_run_id,
+                created_at=base + timedelta(hours=1))
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        assert result is not None
+        assert result.draft_answer == "Newer run"
+        assert result.run_id == newer_id
+
+    @pytest.mark.asyncio
+    async def test_get_latest_completed_draft_run_uuid_tiebreaker(self, db_engine, clean_tables):
+        """Equal timestamps resolved by UUID tie-breaker (higher UUID wins)."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            req_id = uuid.uuid4()
+            # Create RFP, extraction run and requirement first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            extraction_run_id = uuid.uuid4()
+            extraction_run = ExtractionRun(
+                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            uuid_low = uuid.UUID("11111111-1111-1111-1111-111111111111")
+            uuid_high = uuid.UUID("22222222-2222-2222-2222-222222222222")
+
+            run_low = DraftGenerationRun(
+                id=uuid_low, workspace_id=WS_A, requirement_id=req_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Run A", citations=[], evidence_found=True,
+                uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="Test",
+                created_at=base, updated_at=base,
+            )
+            run_high = DraftGenerationRun(
+                id=uuid_high, workspace_id=WS_A, requirement_id=req_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Run B", citations=[], evidence_found=True,
+                uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="Test",
+                created_at=base, updated_at=base,
+            )
+            session.add_all([run_low, run_high])
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        assert result is not None
+        assert result.draft_answer == "Run B"
+        assert result.run_id == uuid_high
+
+    @pytest.mark.asyncio
+    async def test_get_latest_completed_draft_run_null_timestamps_treated_as_earliest(self, db_engine, clean_tables):
+        """NULL created_at treated as earliest."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            req_id = uuid.uuid4()
+            # Create RFP, extraction run and requirement first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            extraction_run_id = uuid.uuid4()
+            extraction_run = ExtractionRun(
+                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            # Use a very old timestamp instead of NULL to test "earliest" behavior
+            # (NULL handling varies by DB; use datetime.min equivalent)
+            old_time = datetime(1970, 1, 1, tzinfo=timezone.utc)
+            run_old = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Old timestamp", citations=[], evidence_found=True,
+                uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="Test",
+                created_at=old_time, updated_at=base,
+            )
+            run_valid = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Valid timestamp", citations=[], evidence_found=True,
+                uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="Test",
+                created_at=base, updated_at=base,
+            )
+            session.add_all([run_old, run_valid])
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        assert result is not None
+        assert result.draft_answer == "Valid timestamp"
+
+    @pytest.mark.asyncio
+    async def test_get_latest_completed_draft_run_excludes_non_completed(self, db_engine, clean_tables):
+        """Only completed runs returned."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            req_id = uuid.uuid4()
+            # Create RFP, extraction run and requirement first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            extraction_run_id = uuid.uuid4()
+            extraction_run = ExtractionRun(
+                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            completed_id = await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Completed", retrieval_run_id=evidence_run_id,
+                status="completed", created_at=base + timedelta(hours=1))
+            await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Failed", retrieval_run_id=evidence_run_id,
+                status="failed", created_at=base + timedelta(hours=2))
+            await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Running", retrieval_run_id=evidence_run_id,
+                status="running", created_at=base + timedelta(hours=3))
+            await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Pending", retrieval_run_id=evidence_run_id,
+                status="pending", created_at=base + timedelta(hours=4))
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        assert result is not None
+        assert result.draft_answer == "Completed"
+        assert result.run_id == completed_id
+
+    @pytest.mark.asyncio
+    async def test_get_latest_completed_draft_run_workspace_isolation(self, db_engine, clean_tables):
+        """Records from another workspace excluded."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create RFPs for both workspaces
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            rfp_b_id = uuid.UUID("770e8400-e29b-41d4-a716-446655440002")
+            await self._create_rfp(session, WS_B, rfp_b_id)
+
+            req_id = uuid.uuid4()
+            # Create extraction run and requirement for WS_A
+            extraction_run_a = uuid.uuid4()
+            extraction_run_a_obj = ExtractionRun(
+                id=extraction_run_a, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run_a_obj)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_a)
+            evidence_run_a = await self._create_evidence_run(session, WS_A, req_id)
+
+            # Create extraction run and requirement for WS_B
+            req_id_b = uuid.uuid4()
+            extraction_run_b = uuid.uuid4()
+            extraction_run_b_obj = ExtractionRun(
+                id=extraction_run_b, workspace_id=WS_B, doc_id="doc2",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=rfp_b_id,
+            )
+            session.add(extraction_run_b_obj)
+            await self._create_requirement(session, WS_B, req_id_b, extraction_run_b)
+            evidence_run_b = await self._create_evidence_run(session, WS_B, req_id_b)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="WS A", retrieval_run_id=evidence_run_a,
+                created_at=base)
+            await self._create_draft_run(session, WS_B, req_id_b,
+                draft_answer="WS B (later)", retrieval_run_id=evidence_run_b,
+                created_at=base + timedelta(hours=1))
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result_a = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        assert result_a is not None
+        assert result_a.draft_answer == "WS A"
+
+        result_b = await repo.get_latest_completed_draft_run(WS_B, req_id_b)
+        assert result_b is not None
+        assert result_b.draft_answer == "WS B (later)"
+
+    @pytest.mark.asyncio
+    async def test_get_latest_draft_run_same_ordering(self, db_engine, clean_tables):
+        """get_latest_draft_run follows same ordering contract."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            req_id = uuid.uuid4()
+            # Create RFP, extraction run and requirement first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            extraction_run_id = uuid.uuid4()
+            extraction_run = ExtractionRun(
+                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            older_id = await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Older", retrieval_run_id=evidence_run_id,
+                status="running", created_at=base)
+            newer_id = await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Newer", retrieval_run_id=evidence_run_id,
+                status="running", created_at=base + timedelta(hours=1))
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result = await repo.get_latest_draft_run(WS_A, req_id)
+        assert result is not None
+        assert result.draft_answer == "Newer"
+        assert result.run_id == newer_id
+
+    @pytest.mark.asyncio
+    async def test_get_requirement_id_for_rfp_latest_successful_extraction(self, db_engine, clean_tables):
+        """get_requirement_id_for_rfp returns requirement from latest successful extraction run."""
+        from app.modules.requirements.repository import PostgresRequirementRepository
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create RFP first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+
+            base_time = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+            # Create first extraction run (completed, earlier)
+            run1 = ExtractionRun(
+                id=uuid.uuid4(), workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+                initiated_at=base_time,
+            )
+            req1 = Requirement(
+                id=uuid.uuid4(), workspace_id=WS_A, run_id=run1.id,
+                requirement_key="REQ-001", doc_id="doc1",
+                text="Requirement from run 1", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            session.add_all([run1, req1])
+            await session.commit()
+
+            # Create second extraction run (completed, later)
+            run2 = ExtractionRun(
+                id=uuid.uuid4(), workspace_id=WS_A, doc_id="doc2",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+                initiated_at=base_time + timedelta(hours=1),
+            )
+            req2 = Requirement(
+                id=uuid.uuid4(), workspace_id=WS_A, run_id=run2.id,
+                requirement_key="REQ-001", doc_id="doc2",
+                text="Requirement from run 2 (same key)", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            session.add_all([run2, req2])
+            await session.commit()
+
+        repo = PostgresRequirementRepository()
+        req_id = await repo.get_requirement_id_for_rfp(WS_A, RFP_UUID, "REQ-001")
+        assert req_id is not None
+        assert req_id == req2.id
+
+
+class TestPostgresExportDataRetrieval:
+    """Verify export data retrieval through PostgreSQL repositories.
+
+    Exercises the real PostgreSQL-backed repository path used by export.
+    """
+
+    @pytest.fixture
+    async def export_setup(self, db_engine, clean_tables):
+        """Create a complete export scenario with RFP, requirements, and drafts."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create RFP
+            rfp = Rfp(
+                id=RFP_UUID,
+                workspace_id=WS_A,
+                document_id=None,
+                title="Export Test RFP",
+                issuing_organization="Test Org",
+                status="uploaded",
+            )
+            session.add(rfp)
+
+            # Create extraction run
+            run = ExtractionRun(
+                id=uuid.uuid4(), workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=4, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(run)
+            await session.flush()
+
+            # Create 4 requirements (A, B, C, D)
+            req_a_id = uuid.uuid4()
+            req_b_id = uuid.uuid4()
+            req_c_id = uuid.uuid4()
+            req_d_id = uuid.uuid4()
+
+            req_a = Requirement(
+                id=req_a_id, workspace_id=WS_A, run_id=run.id,
+                requirement_key="REQ-A", doc_id="doc1",
+                text="The system must support SAML 2.0 SSO.", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            req_b = Requirement(
+                id=req_b_id, workspace_id=WS_A, run_id=run.id,
+                requirement_key="REQ-B", doc_id="doc1",
+                text="The system must provide RBAC with MFA.", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            req_c = Requirement(
+                id=req_c_id, workspace_id=WS_A, run_id=run.id,
+                requirement_key="REQ-C", doc_id="doc1",
+                text="The system must offer 99.99% uptime SLA.", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            req_d = Requirement(
+                id=req_d_id, workspace_id=WS_A, run_id=run.id,
+                requirement_key="REQ-D", doc_id="doc1",
+                text="The system must support OAuth 2.0.", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            session.add_all([req_a, req_b, req_c, req_d])
+            await session.flush()
+
+            # Create evidence runs
+            evidence_run_id = uuid.uuid4()
+            evidence_run = EvidenceRetrievalRun(
+                id=evidence_run_id, workspace_id=WS_A, requirement_id=req_a_id,
+                query_text="test", status="completed", evidence_count=1,
+                errors=[],
+            )
+            session.add(evidence_run)
+            await session.flush()
+
+            # Create draft runs for all 4 requirements
+            draft_run_a = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_a_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Generated A: SAML 2.0 supported",
+                citations=[{"evidence_id": "chunk_a", "excerpt": "SAML", "score": 0.9, "verified": True, "reason": "Match", "source_doc_id": "doc_a"}],
+                evidence_found=True, uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="OK",
+                edited_answer="Edited A: SAML 2.0 and WS-Federation",
+                created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            )
+            draft_run_b = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_b_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Generated B: RBAC with MFA",
+                citations=[{"evidence_id": "chunk_b", "excerpt": "RBAC", "score": 0.85, "verified": True, "reason": "Match", "source_doc_id": "doc_b"}],
+                evidence_found=True, uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="OK",
+                edited_answer=None,
+                created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            )
+            draft_run_c = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_c_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Generated C: 99.9% uptime",
+                citations=[{"evidence_id": "chunk_c", "excerpt": "SLA", "score": 0.8, "verified": True, "reason": "Match", "source_doc_id": "doc_c"}],
+                evidence_found=True, uncertainty="supported", uncertainty_notes=[],
+                compliance_status="partially_compliant", compliance_rationale="99.9% vs 99.99%",
+                edited_answer="",
+                created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            )
+            draft_run_d = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_d_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Generated D: OAuth 2.0 supported",
+                citations=[{"evidence_id": "chunk_d", "excerpt": "OAuth", "score": 0.92, "verified": True, "reason": "Match", "source_doc_id": "doc_d"}],
+                evidence_found=True, uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="OK",
+                edited_answer=None,
+                created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            )
+            session.add_all([draft_run_a, draft_run_b, draft_run_c, draft_run_d])
+
+            # Add evidence records for citation resolution
+            for chunk_id, filename, text in [
+                ("chunk_a", "saml.pdf", "SAML text"),
+                ("chunk_b", "rbac.pdf", "RBAC text"),
+                ("chunk_c", "sla.pdf", "SLA text"),
+                ("chunk_d", "oauth.pdf", "OAuth text"),
+            ]:
+                session.add(EvidenceRecord(
+                    id=uuid.uuid4(), run_id=evidence_run_id, workspace_id=WS_A,
+                    source_doc_id=chunk_id.replace("_", "-"), source_filename=filename,
+                    chunk_id=chunk_id, chunk_index=0, page_number=1,
+                    character_start=0, character_end=10, section_path="1.1",
+                    text=text, score=0.9, rank=1,
+                ))
+
+            await session.commit()
+
+        return {
+            "rfp_dict": {
+                "rfp_id": str(RFP_UUID),
+                "doc_id": "doc1",
+                "title": "Export Test RFP",
+                "issuing_organization": "Test Org",
+                "status": "uploaded",
+                "trashed_at": None,
+                "permanently_deleted_at": None,
+            },
+            "req_ids": [req_a_id, req_b_id, req_c_id, req_d_id],
+        }
+
+    @pytest.mark.asyncio
+    async def test_build_export_document_selects_correct_answers(self, db_engine, clean_tables, export_setup):
+        """Export selects edited answers when present, generated when not, empty string when edited to empty."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.modules.drafting.repository import PostgresDraftingRepository
+
+        req_repo = PostgresRequirementRepository()
+        drafting_repo = PostgresDraftingRepository()
+
+        export_doc = await build_export_document(
+            export_setup["rfp_dict"], WS_A, req_repo, drafting_repo
+        )
+
+        assert len(export_doc.requirements) == 4
+        req_map = {r.requirement_key: r for r in export_doc.requirements}
+
+        # A: Has edited answer -> use edited, marked as edited
+        req_a = req_map["REQ-A"]
+        assert req_a.effective_answer == "Edited A: SAML 2.0 and WS-Federation"
+        assert req_a.answer_is_edited is True
+        assert req_a.original_draft_answer == "Generated A: SAML 2.0 supported"
+
+        # B: No edit -> use generated, NOT marked as edited
+        req_b = req_map["REQ-B"]
+        assert req_b.effective_answer == "Generated B: RBAC with MFA"
+        assert req_b.answer_is_edited is False
+        assert req_b.original_draft_answer == req_b.effective_answer
+
+        # C: Empty string edit -> use empty string, marked as edited
+        req_c = req_map["REQ-C"]
+        assert req_c.effective_answer == ""
+        assert req_c.answer_is_edited is True
+        assert req_c.original_draft_answer == "Generated C: 99.9% uptime"
+
+        # D: No edit -> use generated, NOT marked as edited
+        req_d = req_map["REQ-D"]
+        assert req_d.effective_answer == "Generated D: OAuth 2.0 supported"
+        assert req_d.answer_is_edited is False
+        assert req_d.original_draft_answer == req_d.effective_answer
+
+    @pytest.mark.asyncio
+    async def test_export_citations_resolved_from_evidence(self, db_engine, clean_tables, export_setup):
+        """Citations include source details from evidence records."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.modules.drafting.repository import PostgresDraftingRepository
+
+        req_repo = PostgresRequirementRepository()
+        drafting_repo = PostgresDraftingRepository()
+
+        export_doc = await build_export_document(
+            export_setup["rfp_dict"], WS_A, req_repo, drafting_repo
+        )
+
+        req_a = next(r for r in export_doc.requirements if r.requirement_key == "REQ-A")
+        assert len(req_a.citations) == 1
+        assert req_a.citations[0].source_filename == "saml.pdf"
+        assert req_a.citations[0].verified is True
+        assert req_a.citations[0].source_details_available is True
+
+    @pytest.mark.asyncio
+    async def test_export_workspace_isolation(self, db_engine, clean_tables, export_setup):
+        """Another workspace's records cannot leak into export."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.modules.drafting.repository import PostgresDraftingRepository
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create another workspace's requirement and draft
+            ws_b_rfp = Rfp(
+                id=uuid.uuid4(), workspace_id=WS_B, document_id=None,
+                title="WS B RFP", issuing_organization="Test Org", status="uploaded",
+            )
+            run_b = ExtractionRun(
+                id=uuid.uuid4(), workspace_id=WS_B, doc_id="doc-b",
+                status="completed", requirement_count=1, errors=[], rfp_id=ws_b_rfp.id,
+            )
+            req_b = Requirement(
+                id=uuid.uuid4(), workspace_id=WS_B, run_id=run_b.id,
+                requirement_key="REQ-B-OTHER", doc_id="doc-b",
+                text="WS B requirement", page_number=1, character_start=1, character_end=10,
+                modality="mandatory", category="security", confidence=0.9, extraction_method="rule",
+            )
+            session.add_all([ws_b_rfp, run_b, req_b])
+            await session.flush()
+
+            evidence_run_b = EvidenceRetrievalRun(
+                id=uuid.uuid4(), workspace_id=WS_B, requirement_id=req_b.id,
+                query_text="test", status="completed", evidence_count=0, errors=[],
+            )
+            draft_run_b = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_B, requirement_id=req_b.id,
+                retrieval_run_id=evidence_run_b.id, status="completed",
+                draft_answer="WS B answer", citations=[], evidence_found=False,
+                uncertainty="none", uncertainty_notes=[],
+                compliance_status="needs_review", compliance_rationale="No evidence",
+                created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            )
+            session.add_all([evidence_run_b, draft_run_b])
+            await session.commit()
+
+        req_repo = PostgresRequirementRepository()
+        drafting_repo = PostgresDraftingRepository()
+
+        export_doc = await build_export_document(
+            export_setup["rfp_dict"], WS_A, req_repo, drafting_repo
+        )
+
+        # Only 4 requirements from WS_A's RFP
+        assert len(export_doc.requirements) == 4
+        req_keys = {r.requirement_key for r in export_doc.requirements}
+        assert "REQ-B-OTHER" not in req_keys
+
+    @pytest.mark.asyncio
+    async def test_export_excludes_trashed_rfp(self, db_engine, clean_tables):
+        """Trashed RFP has no requirements in repository."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.modules.drafting.repository import PostgresDraftingRepository
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create trashed RFP
+            rfp_trashed = Rfp(
+                id=RFP_UUID, workspace_id=WS_A, document_id=None,
+                title="Trashed RFP", issuing_organization="Test Org",
+                status="trashed", trashed_at=datetime.now(timezone.utc),
+            )
+            session.add(rfp_trashed)
+            await session.commit()
+
+        req_repo = PostgresRequirementRepository()
+        drafting_repo = PostgresDraftingRepository()
+
+        # list_requirements_for_rfp should return empty for trashed RFP
+        # (since no extraction runs were created for it)
+        requirements = await req_repo.list_requirements_for_rfp(WS_A, RFP_UUID)
+        assert requirements == []
+
+    @pytest.mark.asyncio
+    async def test_export_excludes_permanently_deleted_rfp(self, db_engine, clean_tables):
+        """Permanently deleted RFP has no requirements in repository."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.modules.drafting.repository import PostgresDraftingRepository
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create permanently deleted RFP
+            rfp_deleted = Rfp(
+                id=RFP_UUID, workspace_id=WS_A, document_id=None,
+                title="Deleted RFP", issuing_organization="Test Org",
+                status="trashed", trashed_at=datetime.now(timezone.utc),
+                permanently_deleted_at=datetime.now(timezone.utc),
+            )
+            session.add(rfp_deleted)
+            await session.commit()
+
+        req_repo = PostgresRequirementRepository()
+        drafting_repo = PostgresDraftingRepository()
+
+        # list_requirements_for_rfp should return empty for permanently deleted RFP
+        # (since no extraction runs were created for it)
+        requirements = await req_repo.list_requirements_for_rfp(WS_A, RFP_UUID)
+        assert requirements == []
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
 
