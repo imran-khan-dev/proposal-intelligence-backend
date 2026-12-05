@@ -341,7 +341,7 @@ class TestRetrievalFailurePropagation:
         embedder = FakeEmbedder()
         req = _make_requirement()
 
-        with patch('app.modules.drafting.retrieval.retrieve_evidence_for_requirement') as mock_retrieve:
+        with patch('app.modules.drafting.retrieval.retrieve') as mock_retrieve:
             mock_retrieve.side_effect = RuntimeError("Vector store connection failed")
 
             with pytest.raises(RuntimeError, match="Vector store connection failed"):
@@ -380,9 +380,9 @@ class TestRerankedMetadataFlag:
             top_k=3,
         )
 
-        # Flag should exist (may be None if reranker not used)
+        # Flag should exist in metadata (may be 'skipped' if reranker not used)
         for p in passages:
-            assert hasattr(p, 'reranker_status')
+            assert 'reranker_status' in p.metadata
 
 
 class TestDenseOnlyFallbackPath:
@@ -414,14 +414,14 @@ class TestRerankerExceptionFallback:
     def test_reranker_exception_returns_dense_results(self):
         """Reranker exception falls back to dense-only results."""
         from unittest.mock import patch
-        from app.modules.drafting.hybrid_retrieval import hybrid_retrieve
+        from app.rag.hybrid_retrieval import RerankerProvider
 
         store = _make_vector_store_with_docs()
         embedder = FakeEmbedder()
         req = _make_requirement()
 
         # Mock reranker to raise exception
-        with patch('app.modules.drafting.hybrid_retrieval.RerankerProvider') as mock_reranker:
+        with patch('app.rag.hybrid_retrieval.RerankerProvider') as mock_reranker:
             mock_reranker.rerank.side_effect = RuntimeError("Reranker unavailable")
 
             # Should fall back to dense results
@@ -450,7 +450,7 @@ class TestRerankerEmptyOutputFallback:
         embedder = FakeEmbedder()
         req = _make_requirement()
 
-        with patch('app.modules.drafting.hybrid_retrieval.RerankerProvider') as mock_reranker:
+        with patch('app.rag.hybrid_retrieval.RerankerProvider') as mock_reranker:
             mock_reranker.rerank.return_value = []
 
             passages = retrieve_evidence_for_requirement(
@@ -488,7 +488,7 @@ class TestRerankerStatusMetadata:
         )
 
         for p in passages:
-            assert hasattr(p, 'reranker_status')
+            assert 'reranker_status' in p.metadata
 
 
 class TestAsyncRerankerStatusMetadata:
@@ -513,7 +513,7 @@ class TestAsyncRerankerStatusMetadata:
         )
 
         for p in passages:
-            assert hasattr(p, 'reranker_status')
+            assert 'reranker_status' in p.metadata
 
 
 class TestRerankerPreservesRrfCandidates:
@@ -527,7 +527,7 @@ class TestRerankerPreservesRrfCandidates:
         embedder = FakeEmbedder()
         req = _make_requirement()
 
-        with patch('app.modules.drafting.hybrid_retrieval.RerankerProvider') as mock_reranker:
+        with patch('app.rag.hybrid_retrieval.RerankerProvider') as mock_reranker:
             mock_reranker.rerank.return_value = [
                 {"id": "chunk_1", "score": 0.9},
                 {"id": "chunk_2", "score": 0.8},
@@ -568,7 +568,7 @@ class TestRetrieveFallbackRerankerStatus:
         )
 
         for p in passages:
-            assert hasattr(p, 'reranker_status')
+            assert 'reranker_status' in p.metadata
 
 
 # --- Draft Generation Tests ---
@@ -846,7 +846,10 @@ class TestDraftingService:
         )
 
         assert result.draft.evidence_found is False
-        assert result.draft.draft_answer == "No supporting evidence found in company knowledge base."
+        assert result.draft.draft_answer == (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
         assert result.evidence_count == 0
 
     @pytest.mark.asyncio
@@ -970,7 +973,10 @@ class TestDraftingService:
             assert "Drafting error" in r1.draft.uncertainty_notes[0]
             # req2 should have evidence-gap draft
             r2 = next(r for r in results if r.requirement.requirement_key == req2.requirement_key)
-            assert r2.draft.draft_answer == "No supporting evidence found in company knowledge base."
+            assert r2.draft.draft_answer == (
+                "No supported composed content; compliance cannot be determined "
+                "from an empty or incomplete composition."
+            )
 
     @pytest.mark.asyncio
     async def test_retrieval_exception_not_misleading_success(self):
@@ -1867,7 +1873,7 @@ class TestDraftingController:
             response = await start_drafting_controller(request, workspace_id=str(WS_UUID_CTRL))
 
         # One requirement succeeded, one failed
-        assert response.status == "partial"
+        assert response.status == "partial_failure"
         assert len(response.errors) == 1
         assert response.evaluation_run_id is not None
 
