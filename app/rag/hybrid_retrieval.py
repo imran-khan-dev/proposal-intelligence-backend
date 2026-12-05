@@ -145,6 +145,8 @@ class HybridRetrievalService:
                     stmt = stmt.where(Document.workspace_id == target_workspace_id)
                 if source_type:
                     stmt = stmt.where(Document.source_type == source_type)
+                # Only include active documents (exclude trashed, permanently_deleted, etc.)
+                stmt = stmt.where(Document.lifecycle_status == "active")
                 # Exclude documents associated with an Rfp (first-class or legacy),
                 # matching the dense retrieval path semantics.
                 stmt = stmt.where(
@@ -256,11 +258,16 @@ class HybridRetrievalService:
         # If no BM25 index (no data or non-PostgreSQL store), fall back to dense-only
         if self._bm25_searcher is None or self._bm25_index.total_docs == 0:
             logger.debug("No BM25 index available, falling back to dense-only search")
-            return self._store.search(
+            dense_results = self._store.search(
                 query_embedding=self._embedder.embed([query])[0],
                 k=k,
                 source_type=source_type,
             )
+            # Mark as not reranked (dense-only fallback)
+            for result in dense_results:
+                result.record.metadata["reranked"] = False
+                result.record.metadata["reranker_status"] = "skipped"
+            return dense_results
 
         # BM25 search
         bm25_results = self._bm25_searcher.search(query, top_k=bm25_top_k)
@@ -315,8 +322,22 @@ class HybridRetrievalService:
         candidates = fused[:hybrid_top_k]
 
         # Rerank if reranker is available
+        rerank_applied = False
+        reranker_status = "skipped"
         if self._reranker is not None and candidates:
-            reranked = self._reranker.rerank(query, candidates, top_k=k, candidate_count=hybrid_top_k)
+            try:
+                reranked = self._reranker.rerank(query, candidates, top_k=k, candidate_count=hybrid_top_k)
+                if reranked:
+                    rerank_applied = True
+                    reranker_status = "success"
+                else:
+                    logger.warning("Reranker returned empty results, falling back to RRF candidates")
+                    reranked = candidates[:k]
+                    reranker_status = "failed"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Reranker failed, falling back to RRF candidates: %s", exc)
+                reranked = candidates[:k]
+                reranker_status = "failed"
         else:
             reranked = candidates[:k]
 
@@ -326,6 +347,8 @@ class HybridRetrievalService:
             # Preserve metadata and add doc_id from chunk.document_id
             metadata = dict(item.metadata)
             metadata["doc_id"] = item.chunk.document_id
+            metadata["reranked"] = rerank_applied
+            metadata["reranker_status"] = reranker_status
             record = VectorRecord(
                 id=item.chunk_id,
                 text=item.chunk.content,
@@ -378,11 +401,16 @@ class HybridRetrievalService:
         if self._bm25_searcher is None or self._bm25_index.total_docs == 0:
             logger.debug("No BM25 index available, falling back to dense-only search")
             query_embeddings = await self._embedder.async_embed([query]) if hasattr(self._embedder, "async_embed") else self._embedder.embed([query])
-            return await self._store.async_search(
+            dense_results = await self._store.async_search(
                 query_embedding=query_embeddings[0],
                 k=k,
                 source_type=source_type,
             )
+            # Mark as not reranked (dense-only fallback)
+            for result in dense_results:
+                result.record.metadata["reranked"] = False
+                result.record.metadata["reranker_status"] = "skipped"
+            return dense_results
 
         # BM25 search (sync, fast)
         bm25_results = self._bm25_searcher.search(query, top_k=bm25_top_k)
@@ -437,8 +465,22 @@ class HybridRetrievalService:
         candidates = fused[:hybrid_top_k]
 
         # Rerank if available
+        rerank_applied = False
+        reranker_status = "skipped"
         if self._reranker is not None and candidates:
-            reranked = self._reranker.rerank(query, candidates, top_k=k, candidate_count=hybrid_top_k)
+            try:
+                reranked = self._reranker.rerank(query, candidates, top_k=k, candidate_count=hybrid_top_k)
+                if reranked:
+                    rerank_applied = True
+                    reranker_status = "success"
+                else:
+                    logger.warning("Reranker returned empty results, falling back to RRF candidates")
+                    reranked = candidates[:k]
+                    reranker_status = "failed"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Reranker failed, falling back to RRF candidates: %s", exc)
+                reranked = candidates[:k]
+                reranker_status = "failed"
         else:
             reranked = candidates[:k]
 
@@ -448,6 +490,8 @@ class HybridRetrievalService:
             # Preserve metadata and add doc_id from chunk.document_id
             metadata = dict(item.metadata)
             metadata["doc_id"] = item.chunk.document_id
+            metadata["reranked"] = rerank_applied
+            metadata["reranker_status"] = reranker_status
             record = VectorRecord(
                 id=item.chunk_id,
                 text=item.chunk.content,
@@ -507,6 +551,8 @@ class HybridRetrievalService:
                 stmt = stmt.where(Document.workspace_id == target_workspace_id)
             if source_type:
                 stmt = stmt.where(Document.source_type == source_type)
+            # Only include active documents (exclude trashed, permanently_deleted, etc.)
+            stmt = stmt.where(Document.lifecycle_status == "active")
             # Exclude documents associated with an Rfp (first-class or legacy),
             # matching the dense retrieval path semantics.
             stmt = stmt.where(
@@ -734,7 +780,12 @@ def retrieve(
 
     query_embedding = query_embeddings[0]
 
-    return store.search(query_embedding, k=top_k, source_type=source_type)
+    dense_results = store.search(query_embedding, k=top_k, source_type=source_type)
+    # Mark as not reranked (dense-only fallback after hybrid failure)
+    for result in dense_results:
+        result.record.metadata["reranked"] = False
+        result.record.metadata["reranker_status"] = "failed"
+    return dense_results
 
 
 async def async_retrieve(
@@ -798,8 +849,13 @@ async def async_retrieve(
     query_embedding = query_embeddings[0]
 
     if hasattr(store, "async_search"):
-        return await store.async_search(query_embedding, k=top_k, source_type=source_type)
+        dense_results = await store.async_search(query_embedding, k=top_k, source_type=source_type)
     else:
         import asyncio
 
-        return await asyncio.to_thread(store.search, query_embedding, top_k, source_type)
+        dense_results = await asyncio.to_thread(store.search, query_embedding, top_k, source_type)
+    # Mark as not reranked (dense-only fallback after hybrid failure)
+    for result in dense_results:
+        result.record.metadata["reranked"] = False
+        result.record.metadata["reranker_status"] = "failed"
+    return dense_results

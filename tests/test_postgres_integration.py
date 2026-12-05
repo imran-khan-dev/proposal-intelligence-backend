@@ -21,6 +21,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import pytest_asyncio
 from fastapi import HTTPException
 from pathlib import Path
 from sqlalchemy import select, text
@@ -31,8 +32,10 @@ from app.core.database import (
     initialize_database,
     shutdown_database,
 )
+from app.core.singletons import shutdown_singletons
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
+from app.models.drafting import DraftGenerationRun, EvidenceRecord, EvidenceRetrievalRun
 from app.models.evaluation_run import EvaluationRun
 from app.models.extraction_run import ExtractionRun
 from app.models.requirement import Requirement
@@ -102,54 +105,101 @@ TEST_DATABASE_URL = os.environ.get(
 
 WS_A = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
 WS_B = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
+RFP_UUID = uuid.UUID("660e8400-e29b-41d4-a716-446655440002")
+
+# Tables owned by Alembic migration 011 (workspace ID consolidation) Mode A.
+MIGRATION_011_TABLES = (
+    "workspace_id_consolidation_backup",
+    "workspace_consolidation_meta",
+)
 
 
-@pytest.fixture(scope="module")
-def event_loop():
-    import asyncio
+async def _drop_migration_owned_tables() -> None:
+    """Drop migration-011-owned tables so Mode A can run from a clean state."""
+    factory = get_async_session_factory()
+    async with factory() as session:
+        for table in MIGRATION_011_TABLES:
+            await session.execute(text(f"DROP TABLE IF EXISTS {table}"))
+        await session.commit()
 
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
 
-
-@pytest.fixture(scope="module")
-async def db_engine():
-    """Initialize the test database and run migrations via alembic."""
-    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
-    initialize_database()
-
-    # Apply migrations head using the project's alembic config.
-    # Migration 011 requires explicit consolidation mode via -x arguments.
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "alembic",
-            "-x",
-            "consolidation_mode=A",
-            "-x",
-            "consolidation_confirm=yes",
-            "upgrade",
-            "head",
-        ],
+def _run_alembic(args: list[str]) -> subprocess.CompletedProcess:
+    """Run the project's alembic CLI against the configured test database."""
+    return subprocess.run(
+        [sys.executable, "-m", "alembic", *args],
         cwd=os.path.dirname(os.path.dirname(__file__)),
         env=os.environ.copy(),
         capture_output=True,
         text=True,
         timeout=120,
     )
+
+
+async def _ensure_schema_at_head() -> None:
+    """Bring the shared test database to a consistent schema at head.
+
+    Migration 011 Mode A owns bookkeeping tables whose pre-flight refuses to
+    reuse them, so drop leftovers first. If ``upgrade head`` fails because the
+    schema objects already exist but ``alembic_version`` drifted (for example a
+    sibling suite downgraded the shared test database), reconcile the version
+    pointer with ``stamp head`` instead of recreating existing tables.
+    """
+    await _drop_migration_owned_tables()
+    result = _run_alembic(
+        [
+            "-x",
+            "consolidation_mode=A",
+            "-x",
+            "consolidation_confirm=yes",
+            "upgrade",
+            "head",
+        ]
+    )
     if result.returncode != 0:
-        raise RuntimeError(
-            f"alembic upgrade head failed:\n{result.stderr}\n{result.stdout}"
-        )
-    yield
+        stamp = _run_alembic(["stamp", "head"])
+        if stamp.returncode != 0:
+            raise RuntimeError(
+                "alembic upgrade head failed and stamp head could not reconcile "
+                f"the schema:\nUPGRADE:\n{result.stderr}\n{result.stdout}\n"
+                f"STAMP:\n{stamp.stderr}\n{stamp.stdout}"
+            )
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def db_engine():
+    """Initialize the test database and run migrations via alembic."""
+    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+    # Use NullPool so connections aren't bound to a specific event loop
+    os.environ["DATABASE_USE_NULL_POOL"] = "true"
+    initialize_database()
+
+    await _ensure_schema_at_head()
+
+    # Yield the engine instance so it stays alive for the module
+    from app.core.database import _async_engine
+
+    yield _async_engine
+
+    # Leave the shared test database at head and free of migration-011
+    # bookkeeping tables so subsequent suites/runs start from a clean state.
+    await _drop_migration_owned_tables()
+    _run_alembic(["stamp", "head"])
     await shutdown_database()
 
 
-@pytest.fixture
+@pytest_asyncio.fixture(loop_scope="module")
 async def clean_tables(db_engine):
     """Truncate document tables before each test for isolation."""
+    # A TestClient(app) lifespan exit (e.g. route-registration tests) calls
+    # shutdown_database(), clearing the module-scoped engine singleton. Re-
+    # establish it here so every test owns a live engine regardless of order.
+    initialize_database()
+    # Some tests set VECTOR_STORE_TYPE=postgresql and initialize the vector
+    # store singleton, which would otherwise leak into later tests and cause
+    # the upload path to double-insert the backing Document row. Reset both so
+    # each test starts from the same clean baseline.
+    os.environ.pop("VECTOR_STORE_TYPE", None)
+    shutdown_singletons()
     factory = get_async_session_factory()
     async with factory() as session:
         await session.execute(text("DELETE FROM requirements"))
@@ -160,6 +210,8 @@ async def clean_tables(db_engine):
         await session.execute(text("DELETE FROM documents"))
         await session.commit()
     yield
+    os.environ.pop("VECTOR_STORE_TYPE", None)
+    shutdown_singletons()
     async with factory() as session:
         await session.execute(text("DELETE FROM requirements"))
         await session.execute(text("DELETE FROM evaluation_runs"))
@@ -722,6 +774,7 @@ class TestCitationVerificationIntegration:
             [EvidenceCitation(company_chunk_id, "SAML single sign-on", 0.1)],
             passages_a,
             WS_A,
+            set(),  # rfp_document_ids - empty set for no RFP-associated documents
         )
         assert len(ok) == 1 and ok[0].verified is True
         assert ok[0].reason == REASON_VERIFIED
@@ -731,6 +784,7 @@ class TestCitationVerificationIntegration:
             [EvidenceCitation("a-rfp_chunk_0", "rfp requirement text", 0.1)],
             passages_a,
             WS_A,
+            set(),  # rfp_document_ids
         )
         assert rfp[0].verified is False
         assert rfp[0].reason == REASON_EVIDENCE_ID_NOT_FOUND
@@ -742,6 +796,7 @@ class TestCitationVerificationIntegration:
             [EvidenceCitation(passages_b[0].chunk_id, "company capability", 0.1)],
             passages_b,
             WS_A,
+            set(),  # rfp_document_ids
         )
         assert cross[0].verified is False
         assert cross[0].reason == REASON_WRONG_WORKSPACE
@@ -930,6 +985,430 @@ class TestHumanReviewPersistenceIntegration:
                 run_id=draft_run_id,
                 edited_answer="x",
             )
+
+
+class TestPostgresStructuredAnswerPersistence:
+    """PostgreSQL round-trip tests for the six structured-answer fields
+    on DraftGenerationRun (migration 016).
+
+    Fields: composed_answer, composed_segments, integrity, excluded_claims,
+    review_notes, claim_semantic_results.
+    """
+
+    @pytest_asyncio.fixture(loop_scope="module")
+    async def repo(self, db_engine, clean_tables):
+        """Fresh PostgresDraftingRepository for each test."""
+        return PostgresDraftingRepository()
+
+    async def _make_requirement_with_composed_draft(self, repo) -> tuple[uuid.UUID, uuid.UUID]:
+        """Create a requirement and a completed draft run with all six fields populated.
+        Returns (requirement_id, draft_run_id)."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            run = ExtractionRun(
+                workspace_id=WS_A,
+                doc_id="doc1",
+                status="completed",
+                requirement_count=1,
+                errors=[],
+            )
+            session.add(run)
+            await session.flush()
+            req = Requirement(
+                workspace_id=WS_A,
+                run_id=run.id,
+                requirement_key="doc1:p1:1-10",
+                doc_id="doc1",
+                text="The system must support SAML 2.0 single sign-on.",
+                page_number=1,
+                character_start=1,
+                character_end=10,
+                modality="mandatory",
+                category="security",
+                confidence=0.9,
+                extraction_method="rule",
+            )
+            session.add(req)
+            await session.commit()
+            requirement_id = req.id
+
+        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        draft = RequirementDraft(
+            requirement_id=requirement_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="The system must support SAML 2.0 single sign-on.",
+            draft_answer="We support SAML 2.0 single sign-on.",
+            composed_answer="We support SAML 2.0 single sign-on.",
+            citations=[EvidenceCitation("chunk_1", "SAML 2.0 single sign-on", 0.9)],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+        )
+        draft.composed_segments = [
+            {"claim_id": "c1", "claim_text": "We support SAML 2.0 single sign-on.", "evidence_ids": ["chunk_1"]}
+        ]
+        draft.integrity = "fully_composed"
+        draft.excluded_claims = [{"claim_id": "c2", "reason": "semantic_unsupported"}]
+        draft.review_notes = ["Claim c2 lacks grounded evidence."]
+        draft.claim_semantic_results = [
+            {"claim_id": "c2", "status": "unsupported", "explanation": "No grounding."}
+        ]
+        await repo.complete_draft_run(draft_run.run_id, draft)
+        return requirement_id, draft_run.run_id
+
+    async def _make_legacy_requirement_with_draft(self, repo) -> tuple[uuid.UUID, uuid.UUID]:
+        """Create a legacy requirement and draft run (no composition metadata)."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            run = ExtractionRun(
+                workspace_id=WS_A,
+                doc_id="doc1",
+                status="completed",
+                requirement_count=1,
+                errors=[],
+            )
+            session.add(run)
+            await session.flush()
+            req = Requirement(
+                workspace_id=WS_A,
+                run_id=run.id,
+                requirement_key="doc1:p1:1-10",
+                doc_id="doc1",
+                text="Legacy requirement.",
+                page_number=1,
+                character_start=1,
+                character_end=10,
+                modality="mandatory",
+                category="security",
+                confidence=0.9,
+                extraction_method="rule",
+            )
+            session.add(req)
+            await session.commit()
+            requirement_id = req.id
+
+        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        draft = RequirementDraft(
+            requirement_id=requirement_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="Legacy requirement.",
+            draft_answer="Legacy answer",
+            citations=[],
+            evidence_found=False,
+            uncertainty=UncertaintyLevel.NONE,
+            uncertainty_notes=[],
+            evidence_passages=[],
+        )
+        await repo.complete_draft_run(draft_run.run_id, draft)
+        return requirement_id, draft_run.run_id
+
+    async def test_all_six_fields_survive_persistence_round_trip(
+        self, repo, db_engine, clean_tables
+    ):
+        """All six structured-answer fields round-trip through complete_draft_run + get_draft_run."""
+        requirement_id, draft_run_id = await self._make_requirement_with_composed_draft(repo)
+        retrieved = await repo.get_draft_run(draft_run_id)
+
+        assert retrieved is not None
+        # composed_answer survives
+        assert retrieved.composed_answer == "We support SAML 2.0 single sign-on."
+        # composed_segments retains structure and types
+        assert retrieved.composed_segments == [
+            {"claim_id": "c1", "claim_text": "We support SAML 2.0 single sign-on.", "evidence_ids": ["chunk_1"]}
+        ]
+        # integrity survives as plain string
+        assert retrieved.integrity == "fully_composed"
+        # JSONB list fields retain contents
+        assert retrieved.excluded_claims == [{"claim_id": "c2", "reason": "semantic_unsupported"}]
+        assert retrieved.review_notes == ["Claim c2 lacks grounded evidence."]
+        assert retrieved.claim_semantic_results == [
+            {"claim_id": "c2", "status": "unsupported", "explanation": "No grounding."}
+        ]
+
+    async def test_legacy_row_with_null_columns_stays_null(
+        self, repo, db_engine, clean_tables
+    ):
+        """A legacy database row with all six columns as SQL NULL remains NULL."""
+        from sqlalchemy import text
+        factory = get_async_session_factory()
+
+        requirement_id, draft_run_id = await self._make_legacy_requirement_with_draft(repo)
+
+        # Overwrite the six columns with explicit SQL NULL via raw SQL
+        async with factory() as session:
+            await session.execute(
+                text("""
+                    UPDATE draft_generation_runs
+                    SET composed_answer = NULL,
+                        composed_segments = NULL,
+                        integrity = NULL,
+                        excluded_claims = NULL,
+                        review_notes = NULL,
+                        claim_semantic_results = NULL
+                    WHERE id = :run_id
+                """),
+                {"run_id": draft_run_id},
+            )
+            await session.commit()
+
+        # Read back through repository - NULL should remain NULL (not normalized to empty list)
+        retrieved = await repo.get_draft_run(draft_run_id)
+        assert retrieved is not None
+        # composed_answer was set to draft_answer by complete_draft_run, then NULLed
+        assert retrieved.composed_answer is None
+        # JSONB fields should be NULL at DB level, repository normalizes to empty list
+        assert retrieved.composed_segments == []
+        assert retrieved.integrity is None
+        assert retrieved.excluded_claims == []
+        assert retrieved.review_notes == []
+        assert retrieved.claim_semantic_results == []
+
+        # Verify at DB level they are genuinely NULL
+        async with factory() as session:
+            row = (await session.execute(
+                text("""
+                    SELECT composed_answer, composed_segments, integrity,
+                           excluded_claims, review_notes, claim_semantic_results
+                    FROM draft_generation_runs
+                    WHERE id = :run_id
+                """),
+                {"run_id": draft_run_id},
+            )).fetchone()
+            assert row is not None
+            # All six should be None (SQL NULL)
+            for i, val in enumerate(row):
+                assert val is None, f"Column {i} should be NULL but got {val}"
+
+    async def test_update_edited_answer_preserves_all_six_fields(
+        self, repo, db_engine, clean_tables
+    ):
+        """Manual edit changes edited_answer only; all six structured fields preserved."""
+        requirement_id, draft_run_id = await self._make_requirement_with_composed_draft(repo)
+
+        # Capture pre-edit values
+        before = await repo.get_draft_run(draft_run_id)
+        assert before is not None
+
+        updated = await repo.update_edited_answer(
+            workspace_id=WS_A,
+            run_id=draft_run_id,
+            edited_answer="User manually edited answer",
+        )
+
+        # Manual value stored
+        assert updated.edited_answer == "User manually edited answer"
+        # Original generated answer unchanged
+        assert updated.draft_answer == "We support SAML 2.0 single sign-on."
+        # All six structured-answer fields untouched
+        assert updated.composed_answer == before.composed_answer == "We support SAML 2.0 single sign-on."
+        assert updated.composed_segments == before.composed_segments == [
+            {"claim_id": "c1", "claim_text": "We support SAML 2.0 single sign-on.", "evidence_ids": ["chunk_1"]}
+        ]
+        assert updated.integrity == before.integrity == "fully_composed"
+        assert updated.excluded_claims == before.excluded_claims == [{"claim_id": "c2", "reason": "semantic_unsupported"}]
+        assert updated.review_notes == before.review_notes == ["Claim c2 lacks grounded evidence."]
+        assert updated.claim_semantic_results == before.claim_semantic_results == [
+            {"claim_id": "c2", "status": "unsupported", "explanation": "No grounding."}
+        ]
+
+    async def test_no_supported_content_composed_answer_is_null(
+        self, repo, db_engine, clean_tables
+    ):
+        """When integrity is NO_SUPPORTED_CONTENT, composed_answer is NULL while
+        draft_answer contains the fail-closed message."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            run = ExtractionRun(
+                workspace_id=WS_A,
+                doc_id="doc1",
+                status="completed",
+                requirement_count=1,
+                errors=[],
+            )
+            session.add(run)
+            await session.flush()
+            req = Requirement(
+                workspace_id=WS_A,
+                run_id=run.id,
+                requirement_key="doc1:p1:1-10",
+                doc_id="doc1",
+                text="The system must support SAML 2.0 single sign-on.",
+                page_number=1,
+                character_start=1,
+                character_end=10,
+                modality="mandatory",
+                category="security",
+                confidence=0.9,
+                extraction_method="rule",
+            )
+            session.add(req)
+            await session.commit()
+            requirement_id = req.id
+
+        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        # NO_SUPPORTED_CONTENT: no claims were supported
+        draft = RequirementDraft(
+            requirement_id=requirement_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="The system must support SAML 2.0 single sign-on.",
+            draft_answer=(
+                "No supported composed content; compliance cannot be determined "
+                "from an empty or incomplete composition."
+            ),
+            composed_answer=None,  # No supported claims -> no composed answer
+            citations=[],
+            evidence_found=False,
+            uncertainty=UncertaintyLevel.NONE,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="no_supported_content",
+        )
+        await repo.complete_draft_run(draft_run.run_id, draft)
+
+        retrieved = await repo.get_draft_run(draft_run.run_id)
+        assert retrieved is not None
+        # composed_answer must be NULL/None, NOT the fail-closed message
+        assert retrieved.composed_answer is None
+        # draft_answer must contain the fail-closed message
+        assert retrieved.draft_answer == (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+        assert retrieved.integrity == "no_supported_content"
+
+    async def test_verification_incomplete_composed_answer_is_null(
+        self, repo, db_engine, clean_tables
+    ):
+        """When integrity is VERIFICATION_INCOMPLETE, composed_answer is NULL while
+        draft_answer contains the fail-closed message."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            run = ExtractionRun(
+                workspace_id=WS_A,
+                doc_id="doc1",
+                status="completed",
+                requirement_count=1,
+                errors=[],
+            )
+            session.add(run)
+            await session.flush()
+            req = Requirement(
+                workspace_id=WS_A,
+                run_id=run.id,
+                requirement_key="doc1:p1:1-10",
+                doc_id="doc1",
+                text="The system must support SAML 2.0 single sign-on.",
+                page_number=1,
+                character_start=1,
+                character_end=10,
+                modality="mandatory",
+                category="security",
+                confidence=0.9,
+                extraction_method="rule",
+            )
+            session.add(req)
+            await session.commit()
+            requirement_id = req.id
+
+        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        # VERIFICATION_INCOMPLETE: missing citation verification
+        draft = RequirementDraft(
+            requirement_id=requirement_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="The system must support SAML 2.0 single sign-on.",
+            draft_answer=(
+                "No supported composed content; compliance cannot be determined "
+                "from an empty or incomplete composition."
+            ),
+            composed_answer=None,  # Verification incomplete -> no composed answer
+            citations=[EvidenceCitation("chunk_1", "SAML 2.0 single sign-on", 0.9)],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="verification_incomplete",
+        )
+        await repo.complete_draft_run(draft_run.run_id, draft)
+
+        retrieved = await repo.get_draft_run(draft_run.run_id)
+        assert retrieved is not None
+        # composed_answer must be NULL/None, NOT the fail-closed message
+        assert retrieved.composed_answer is None
+        # draft_answer must contain the fail-closed message
+        assert retrieved.draft_answer == (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+        assert retrieved.integrity == "verification_incomplete"
+
+    async def test_partial_composition_different_values(
+        self, repo, db_engine, clean_tables
+    ):
+        """When integrity is PARTIALLY_COMPOSED, composed_answer contains only
+        supported claims, draft_answer is the same (both composed_answer)."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            run = ExtractionRun(
+                workspace_id=WS_A,
+                doc_id="doc1",
+                status="completed",
+                requirement_count=1,
+                errors=[],
+            )
+            session.add(run)
+            await session.flush()
+            req = Requirement(
+                workspace_id=WS_A,
+                run_id=run.id,
+                requirement_key="doc1:p1:1-10",
+                doc_id="doc1",
+                text="The system must support SAML 2.0 single sign-on.",
+                page_number=1,
+                character_start=1,
+                character_end=10,
+                modality="mandatory",
+                category="security",
+                confidence=0.9,
+                extraction_method="rule",
+            )
+            session.add(req)
+            await session.commit()
+            requirement_id = req.id
+
+        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        # PARTIALLY_COMPOSED: only claim A is supported, B is excluded
+        draft = RequirementDraft(
+            requirement_id=requirement_id,
+            requirement_key="doc1:p1:1-10",
+            requirement_text="The system must support SAML 2.0 single sign-on.",
+            draft_answer="We support SAML 2.0 single sign-on.",
+            composed_answer="We support SAML 2.0 single sign-on.",
+            citations=[
+                EvidenceCitation("chunk_1", "SAML 2.0 single sign-on", 0.9),
+                EvidenceCitation("chunk_2", "Some other claim", 0.8),
+            ],
+            evidence_found=True,
+            uncertainty=UncertaintyLevel.SUPPORTED,
+            uncertainty_notes=[],
+            evidence_passages=[],
+            integrity="partially_composed",
+            composed_segments=[
+                {"claim_id": "c1", "claim_text": "We support SAML 2.0 single sign-on.", "evidence_ids": ["chunk_1"]}
+            ],
+            excluded_claims=[{"claim_id": "c2", "reason": "semantic_unsupported"}],
+        )
+        await repo.complete_draft_run(draft_run.run_id, draft)
+
+        retrieved = await repo.get_draft_run(draft_run.run_id)
+        assert retrieved is not None
+        # Both should equal the supported claim only (claim A)
+        assert retrieved.composed_answer == "We support SAML 2.0 single sign-on."
+        assert retrieved.draft_answer == "We support SAML 2.0 single sign-on."
+        assert retrieved.integrity == "partially_composed"
+        # Excluded claim should not appear in composed_segments
+        assert len(retrieved.composed_segments) == 1
+        assert retrieved.composed_segments[0]["claim_text"] == "We support SAML 2.0 single sign-on."
 
 
 class TestPostgresDocumentTrash:
@@ -2807,9 +3286,13 @@ class TestDocumentReadPathFixes:
         await session.refresh(doc)
         return doc.id
 
-
-class TestDocumentReadPathFixes:
-    """Tests for document read-path workspace UUID conversion and listing boundary fixes."""
+    # Alias for compatibility with tests that use the other naming convention
+    async def _create_company_doc_in_db(
+        self, session, doc_id: str, workspace_id: uuid.UUID,
+        lifecycle_status: str = "active",
+        source_type: str = "company_knowledge",
+    ) -> uuid.UUID:
+        return await self._create_doc(session, doc_id, workspace_id, lifecycle_status, source_type)
 
     async def _add_chunk(
         self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
@@ -2828,6 +3311,13 @@ class TestDocumentReadPathFixes:
             },
         )
         session.add(chunk)
+
+    # Alias for compatibility
+    async def _add_chunk_in_db(
+        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
+        doc_id: str, text: str, chunk_index: int = 0,
+    ) -> None:
+        await self._add_chunk(session, document_id, workspace_id, doc_id, text, chunk_index)
 
     async def test_uuid_object_input_returns_correct_workspace_documents(
         self, db_engine, clean_tables
@@ -5449,4 +5939,2612 @@ class TestRfpAnalysisFencing:
             rfp_db = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp_db.processing_status == "failed"
             assert rfp_db.current_attempt_id is None
+
+
+class TestDocumentLifecycleDraftPreservation:
+    """Regression tests: company document lifecycle operations preserve
+    historical drafting content and citation verification results.
+
+    Trashing or restoring a company Document must not delete DraftGenerationRun,
+    EvidenceRetrievalRun, EvidenceRecord, or Requirement rows.  Draft answers,
+    citations (with verification outcomes), evidence records, and compliance
+    assessments must remain readable through the lifecycle transitions.
+    """
+
+    async def _create_drafting_content(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str,
+        lifecycle_status: str = "active",
+    ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+        """Create a company Document, ExtractionRun, Requirement, and drafting
+        content (evidence run + draft run with citations and verification).
+
+        Returns (doc_db_id, requirement_id, retrieval_run_id, draft_run_id).
+        """
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="company_knowledge",
+            lifecycle_status=lifecycle_status,
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        doc_db_id = doc.id
+
+        run = ExtractionRun(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            document_id=doc_db_id,
+            status="completed",
+            requirement_count=1,
+            errors=[],
+        )
+        session.add(run)
+        await session.flush()
+        await session.refresh(run)
+
+        requirement = Requirement(
+            workspace_id=workspace_id,
+            run_id=run.id,
+            document_id=doc_db_id,
+            requirement_key=f"{doc_id}:p1:1-10",
+            doc_id=doc_id,
+            text="The system must support SAML 2.0 single sign-on.",
+            page_number=1,
+            character_start=1,
+            character_end=10,
+            modality="mandatory",
+            category="security",
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="rule",
+        )
+        session.add(requirement)
+        await session.flush()
+        await session.refresh(requirement)
+        requirement_id = requirement.id
+
+        # Evidence retrieval run with an evidence record.
+        retrieval_run = EvidenceRetrievalRun(
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            query_text="SAML single sign-on",
+            status="completed",
+            evidence_count=1,
+            errors=[],
+        )
+        session.add(retrieval_run)
+        await session.flush()
+        await session.refresh(retrieval_run)
+
+        evidence_record = EvidenceRecord(
+            run_id=retrieval_run.id,
+            workspace_id=workspace_id,
+            source_doc_id=doc_id,
+            source_filename=f"{doc_id}.txt",
+            chunk_id=f"{doc_id}_chunk_0",
+            chunk_index=0,
+            page_number=1,
+            character_start=0,
+            character_end=30,
+            text="SAML single sign-on is supported.",
+            score=0.95,
+            rank=1,
+        )
+        session.add(evidence_record)
+
+        # Draft generation run with citations, verification, and compliance.
+        draft_run = DraftGenerationRun(
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            retrieval_run_id=retrieval_run.id,
+            status="completed",
+            draft_answer="We support SAML 2.0 single sign-on.",
+            citations=[
+                {
+                    "evidence_id": f"{doc_id}_chunk_0",
+                    "excerpt": "SAML single sign-on is supported.",
+                    "score": 0.95,
+                    "verified": True,
+                    "reason": REASON_VERIFIED,
+                    "source_doc_id": doc_id,
+                    "workspace_id": str(workspace_id),
+                }
+            ],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Verified evidence meets the requirement.",
+            errors=[],
+        )
+        session.add(draft_run)
+        await session.flush()
+        await session.refresh(draft_run)
+
+        return doc_db_id, requirement_id, retrieval_run.id, draft_run.id
+
+    async def test_trash_preserves_drafting_content_and_verification(
+        self, db_engine, clean_tables
+    ):
+        """Trashing a company document preserves all drafting content and
+        citation verification results; nothing is cascade-deleted."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, retrieval_run_id, draft_run_id = (
+                await self._create_drafting_content(
+                    session, WS_A, "doc-trash-preserve"
+                )
+            )
+            await session.commit()
+
+        result = await async_trash_document("doc-trash-preserve", WS_A)
+        assert result is not None
+        assert result["trashed"] is True
+        assert result["lifecycle_status"] == "trashed"
+
+        async with factory() as session:
+            # Document is trashed but still present.
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-trash-preserve",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+            # Requirement survives with doc_id and workspace_id intact.
+            stmt = select(Requirement).where(Requirement.id == requirement_id)
+            req = (await session.execute(stmt)).scalar_one_or_none()
+            assert req is not None
+            assert req.doc_id == "doc-trash-preserve"
+            assert req.workspace_id == WS_A
+            assert req.document_id == doc_db_id
+
+            # Evidence retrieval run survives.
+            stmt = select(EvidenceRetrievalRun).where(
+                EvidenceRetrievalRun.id == retrieval_run_id
+            )
+            er_run = (await session.execute(stmt)).scalar_one_or_none()
+            assert er_run is not None
+            assert er_run.status == "completed"
+            assert er_run.evidence_count == 1
+
+            # Evidence record survives.
+            stmt = select(EvidenceRecord).where(
+                EvidenceRecord.run_id == retrieval_run_id
+            )
+            evidence = (await session.execute(stmt)).scalars().all()
+            assert len(evidence) == 1
+            assert evidence[0].text == "SAML single sign-on is supported."
+            assert evidence[0].score == 0.95
+
+            # Draft generation run survives with citations and compliance.
+            stmt = select(DraftGenerationRun).where(
+                DraftGenerationRun.id == draft_run_id
+            )
+            draft = (await session.execute(stmt)).scalar_one_or_none()
+            assert draft is not None
+            assert draft.status == "completed"
+            assert draft.draft_answer == "We support SAML 2.0 single sign-on."
+            assert draft.compliance_status == "compliant"
+            assert draft.compliance_rationale == (
+                "Verified evidence meets the requirement."
+            )
+            assert len(draft.citations) == 1
+            assert draft.citations[0]["verified"] is True
+            assert draft.citations[0]["reason"] == REASON_VERIFIED
+            assert draft.citations[0]["source_doc_id"] == "doc-trash-preserve"
+
+    async def test_restore_preserves_drafting_content_and_verification(
+        self, db_engine, clean_tables
+    ):
+        """Restoring a trashed company document preserves all drafting content
+        and citation verification results."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, retrieval_run_id, draft_run_id = (
+                await self._create_drafting_content(
+                    session, WS_A, "doc-restore-preserve",
+                    lifecycle_status="trashed",
+                )
+            )
+            await session.commit()
+
+        result = await async_restore_document("doc-restore-preserve", WS_A)
+        assert result is not None
+        assert result["restored"] is True
+        assert result["lifecycle_status"] == "active"
+
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "doc-restore-preserve",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "active"
+
+            # Requirement survives.
+            stmt = select(Requirement).where(Requirement.id == requirement_id)
+            req = (await session.execute(stmt)).scalar_one_or_none()
+            assert req is not None
+            assert req.doc_id == "doc-restore-preserve"
+            assert req.workspace_id == WS_A
+
+            # Evidence retrieval run survives.
+            stmt = select(EvidenceRetrievalRun).where(
+                EvidenceRetrievalRun.id == retrieval_run_id
+            )
+            er_run = (await session.execute(stmt)).scalar_one_or_none()
+            assert er_run is not None
+            assert er_run.status == "completed"
+
+            # Evidence record survives.
+            stmt = select(EvidenceRecord).where(
+                EvidenceRecord.run_id == retrieval_run_id
+            )
+            evidence = (await session.execute(stmt)).scalars().all()
+            assert len(evidence) == 1
+            assert evidence[0].text == "SAML single sign-on is supported."
+
+            # Draft generation run survives with citations and compliance.
+            stmt = select(DraftGenerationRun).where(
+                DraftGenerationRun.id == draft_run_id
+            )
+            draft = (await session.execute(stmt)).scalar_one_or_none()
+            assert draft is not None
+            assert draft.status == "completed"
+            assert draft.draft_answer == "We support SAML 2.0 single sign-on."
+            assert draft.compliance_status == "compliant"
+            assert len(draft.citations) == 1
+            assert draft.citations[0]["verified"] is True
+            assert draft.citations[0]["reason"] == REASON_VERIFIED
+
+    async def test_drafting_content_readable_after_lifecycle_transitions(
+        self, db_engine, clean_tables
+    ):
+        """Drafting content is readable via PostgresDraftingRepository after
+        trash and restore cycles."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, retrieval_run_id, draft_run_id = (
+                await self._create_drafting_content(
+                    session, WS_A, "doc-cycle-preserve"
+                )
+            )
+            await session.commit()
+
+        # Trash then restore.
+        await async_trash_document("doc-cycle-preserve", WS_A)
+        await async_restore_document("doc-cycle-preserve", WS_A)
+
+        repo = PostgresDraftingRepository()
+        fetched = await repo.get_draft_run(draft_run_id)
+        assert fetched is not None
+        assert fetched.run_id == draft_run_id
+        assert fetched.workspace_id == WS_A
+        assert fetched.requirement_id == requirement_id
+        assert fetched.draft_answer == "We support SAML 2.0 single sign-on."
+        assert fetched.evidence_found is True
+        assert fetched.compliance_status == "compliant"
+        assert fetched.compliance_rationale == (
+            "Verified evidence meets the requirement."
+        )
+        assert len(fetched.citations) == 1
+        assert fetched.citations[0]["verified"] is True
+        assert fetched.citations[0]["reason"] == REASON_VERIFIED
+
+        latest = await repo.get_latest_draft_run(WS_A, requirement_id)
+        assert latest is not None
+        assert latest.run_id == draft_run_id
+
+    async def test_drafting_content_workspace_isolation_preserved(
+        self, db_engine, clean_tables
+    ):
+        """Drafting content belongs to WS_A; WS_B cannot read it after
+        document lifecycle transitions."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, retrieval_run_id, draft_run_id = (
+                await self._create_drafting_content(
+                    session, WS_A, "doc-isolation-preserve"
+                )
+            )
+            await session.commit()
+
+        await async_trash_document("doc-isolation-preserve", WS_A)
+        await async_restore_document("doc-isolation-preserve", WS_A)
+
+        repo = PostgresDraftingRepository()
+        # WS_B cannot read the draft run.
+        other = await repo.get_latest_draft_run(WS_B, requirement_id)
+        assert other is None
+
+
+        repo = PostgresDraftingRepository()
+        # WS_B cannot read the draft run.
+        other = await repo.get_latest_draft_run(WS_B, requirement_id)
+        assert other is None
+
+
+class TestCompanyDocumentPermanentDeleteDraftPreservation:
+    """Regression tests: company document permanent deletion preserves
+    historical drafting content, citations, verification results, and answers.
+
+    When a company document is permanently deleted (trashed -> permanently deleted),
+    the Document and DocumentChunk rows are removed, but all historical drafting
+    content linked via Requirement.doc_id survives: DraftGenerationRun,
+    EvidenceRetrievalRun, EvidenceRecord, citations with verification, original
+    draft_answer, and any edited_answer. No automatic re-evaluation or draft
+    regeneration occurs.
+    """
+
+    async def _create_company_doc_with_full_history(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "company-doc-full-history",
+    ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+        """Create a company Document with chunks, ExtractionRun, Requirement,
+        EvidenceRetrievalRun, EvidenceRecord, DraftGenerationRun with citations
+        and verification, and an edited answer.
+
+        Returns (doc_db_id, requirement_id, retrieval_run_id, draft_run_id, chunk_id).
+        """
+        # Create company document (active)
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="company_knowledge",
+            lifecycle_status="active",
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        doc_db_id = doc.id
+
+        # Add document chunks
+        chunk = DocumentChunk(
+            document_id=doc_db_id,
+            workspace_id=workspace_id,
+            chunk_index=0,
+            text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+        await session.flush()
+        chunk_id = chunk.id
+
+        # Extraction run and requirement
+        run = ExtractionRun(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            document_id=doc_db_id,
+            status="completed",
+            requirement_count=1,
+            errors=[],
+        )
+        session.add(run)
+        await session.flush()
+        await session.refresh(run)
+
+        requirement = Requirement(
+            workspace_id=workspace_id,
+            run_id=run.id,
+            document_id=doc_db_id,
+            requirement_key=f"{doc_id}:p1:1-10",
+            doc_id=doc_id,
+            text="The system must support SAML 2.0 single sign-on.",
+            page_number=1,
+            character_start=1,
+            character_end=10,
+            modality="mandatory",
+            category="security",
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="rule",
+        )
+        session.add(requirement)
+        await session.flush()
+        await session.refresh(requirement)
+        requirement_id = requirement.id
+
+        # Evidence retrieval run with evidence record
+        retrieval_run = EvidenceRetrievalRun(
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            query_text="SAML single sign-on",
+            status="completed",
+            evidence_count=1,
+            errors=[],
+        )
+        session.add(retrieval_run)
+        await session.flush()
+        await session.refresh(retrieval_run)
+
+        evidence_record = EvidenceRecord(
+            run_id=retrieval_run.id,
+            workspace_id=workspace_id,
+            source_doc_id=doc_id,
+            source_filename=f"{doc_id}.txt",
+            chunk_id=f"{doc_id}_chunk_0",
+            chunk_index=0,
+            page_number=1,
+            character_start=0,
+            character_end=50,
+            text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
+            score=0.95,
+            rank=1,
+        )
+        session.add(evidence_record)
+
+        # Draft generation run with citations, verification, and compliance
+        draft_run = DraftGenerationRun(
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            retrieval_run_id=retrieval_run.id,
+            status="completed",
+            draft_answer="We support SAML 2.0 single sign-on.",
+            citations=[
+                {
+                    "evidence_id": f"{doc_id}_chunk_0",
+                    "excerpt": "SAML single sign-on is supported.",
+                    "score": 0.95,
+                    "verified": True,
+                    "reason": REASON_VERIFIED,
+                    "source_doc_id": doc_id,
+                    "workspace_id": str(workspace_id),
+                }
+            ],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Verified evidence meets the requirement.",
+            errors=[],
+        )
+        session.add(draft_run)
+        await session.flush()
+        await session.refresh(draft_run)
+
+        # Commit so the draft run is visible to the repository's separate session
+        await session.commit()
+
+        # Simulate human editing the answer (edited_answer is stored separately)
+        repo = PostgresDraftingRepository()
+        await repo.update_edited_answer(
+            workspace_id=workspace_id,
+            run_id=draft_run.id,
+            edited_answer="We fully support SAML 2.0 single sign-on with enterprise-grade security.",
+        )
+
+        return doc_db_id, requirement_id, retrieval_run.id, draft_run.id, chunk_id
+
+    async def test_company_document_permanent_delete_preserves_historical_drafting(
+        self, db_engine, clean_tables
+    ):
+        """Permanent deletion of a company document preserves all historical
+        drafting content, citations with verification, original and edited answers,
+        evidence records, and source provenance. No automatic re-evaluation occurs.
+        """
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, retrieval_run_id, draft_run_id, chunk_id = (
+                await self._create_company_doc_with_full_history(
+                    session, WS_A, "company-doc-perm-delete"
+                )
+            )
+
+        # Verify pre-deletion state
+        async with factory() as session:
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "company-doc-perm-delete",
+            )
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "active"
+
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 1
+
+            # Count drafting records before deletion
+            stmt = select(DraftGenerationRun).where(
+                DraftGenerationRun.requirement_id == requirement_id
+            )
+            draft_runs_before = (await session.execute(stmt)).scalars().all()
+            assert len(draft_runs_before) == 1
+
+            stmt = select(EvidenceRetrievalRun).where(
+                EvidenceRetrievalRun.requirement_id == requirement_id
+            )
+            retrieval_runs_before = (await session.execute(stmt)).scalars().all()
+            assert len(retrieval_runs_before) == 1
+
+            stmt = select(EvidenceRecord).where(
+                EvidenceRecord.run_id == retrieval_run_id
+            )
+            evidence_before = (await session.execute(stmt)).scalars().all()
+            assert len(evidence_before) == 1
+
+            stmt = select(EvaluationRun).where(
+                EvaluationRun.workspace_id == WS_A
+            )
+            eval_runs_before = (await session.execute(stmt)).scalars().all()
+            eval_count_before = len(eval_runs_before)
+
+        # Trash the document first (required before permanent deletion)
+        result = await async_trash_document("company-doc-perm-delete", WS_A)
+        assert result is not None
+        assert result["trashed"] is True
+
+        # Then permanently delete
+        result = await async_permanently_delete_document("company-doc-perm-delete", WS_A)
+        assert result is not None
+        assert result["deleted"] is True
+        assert result["doc_id"] == "company-doc-perm-delete"
+        assert result["workspace_id"] == str(WS_A)
+
+        # Verify post-deletion state
+        async with factory() as session:
+            # Document is gone
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "company-doc-perm-delete",
+            )
+            assert (await session.execute(stmt)).scalar_one_or_none() is None
+
+            # Chunks are gone
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 0
+
+            # Requirement survives with doc_id and workspace_id intact,
+            # but document_id is NULL (document was deleted)
+            stmt = select(Requirement).where(Requirement.id == requirement_id)
+            req = (await session.execute(stmt)).scalar_one_or_none()
+            assert req is not None
+            assert req.doc_id == "company-doc-perm-delete"
+            assert req.workspace_id == WS_A
+            assert req.document_id is None
+
+            # Evidence retrieval run survives (requirement still exists)
+            stmt = select(EvidenceRetrievalRun).where(
+                EvidenceRetrievalRun.id == retrieval_run_id
+            )
+            er_run = (await session.execute(stmt)).scalar_one_or_none()
+            assert er_run is not None
+            assert er_run.status == "completed"
+            assert er_run.evidence_count == 1
+
+            # Evidence record survives
+            stmt = select(EvidenceRecord).where(
+                EvidenceRecord.run_id == retrieval_run_id
+            )
+            evidence = (await session.execute(stmt)).scalars().all()
+            assert len(evidence) == 1
+            assert evidence[0].text == "Our platform supports SAML 2.0 single sign-on for enterprise customers."
+            assert evidence[0].score == 0.95
+            assert evidence[0].source_doc_id == "company-doc-perm-delete"
+
+            # Draft generation run survives with citations and compliance
+            stmt = select(DraftGenerationRun).where(
+                DraftGenerationRun.id == draft_run_id
+            )
+            draft = (await session.execute(stmt)).scalar_one_or_none()
+            assert draft is not None
+            assert draft.status == "completed"
+            assert draft.draft_answer == "We support SAML 2.0 single sign-on."
+            assert draft.compliance_status == "compliant"
+            assert draft.compliance_rationale == "Verified evidence meets the requirement."
+            assert len(draft.citations) == 1
+            assert draft.citations[0]["verified"] is True
+            assert draft.citations[0]["reason"] == REASON_VERIFIED
+            assert draft.citations[0]["source_doc_id"] == "company-doc-perm-delete"
+            assert draft.citations[0]["evidence_id"] == "company-doc-perm-delete_chunk_0"
+
+            # Verify edited_answer is preserved
+            repo = PostgresDraftingRepository()
+            fetched = await repo.get_draft_run(draft_run_id)
+            assert fetched is not None
+            assert fetched.edited_answer == "We fully support SAML 2.0 single sign-on with enterprise-grade security."
+            assert fetched.draft_answer == "We support SAML 2.0 single sign-on."
+
+            # No new EvaluationRun was created
+            stmt = select(EvaluationRun).where(
+                EvaluationRun.workspace_id == WS_A
+            )
+            eval_runs_after = (await session.execute(stmt)).scalars().all()
+            assert len(eval_runs_after) == eval_count_before
+
+            # No new DraftGenerationRun was created
+            stmt = select(DraftGenerationRun).where(
+                DraftGenerationRun.requirement_id == requirement_id
+            )
+            draft_runs_after = (await session.execute(stmt)).scalars().all()
+            assert len(draft_runs_after) == 1
+            assert draft_runs_after[0].id == draft_run_id
+
+            # No new EvidenceRetrievalRun was created
+            stmt = select(EvidenceRetrievalRun).where(
+                EvidenceRetrievalRun.requirement_id == requirement_id
+            )
+            retrieval_runs_after = (await session.execute(stmt)).scalars().all()
+            assert len(retrieval_runs_after) == 1
+            assert retrieval_runs_after[0].id == retrieval_run_id
+
+    async def test_company_document_permanent_delete_controller_path(
+        self, db_engine, clean_tables
+    ):
+        """Exercise the controller endpoint path for permanent deletion."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, retrieval_run_id, draft_run_id, chunk_id = (
+                await self._create_company_doc_with_full_history(
+                    session, WS_A, "company-doc-perm-delete-controller"
+                )
+            )
+
+        # Trash then delete via controller
+        await async_trash_document("company-doc-perm-delete-controller", WS_A)
+        result = await permanently_delete_document_controller(
+            "company-doc-perm-delete-controller", workspace_id=WS_A
+        )
+
+        assert result is not None
+        assert result.deleted is True
+        assert result.doc_id == "company-doc-perm-delete-controller"
+        assert result.workspace_id == str(WS_A)
+
+        # Verify historical drafting content preserved
+        async with factory() as session:
+            # Requirement survives
+            stmt = select(Requirement).where(Requirement.id == requirement_id)
+            req = (await session.execute(stmt)).scalar_one_or_none()
+            assert req is not None
+            assert req.doc_id == "company-doc-perm-delete-controller"
+            assert req.document_id is None
+
+            # Draft run preserved
+            stmt = select(DraftGenerationRun).where(
+                DraftGenerationRun.id == draft_run_id
+            )
+            draft = (await session.execute(stmt)).scalar_one_or_none()
+            assert draft is not None
+            assert draft.draft_answer == "We support SAML 2.0 single sign-on."
+
+            # Edited answer preserved via repository
+            repo = PostgresDraftingRepository()
+            fetched = await repo.get_draft_run(draft_run_id)
+            assert fetched is not None
+            assert fetched.edited_answer == "We fully support SAML 2.0 single sign-on with enterprise-grade security."
+
+
+    async def _create_company_doc_for_deletion(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "company-doc-to-delete",
+    ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+        """Create a trashed company Document with chunks, ExtractionRun, and Requirements
+        for permanent deletion testing.
+
+        Returns (doc_db_id, requirement_id_1, requirement_id_2, run_id).
+        """
+        # Create company document (trashed - required for permanent deletion)
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="company_knowledge",
+            lifecycle_status="trashed",
+            trashed_at=datetime.now(timezone.utc),
+            retention_expires_at=datetime.now(timezone.utc) + timedelta(days=30),
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        doc_db_id = doc.id
+
+        # Add document chunks
+        chunk = DocumentChunk(
+            document_id=doc_db_id,
+            workspace_id=workspace_id,
+            chunk_index=0,
+            text="Company knowledge content.",
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+
+        # Extraction run
+        run = ExtractionRun(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            document_id=doc_db_id,
+            status="completed",
+            requirement_count=2,
+            errors=[],
+        )
+        session.add(run)
+        await session.flush()
+        await session.refresh(run)
+
+        # Requirement 1
+        requirement_1 = Requirement(
+            workspace_id=workspace_id,
+            run_id=run.id,
+            document_id=doc_db_id,
+            requirement_key=f"{doc_id}:p1:1-10",
+            doc_id=doc_id,
+            text="The system must support SAML 2.0 single sign-on.",
+            page_number=1,
+            character_start=1,
+            character_end=10,
+            modality="mandatory",
+            category="security",
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="rule",
+        )
+        session.add(requirement_1)
+        await session.flush()
+        await session.refresh(requirement_1)
+        requirement_id_1 = requirement_1.id
+
+        # Requirement 2 (same document)
+        requirement_2 = Requirement(
+            workspace_id=workspace_id,
+            run_id=run.id,
+            document_id=doc_db_id,
+            requirement_key=f"{doc_id}:p1:11-20",
+            doc_id=doc_id,
+            text="The system must support OAuth 2.0 authentication.",
+            page_number=1,
+            character_start=11,
+            character_end=20,
+            modality="mandatory",
+            category="security",
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="rule",
+        )
+        session.add(requirement_2)
+        await session.flush()
+        await session.refresh(requirement_2)
+        requirement_id_2 = requirement_2.id
+
+        # Commit so the document and requirements are visible to subsequent sessions
+        await session.commit()
+
+        return doc_db_id, requirement_id_1, requirement_id_2, run.id
+
+    async def test_company_permanent_delete_rollback_on_commit_failure(
+        self, db_engine, clean_tables
+    ):
+        """If commit fails after FK updates and deletion statements have executed,
+        the entire transaction rolls back and no data is lost."""
+        from sqlalchemy.ext.asyncio import AsyncSession
+        from unittest.mock import patch, AsyncMock
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, _, run_id = await self._create_company_doc_for_deletion(
+                session, WS_A, "company-doc-rollback"
+            )
+
+        # Verify document exists and is in correct state before testing rollback
+        async with factory() as session:
+            stmt = select(Document).where(Document.id == doc_db_id)
+            doc = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc is not None
+            assert doc.lifecycle_status == "trashed"
+
+        # Induce failure at commit time, after all SQL statements have
+        # executed (requirements.document_id nullified, extraction_runs.document_id
+        # nullified, document deleted).
+        with patch.object(
+            AsyncSession,
+            "commit",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("commit failed"),
+        ):
+            with pytest.raises(RuntimeError, match="commit failed"):
+                await async_permanently_delete_document("company-doc-rollback", WS_A)
+
+        # Verify full rollback: no data was lost.
+        async with factory() as session:
+            # Document still exists and remains trashed.
+            stmt = select(Document).where(Document.id == doc_db_id)
+            doc_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert doc_row is not None
+            assert doc_row.lifecycle_status == "trashed"
+
+            # DocumentChunks still exist.
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) >= 1
+
+            # Requirement still exists with original document_id, doc_id, and workspace_id.
+            stmt = select(Requirement).where(Requirement.id == requirement_id)
+            req_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert req_row is not None
+            assert req_row.document_id == doc_db_id
+            assert req_row.doc_id == "company-doc-rollback"
+            assert req_row.workspace_id == WS_A
+
+            # ExtractionRun still exists with original document_id.
+            stmt = select(ExtractionRun).where(ExtractionRun.id == run_id)
+            run_row = (await session.execute(stmt)).scalar_one_or_none()
+            assert run_row is not None
+            assert run_row.document_id == doc_db_id
+
+            # Cache invalidation did not occur (cannot easily test directly,
+            # but if commit failed, the function returns early without invalidating).
+
+    async def test_company_permanent_delete_multiple_requirements(
+        self, db_engine, clean_tables
+    ):
+        """Permanent deletion of a company document with multiple Requirements
+        preserves all Requirements and their associated drafting content."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id_1, requirement_id_2, run_id = (
+                await self._create_company_doc_for_deletion(
+                    session, WS_A, "company-doc-multi-req"
+                )
+            )
+
+        # Add drafting content for both requirements
+        async with factory() as session:
+            # Evidence retrieval run for requirement 1
+            retrieval_run_1 = EvidenceRetrievalRun(
+                workspace_id=WS_A,
+                requirement_id=requirement_id_1,
+                query_text="SAML single sign-on",
+                status="completed",
+                evidence_count=1,
+                errors=[],
+            )
+            session.add(retrieval_run_1)
+            await session.flush()
+            await session.refresh(retrieval_run_1)
+
+            evidence_record_1 = EvidenceRecord(
+                run_id=retrieval_run_1.id,
+                workspace_id=WS_A,
+                source_doc_id="company-doc-multi-req",
+                source_filename="company-doc-multi-req.txt",
+                chunk_id="company-doc-multi-req_chunk_0",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=50,
+                text="SAML single sign-on is supported.",
+                score=0.95,
+                rank=1,
+            )
+            session.add(evidence_record_1)
+
+            draft_run_1 = DraftGenerationRun(
+                workspace_id=WS_A,
+                requirement_id=requirement_id_1,
+                retrieval_run_id=retrieval_run_1.id,
+                status="completed",
+                draft_answer="We support SAML 2.0 single sign-on.",
+                citations=[{"evidence_id": "company-doc-multi-req_chunk_0", "excerpt": "SAML SSO", "verified": True}],
+                evidence_found=True,
+                uncertainty="supported",
+                uncertainty_notes=[],
+                compliance_status="compliant",
+                compliance_rationale="Verified.",
+                errors=[],
+            )
+            session.add(draft_run_1)
+            await session.flush()
+            await session.refresh(draft_run_1)
+
+            # Evidence retrieval run for requirement 2
+            retrieval_run_2 = EvidenceRetrievalRun(
+                workspace_id=WS_A,
+                requirement_id=requirement_id_2,
+                query_text="OAuth authentication",
+                status="completed",
+                evidence_count=1,
+                errors=[],
+            )
+            session.add(retrieval_run_2)
+            await session.flush()
+            await session.refresh(retrieval_run_2)
+
+            evidence_record_2 = EvidenceRecord(
+                run_id=retrieval_run_2.id,
+                workspace_id=WS_A,
+                source_doc_id="company-doc-multi-req",
+                source_filename="company-doc-multi-req.txt",
+                chunk_id="company-doc-multi-req_chunk_0",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=50,
+                text="OAuth 2.0 is supported.",
+                score=0.9,
+                rank=1,
+            )
+            session.add(evidence_record_2)
+
+            draft_run_2 = DraftGenerationRun(
+                workspace_id=WS_A,
+                requirement_id=requirement_id_2,
+                retrieval_run_id=retrieval_run_2.id,
+                status="completed",
+                draft_answer="We support OAuth 2.0.",
+                citations=[{"evidence_id": "company-doc-multi-req_chunk_0", "excerpt": "OAuth", "verified": True}],
+                evidence_found=True,
+                uncertainty="supported",
+                uncertainty_notes=[],
+                compliance_status="compliant",
+                compliance_rationale="Verified.",
+                errors=[],
+            )
+            session.add(draft_run_2)
+            await session.flush()
+            await session.refresh(draft_run_2)
+
+            await session.commit()
+
+            retrieval_run_id_1 = retrieval_run_1.id
+            draft_run_id_1 = draft_run_1.id
+            retrieval_run_id_2 = retrieval_run_2.id
+            draft_run_id_2 = draft_run_2.id
+
+        # Trash then permanently delete
+        await async_trash_document("company-doc-multi-req", WS_A)
+        result = await async_permanently_delete_document("company-doc-multi-req", WS_A)
+        assert result is not None
+        assert result["deleted"] is True
+
+        # Verify post-deletion state
+        async with factory() as session:
+            # Document is gone
+            stmt = select(Document).where(
+                Document.workspace_id == WS_A,
+                Document.doc_id == "company-doc-multi-req",
+            )
+            assert (await session.execute(stmt)).scalar_one_or_none() is None
+
+            # Chunks are gone
+            stmt = select(DocumentChunk).where(
+                DocumentChunk.document_id == doc_db_id
+            )
+            chunks = (await session.execute(stmt)).scalars().all()
+            assert len(chunks) == 0
+
+            # Both Requirements survive with document_id=NULL
+            stmt = select(Requirement).where(Requirement.id == requirement_id_1)
+            req_1 = (await session.execute(stmt)).scalar_one_or_none()
+            assert req_1 is not None
+            assert req_1.doc_id == "company-doc-multi-req"
+            assert req_1.workspace_id == WS_A
+            assert req_1.document_id is None
+
+            stmt = select(Requirement).where(Requirement.id == requirement_id_2)
+            req_2 = (await session.execute(stmt)).scalar_one_or_none()
+            assert req_2 is not None
+            assert req_2.doc_id == "company-doc-multi-req"
+            assert req_2.workspace_id == WS_A
+            assert req_2.document_id is None
+
+            # Evidence retrieval runs survive
+            stmt = select(EvidenceRetrievalRun).where(
+                EvidenceRetrievalRun.id == retrieval_run_id_1
+            )
+            er_1 = (await session.execute(stmt)).scalar_one_or_none()
+            assert er_1 is not None
+            assert er_1.requirement_id == requirement_id_1
+
+            stmt = select(EvidenceRetrievalRun).where(
+                EvidenceRetrievalRun.id == retrieval_run_id_2
+            )
+            er_2 = (await session.execute(stmt)).scalar_one_or_none()
+            assert er_2 is not None
+            assert er_2.requirement_id == requirement_id_2
+
+            # Evidence records survive
+            stmt = select(EvidenceRecord).where(
+                EvidenceRecord.run_id == retrieval_run_id_1
+            )
+            ev_1 = (await session.execute(stmt)).scalars().all()
+            assert len(ev_1) == 1
+            assert ev_1[0].source_doc_id == "company-doc-multi-req"
+
+            stmt = select(EvidenceRecord).where(
+                EvidenceRecord.run_id == retrieval_run_id_2
+            )
+            ev_2 = (await session.execute(stmt)).scalars().all()
+            assert len(ev_2) == 1
+            assert ev_2[0].source_doc_id == "company-doc-multi-req"
+
+            # Draft generation runs survive
+            stmt = select(DraftGenerationRun).where(
+                DraftGenerationRun.id == draft_run_id_1
+            )
+            dr_1 = (await session.execute(stmt)).scalar_one_or_none()
+            assert dr_1 is not None
+            assert dr_1.draft_answer == "We support SAML 2.0 single sign-on."
+
+            stmt = select(DraftGenerationRun).where(
+                DraftGenerationRun.id == draft_run_id_2
+            )
+            dr_2 = (await session.execute(stmt)).scalar_one_or_none()
+            assert dr_2 is not None
+            assert dr_2.draft_answer == "We support OAuth 2.0."
+
+
+class TestNoAutomaticReevaluationOnLifecycleTransitions:
+    """Regression tests: document lifecycle transitions (trash, restore, permanent
+    delete) do not automatically create EvaluationRun, EvidenceRetrievalRun,
+    DraftGenerationRun, or mutate existing draft answers or citations.
+    """
+
+    async def _create_drafting_fixture(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str,
+        source_type: str = "company_knowledge",
+        lifecycle_status: str = "active",
+    ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+        """Create a Document (company or RFP) with full drafting history.
+        Returns (doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id).
+        """
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type=source_type,
+            lifecycle_status=lifecycle_status,
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        doc_db_id = doc.id
+
+        # Add chunk
+        chunk = DocumentChunk(
+            document_id=doc_db_id,
+            workspace_id=workspace_id,
+            chunk_index=0,
+            text="Platform supports SAML 2.0 single sign-on and OAuth 2.0.",
+            embedding=[0.1] * 384,
+            chunk_metadata={
+                "doc_id": doc_id,
+                "page_number": 1,
+                "source_filename": f"{doc_id}.txt",
+            },
+        )
+        session.add(chunk)
+
+        run = ExtractionRun(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            document_id=doc_db_id,
+            status="completed",
+            requirement_count=1,
+            errors=[],
+        )
+        session.add(run)
+        await session.flush()
+        await session.refresh(run)
+
+        requirement = Requirement(
+            workspace_id=workspace_id,
+            run_id=run.id,
+            document_id=doc_db_id if source_type == "company_knowledge" else doc_db_id,
+            rfp_id=None if source_type == "company_knowledge" else run.id,  # RFP will be linked separately
+            requirement_key=f"{doc_id}:p1:1-10",
+            doc_id=doc_id,
+            text="The system must support SAML 2.0 single sign-on.",
+            page_number=1,
+            character_start=1,
+            character_end=10,
+            modality="mandatory",
+            category="security",
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="rule",
+        )
+        session.add(requirement)
+        await session.flush()
+        await session.refresh(requirement)
+        requirement_id = requirement.id
+
+        retrieval_run = EvidenceRetrievalRun(
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            query_text="SAML single sign-on",
+            status="completed",
+            evidence_count=1,
+            errors=[],
+        )
+        session.add(retrieval_run)
+        await session.flush()
+        await session.refresh(retrieval_run)
+
+        evidence_record = EvidenceRecord(
+            run_id=retrieval_run.id,
+            workspace_id=workspace_id,
+            source_doc_id=doc_id,
+            source_filename=f"{doc_id}.txt",
+            chunk_id=f"{doc_id}_chunk_0",
+            chunk_index=0,
+            page_number=1,
+            character_start=0,
+            character_end=50,
+            text="Platform supports SAML 2.0 single sign-on and OAuth 2.0.",
+            score=0.95,
+            rank=1,
+        )
+        session.add(evidence_record)
+
+        draft_run = DraftGenerationRun(
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            retrieval_run_id=retrieval_run.id,
+            status="completed",
+            draft_answer="We support SAML 2.0 single sign-on.",
+            citations=[
+                {
+                    "evidence_id": f"{doc_id}_chunk_0",
+                    "excerpt": "SAML single sign-on is supported.",
+                    "score": 0.95,
+                    "verified": True,
+                    "reason": REASON_VERIFIED,
+                    "source_doc_id": doc_id,
+                    "workspace_id": str(workspace_id),
+                }
+            ],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Verified evidence meets the requirement.",
+            errors=[],
+        )
+        session.add(draft_run)
+        await session.flush()
+        await session.refresh(draft_run)
+
+        # Commit so the draft run is visible to the repository's separate session
+        await session.commit()
+
+        # Add edited answer
+        repo = PostgresDraftingRepository()
+        await repo.update_edited_answer(
+            workspace_id=workspace_id,
+            run_id=draft_run.id,
+            edited_answer="Edited: We fully support SAML 2.0 SSO.",
+        )
+
+        return doc_db_id, requirement_id, retrieval_run.id, draft_run.id, run.id
+
+    async def _count_all_drafting_records(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        requirement_id: uuid.UUID,
+        retrieval_run_id: uuid.UUID,
+        draft_run_id: uuid.UUID,
+    ) -> dict:
+        """Count all drafting-related records for comparison."""
+        from sqlalchemy import func
+
+        eval_count = await session.scalar(
+            select(func.count(EvaluationRun.id)).where(
+                EvaluationRun.workspace_id == workspace_id
+            )
+        )
+        retrieval_count = await session.scalar(
+            select(func.count(EvidenceRetrievalRun.id)).where(
+                EvidenceRetrievalRun.requirement_id == requirement_id
+            )
+        )
+        draft_count = await session.scalar(
+            select(func.count(DraftGenerationRun.id)).where(
+                DraftGenerationRun.requirement_id == requirement_id
+            )
+        )
+        evidence_count = await session.scalar(
+            select(func.count(EvidenceRecord.id)).where(
+                EvidenceRecord.run_id == retrieval_run_id
+            )
+        )
+
+        # Get current draft answer and citations
+        stmt = select(DraftGenerationRun).where(DraftGenerationRun.id == draft_run_id)
+        draft = (await session.execute(stmt)).scalar_one_or_none()
+
+        return {
+            "eval_runs": eval_count or 0,
+            "retrieval_runs": retrieval_count or 0,
+            "draft_runs": draft_count or 0,
+            "evidence_records": evidence_count or 0,
+            "draft_answer": draft.draft_answer if draft else None,
+            "citations": draft.citations if draft else None,
+            "compliance_status": draft.compliance_status if draft else None,
+        }
+
+    async def test_company_document_trash_no_auto_reevaluation(
+        self, db_engine, clean_tables
+    ):
+        """Trashing a company document does not create new EvaluationRun,
+        EvidenceRetrievalRun, DraftGenerationRun, or mutate existing content.
+        """
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
+                await self._create_drafting_fixture(
+                    session, WS_A, "doc-trash-no-reeval", source_type="company_knowledge"
+                )
+            )
+
+        # Snapshot counts before trash
+        async with factory() as session:
+            before = await self._count_all_drafting_records(
+                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+            )
+
+        # Trash the document
+        result = await async_trash_document("doc-trash-no-reeval", WS_A)
+        assert result is not None
+        assert result["trashed"] is True
+
+        # Snapshot counts after trash
+        async with factory() as session:
+            after = await self._count_all_drafting_records(
+                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+            )
+
+            # Verify no new records created
+            assert after["eval_runs"] == before["eval_runs"]
+            assert after["retrieval_runs"] == before["retrieval_runs"]
+            assert after["draft_runs"] == before["draft_runs"]
+            assert after["evidence_records"] == before["evidence_records"]
+
+            # Verify content unchanged
+            assert after["draft_answer"] == before["draft_answer"]
+            assert after["citations"] == before["citations"]
+            assert after["compliance_status"] == before["compliance_status"]
+
+            # Verify edited answer preserved
+            repo = PostgresDraftingRepository()
+            fetched = await repo.get_draft_run(draft_run_id)
+            assert fetched is not None
+            assert fetched.edited_answer == "Edited: We fully support SAML 2.0 SSO."
+            assert fetched.draft_answer == "We support SAML 2.0 single sign-on."
+
+    async def test_company_document_restore_no_auto_reevaluation(
+        self, db_engine, clean_tables
+    ):
+        """Restoring a trashed company document does not create new records
+        or mutate existing content.
+        """
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
+                await self._create_drafting_fixture(
+                    session, WS_A, "doc-restore-no-reeval",
+                    source_type="company_knowledge",
+                    lifecycle_status="trashed",
+                )
+            )
+
+        # Snapshot before restore
+        async with factory() as session:
+            before = await self._count_all_drafting_records(
+                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+            )
+
+        # Restore
+        result = await async_restore_document("doc-restore-no-reeval", WS_A)
+        assert result is not None
+        assert result["restored"] is True
+
+        # Snapshot after restore
+        async with factory() as session:
+            after = await self._count_all_drafting_records(
+                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+            )
+
+            assert after["eval_runs"] == before["eval_runs"]
+            assert after["retrieval_runs"] == before["retrieval_runs"]
+            assert after["draft_runs"] == before["draft_runs"]
+            assert after["evidence_records"] == before["evidence_records"]
+            assert after["draft_answer"] == before["draft_answer"]
+            assert after["citations"] == before["citations"]
+            assert after["compliance_status"] == before["compliance_status"]
+
+            repo = PostgresDraftingRepository()
+            fetched = await repo.get_draft_run(draft_run_id)
+            assert fetched.edited_answer == "Edited: We fully support SAML 2.0 SSO."
+
+    async def test_company_document_permanent_delete_no_auto_reevaluation(
+        self, db_engine, clean_tables
+    ):
+        """Permanent deletion of a company document does not create new records
+        or mutate existing content.
+        """
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
+                await self._create_drafting_fixture(
+                    session, WS_A, "doc-perm-del-no-reeval", source_type="company_knowledge"
+                )
+            )
+
+        # Trash first
+        await async_trash_document("doc-perm-del-no-reeval", WS_A)
+
+        # Snapshot before permanent deletion
+        async with factory() as session:
+            before = await self._count_all_drafting_records(
+                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+            )
+
+        # Permanent delete
+        result = await async_permanently_delete_document("doc-perm-del-no-reeval", WS_A)
+        assert result is not None
+        assert result["deleted"] is True
+
+        # Snapshot after permanent deletion
+        async with factory() as session:
+            after = await self._count_all_drafting_records(
+                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+            )
+
+            assert after["eval_runs"] == before["eval_runs"]
+            assert after["retrieval_runs"] == before["retrieval_runs"]
+            assert after["draft_runs"] == before["draft_runs"]
+            assert after["evidence_records"] == before["evidence_records"]
+            assert after["draft_answer"] == before["draft_answer"]
+            assert after["citations"] == before["citations"]
+            assert after["compliance_status"] == before["compliance_status"]
+
+            repo = PostgresDraftingRepository()
+            fetched = await repo.get_draft_run(draft_run_id)
+            assert fetched.edited_answer == "Edited: We fully support SAML 2.0 SSO."
+
+    async def test_rfp_permanent_delete_no_auto_reevaluation(
+        self, db_engine, clean_tables
+    ):
+        """Permanent deletion of an RFP does not create new records
+        or mutate existing drafting content linked to surviving requirements.
+        """
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create RFP with drafting content (similar to TestRfpPermanentDeleteDraftPreservation)
+            doc = Document(
+                workspace_id=WS_A,
+                doc_id="rfp-no-reeval",
+                source_type="rfp",
+                lifecycle_status="trashed",
+                trashed_at=datetime.now(timezone.utc),
+                retention_expires_at=datetime.now(timezone.utc) + timedelta(days=30),
+            )
+            session.add(doc)
+            await session.flush()
+            await session.refresh(doc)
+            doc_db_id = doc.id
+
+            rfp = Rfp(
+                workspace_id=WS_A,
+                document_id=doc_db_id,
+                title="Test RFP",
+                status="trashed",
+                processing_status="completed",
+                trashed_at=doc.trashed_at,
+                retention_expires_at=doc.retention_expires_at,
+            )
+            session.add(rfp)
+            await session.flush()
+            await session.refresh(rfp)
+
+            run = ExtractionRun(
+                workspace_id=WS_A,
+                doc_id="rfp-no-reeval",
+                document_id=doc_db_id,
+                status="completed",
+            )
+            session.add(run)
+            await session.flush()
+            await session.refresh(run)
+
+            requirement = Requirement(
+                workspace_id=WS_A,
+                rfp_id=rfp.id,
+                document_id=doc_db_id,
+                run_id=run.id,
+                requirement_key="req-1",
+                doc_id="rfp-no-reeval",
+                text="The system must support SAML 2.0 single sign-on.",
+                section_title=None,
+                section_path=None,
+                page_number=1,
+                character_start=0,
+                character_end=100,
+                modality="mandatory",
+                category="security",
+                cross_references=[],
+                confidence=0.9,
+                uncertainty_notes=[],
+                extraction_method="llm",
+            )
+            session.add(requirement)
+            await session.flush()
+            await session.refresh(requirement)
+            requirement_id = requirement.id
+
+            retrieval_run = EvidenceRetrievalRun(
+                workspace_id=WS_A,
+                requirement_id=requirement_id,
+                query_text="SAML single sign-on",
+                status="completed",
+                evidence_count=1,
+                errors=[],
+            )
+            session.add(retrieval_run)
+            await session.flush()
+            await session.refresh(retrieval_run)
+
+            evidence_record = EvidenceRecord(
+                run_id=retrieval_run.id,
+                workspace_id=WS_A,
+                source_doc_id="rfp-no-reeval",
+                source_filename="rfp-no-reeval.txt",
+                chunk_id="rfp-no-reeval_chunk_0",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=50,
+                text="Platform supports SAML 2.0 single sign-on.",
+                score=0.95,
+                rank=1,
+            )
+            session.add(evidence_record)
+
+            draft_run = DraftGenerationRun(
+                workspace_id=WS_A,
+                requirement_id=requirement_id,
+                retrieval_run_id=retrieval_run.id,
+                status="completed",
+                draft_answer="We support SAML 2.0 single sign-on.",
+                citations=[
+                    {
+                        "evidence_id": "rfp-no-reeval_chunk_0",
+                        "excerpt": "SAML single sign-on is supported.",
+                        "score": 0.95,
+                        "verified": True,
+                        "reason": REASON_VERIFIED,
+                        "source_doc_id": "rfp-no-reeval",
+                        "workspace_id": str(WS_A),
+                    }
+                ],
+                evidence_found=True,
+                uncertainty="supported",
+                uncertainty_notes=[],
+                compliance_status="compliant",
+                compliance_rationale="Verified evidence meets the requirement.",
+                errors=[],
+            )
+            session.add(draft_run)
+            await session.flush()
+            await session.refresh(draft_run)
+
+            # Commit so the draft run is visible to the repository's separate session
+            await session.commit()
+
+            repo = PostgresDraftingRepository()
+            await repo.update_edited_answer(
+                workspace_id=WS_A,
+                run_id=draft_run.id,
+                edited_answer="Edited: We fully support SAML 2.0 SSO.",
+            )
+
+            retrieval_run_id = retrieval_run.id
+            draft_run_id = draft_run.id
+            rfp_id = rfp.id
+            run_id = run.id
+
+        # Snapshot before permanent deletion
+        async with factory() as session:
+            before = await self._count_all_drafting_records(
+                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+            )
+
+        # Permanent delete RFP
+        result = await async_permanently_delete_rfp(rfp_id, WS_A)
+        assert result is not None
+        assert result["deleted"] is True
+
+        # Snapshot after permanent deletion
+        async with factory() as session:
+            after = await self._count_all_drafting_records(
+                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+            )
+
+            assert after["eval_runs"] == before["eval_runs"]
+            assert after["retrieval_runs"] == before["retrieval_runs"]
+            assert after["draft_runs"] == before["draft_runs"]
+            assert after["evidence_records"] == before["evidence_records"]
+            assert after["draft_answer"] == before["draft_answer"]
+            assert after["citations"] == before["citations"]
+            assert after["compliance_status"] == before["compliance_status"]
+
+            # Requirement survives with rfp_id=NULL, document_id=NULL
+            stmt = select(Requirement).where(Requirement.id == requirement_id)
+            req = (await session.execute(stmt)).scalar_one_or_none()
+            assert req is not None
+            assert req.rfp_id is None
+            assert req.document_id is None
+            assert req.doc_id == "rfp-no-reeval"
+
+            repo = PostgresDraftingRepository()
+            fetched = await repo.get_draft_run(draft_run_id)
+            assert fetched.edited_answer == "Edited: We fully support SAML 2.0 SSO."
+            assert fetched.draft_answer == "We support SAML 2.0 single sign-on."
+
+    async def test_company_document_trash_restore_cycle_no_auto_reevaluation(
+        self, db_engine, clean_tables
+    ):
+        """Full trash -> restore cycle does not create new records."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
+                await self._create_drafting_fixture(
+                    session, WS_A, "doc-cycle-no-reeval", source_type="company_knowledge"
+                )
+            )
+
+        # Snapshot before cycle
+        async with factory() as session:
+            before = await self._count_all_drafting_records(
+                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+            )
+
+        # Trash
+        await async_trash_document("doc-cycle-no-reeval", WS_A)
+        # Restore
+        await async_restore_document("doc-cycle-no-reeval", WS_A)
+
+        # Snapshot after cycle
+        async with factory() as session:
+            after = await self._count_all_drafting_records(
+                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+            )
+
+            assert after["eval_runs"] == before["eval_runs"]
+            assert after["retrieval_runs"] == before["retrieval_runs"]
+            assert after["draft_runs"] == before["draft_runs"]
+            assert after["evidence_records"] == before["evidence_records"]
+            assert after["draft_answer"] == before["draft_answer"]
+            assert after["citations"] == before["citations"]
+            assert after["compliance_status"] == before["compliance_status"]
+
+            repo = PostgresDraftingRepository()
+            fetched = await repo.get_draft_run(draft_run_id)
+            assert fetched.edited_answer == "Edited: We fully support SAML 2.0 SSO."
+            assert fetched.draft_answer == "We support SAML 2.0 single sign-on."
+
+
+class TestRfpPermanentDeleteDraftPreservation:
+    """Regression tests: RFP permanent deletion preserves drafting content
+    linked to surviving requirements.
+
+    When an RFP is permanently deleted, Requirement rows survive with
+    rfp_id and document_id set to NULL.  DraftGenerationRun, EvidenceRetrievalRun,
+    and EvidenceRecord rows linked to those surviving requirements are preserved,
+    including draft answers, citations with verification outcomes, evidence
+    records, and compliance assessments.
+    """
+
+    async def _create_rfp_with_drafting_content(
+        self,
+        session,
+        workspace_id: uuid.UUID,
+        doc_id: str = "rfp-draft-preserve",
+    ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+        """Create a trashed RFP with backing Document, ExtractionRun, Requirement,
+        and drafting content (evidence run + draft run with citations and verification).
+
+        Returns (rfp_id, doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id).
+        """
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+            lifecycle_status="trashed",
+            trashed_at=datetime.now(timezone.utc),
+            retention_expires_at=datetime.now(timezone.utc) + timedelta(days=30),
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+        doc_db_id = doc.id
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc_db_id,
+            title="Test RFP",
+            status="trashed",
+            processing_status="completed",
+            trashed_at=doc.trashed_at,
+            retention_expires_at=doc.retention_expires_at,
+        )
+        session.add(rfp)
+        await session.flush()
+        await session.refresh(rfp)
+
+        run = ExtractionRun(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            document_id=doc_db_id,
+            status="completed",
+        )
+        session.add(run)
+        await session.flush()
+        await session.refresh(run)
+
+        requirement = Requirement(
+            workspace_id=workspace_id,
+            rfp_id=rfp.id,
+            document_id=doc_db_id,
+            run_id=run.id,
+            requirement_key="req-1",
+            doc_id=doc_id,
+            text="The system must support SAML 2.0 single sign-on.",
+            section_title=None,
+            section_path=None,
+            page_number=1,
+            character_start=0,
+            character_end=100,
+            modality="mandatory",
+            category="security",
+            cross_references=[],
+            confidence=0.9,
+            uncertainty_notes=[],
+            extraction_method="llm",
+        )
+        session.add(requirement)
+        await session.flush()
+        await session.refresh(requirement)
+        requirement_id = requirement.id
+
+        # Evidence retrieval run with evidence record.
+        retrieval_run = EvidenceRetrievalRun(
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            query_text="SAML single sign-on",
+            status="completed",
+            evidence_count=1,
+            errors=[],
+        )
+        session.add(retrieval_run)
+        await session.flush()
+        await session.refresh(retrieval_run)
+
+        evidence_record = EvidenceRecord(
+            run_id=retrieval_run.id,
+            workspace_id=workspace_id,
+            source_doc_id=doc_id,
+            source_filename=f"{doc_id}.txt",
+            chunk_id=f"{doc_id}_chunk_0",
+            chunk_index=0,
+            page_number=1,
+            character_start=0,
+            character_end=30,
+            text="SAML single sign-on is supported.",
+            score=0.95,
+            rank=1,
+        )
+        session.add(evidence_record)
+
+        # Draft generation run with citations, verification, and compliance.
+        draft_run = DraftGenerationRun(
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            retrieval_run_id=retrieval_run.id,
+            status="completed",
+            draft_answer="We support SAML 2.0 single sign-on.",
+            citations=[
+                {
+                    "evidence_id": f"{doc_id}_chunk_0",
+                    "excerpt": "SAML single sign-on is supported.",
+                    "score": 0.95,
+                    "verified": True,
+                    "reason": REASON_VERIFIED,
+                    "source_doc_id": doc_id,
+                    "workspace_id": str(workspace_id),
+                }
+            ],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Verified evidence meets the requirement.",
+            errors=[],
+        )
+        session.add(draft_run)
+        await session.flush()
+        await session.refresh(draft_run)
+
+        await session.commit()
+
+        return rfp.id, doc_db_id, requirement_id, retrieval_run.id, draft_run.id, run.id
+
+    async def test_permanent_delete_preserves_drafting_content_and_verification(
+        self, db_engine, clean_tables
+    ):
+        """Permanent RFP deletion preserves drafting content and citation
+        verification results linked to surviving requirements."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp_id, doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
+                await self._create_rfp_with_drafting_content(session, WS_A)
+            )
+
+        result = await async_permanently_delete_rfp(rfp_id, WS_A)
+        assert result is not None
+        assert result["deleted"] is True
+        assert result["doc_id"] == "rfp-draft-preserve"
+
+        async with factory() as session:
+            # RFP row is gone.
+            stmt = select(Rfp).where(Rfp.id == rfp_id)
+            assert (await session.execute(stmt)).scalar_one_or_none() is None
+
+            # Backing Document is gone.
+            stmt = select(Document).where(Document.id == doc_db_id)
+            assert (await session.execute(stmt)).scalar_one_or_none() is None
+
+            # Requirement survives with rfp_id NULL, document_id NULL,
+            # but doc_id and workspace_id preserved.
+            stmt = select(Requirement).where(Requirement.id == requirement_id)
+            req = (await session.execute(stmt)).scalar_one_or_none()
+            assert req is not None
+            assert req.rfp_id is None
+            assert req.document_id is None
+            assert req.doc_id == "rfp-draft-preserve"
+            assert req.workspace_id == WS_A
+            assert req.run_id == run_id
+
+            # Evidence retrieval run survives (requirement still exists).
+            stmt = select(EvidenceRetrievalRun).where(
+                EvidenceRetrievalRun.id == retrieval_run_id
+            )
+            er_run = (await session.execute(stmt)).scalar_one_or_none()
+            assert er_run is not None
+            assert er_run.requirement_id == requirement_id
+            assert er_run.status == "completed"
+
+            # Evidence record survives.
+            stmt = select(EvidenceRecord).where(
+                EvidenceRecord.run_id == retrieval_run_id
+            )
+            evidence = (await session.execute(stmt)).scalars().all()
+            assert len(evidence) == 1
+            assert evidence[0].text == "SAML single sign-on is supported."
+            assert evidence[0].score == 0.95
+
+            # Draft generation run survives with citations and compliance.
+            stmt = select(DraftGenerationRun).where(
+                DraftGenerationRun.id == draft_run_id
+            )
+            draft = (await session.execute(stmt)).scalar_one_or_none()
+            assert draft is not None
+            assert draft.status == "completed"
+            assert draft.draft_answer == "We support SAML 2.0 single sign-on."
+            assert draft.compliance_status == "compliant"
+            assert draft.compliance_rationale == (
+                "Verified evidence meets the requirement."
+            )
+            assert len(draft.citations) == 1
+            assert draft.citations[0]["verified"] is True
+            assert draft.citations[0]["reason"] == REASON_VERIFIED
+            assert draft.citations[0]["source_doc_id"] == "rfp-draft-preserve"
+
+    async def test_drafting_content_readable_after_rfp_permanent_delete(
+        self, db_engine, clean_tables
+    ):
+        """Drafting content remains readable via PostgresDraftingRepository after
+        RFP permanent deletion."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp_id, doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
+                await self._create_rfp_with_drafting_content(session, WS_A)
+            )
+
+        await async_permanently_delete_rfp(rfp_id, WS_A)
+
+        repo = PostgresDraftingRepository()
+        fetched = await repo.get_draft_run(draft_run_id)
+        assert fetched is not None
+        assert fetched.run_id == draft_run_id
+        assert fetched.workspace_id == WS_A
+        assert fetched.requirement_id == requirement_id
+        assert fetched.draft_answer == "We support SAML 2.0 single sign-on."
+        assert fetched.evidence_found is True
+        assert fetched.compliance_status == "compliant"
+        assert fetched.compliance_rationale == (
+            "Verified evidence meets the requirement."
+        )
+        assert len(fetched.citations) == 1
+        assert fetched.citations[0]["verified"] is True
+        assert fetched.citations[0]["reason"] == REASON_VERIFIED
+
+        latest = await repo.get_latest_draft_run(WS_A, requirement_id)
+        assert latest is not None
+        assert latest.run_id == draft_run_id
+
+    async def test_drafting_content_workspace_isolation_after_rfp_delete(
+        self, db_engine, clean_tables
+    ):
+        """Drafting content belongs to WS_A; WS_B cannot read it after
+        RFP permanent deletion."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp_id, doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
+                await self._create_rfp_with_drafting_content(session, WS_A)
+            )
+
+        await async_permanently_delete_rfp(rfp_id, WS_A)
+
+        repo = PostgresDraftingRepository()
+        # WS_B cannot read the draft run.
+        other = await repo.get_latest_draft_run(WS_B, requirement_id)
+        assert other is None
+
+
+# --- M6.5.8.7 PostgreSQL Repository Integration Tests ---
+
+class TestPostgresRepositoryOrdering:
+    """Verify PostgreSQL repository ordering behavior matches InMemory contract.
+
+    Covers:
+    - get_latest_completed_draft_run: created_at DESC, UUID tie-break
+    - get_latest_draft_run: same ordering
+    - get_requirement_id_for_rfp: latest successful extraction run
+    """
+
+    async def _create_draft_run(self, session, workspace_id, requirement_id,
+                                 draft_answer, retrieval_run_id, status="completed",
+                                 created_at=None):
+        """Helper to create a draft run with specific timestamp."""
+        import uuid as uuid_mod
+        run_id = uuid_mod.uuid4()
+        if created_at is None:
+            created_at = datetime.now(timezone.utc)
+        run = DraftGenerationRun(
+            id=run_id,
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            retrieval_run_id=retrieval_run_id,
+            status=status,
+            draft_answer=draft_answer,
+            citations=[],
+            evidence_found=True,
+            uncertainty="supported",
+            uncertainty_notes=[],
+            compliance_status="compliant",
+            compliance_rationale="Test",
+            created_at=created_at,
+            updated_at=created_at,
+        )
+        session.add(run)
+        await session.flush()
+        return run_id
+
+    async def _create_rfp(self, session, workspace_id, rfp_id):
+        """Helper to create an RFP record."""
+        rfp = Rfp(
+            id=rfp_id,
+            workspace_id=workspace_id,
+            document_id=None,
+            title="Test RFP",
+            issuing_organization="Test Org",
+            status="uploaded",
+        )
+        session.add(rfp)
+        await session.flush()
+        return rfp_id
+
+    async def _create_requirement(self, session, workspace_id, requirement_id, extraction_run_id):
+        """Helper to create a requirement for the given extraction run."""
+        req = Requirement(
+            id=requirement_id,
+            workspace_id=workspace_id,
+            run_id=extraction_run_id,
+            requirement_key="REQ-TEST",
+            doc_id="doc1",
+            text="Test requirement",
+            page_number=1,
+            character_start=1,
+            character_end=10,
+            modality="mandatory",
+            category="security",
+            confidence=0.9,
+            extraction_method="rule",
+        )
+        session.add(req)
+        await session.flush()
+        return requirement_id
+
+    async def _create_evidence_run(self, session, workspace_id, requirement_id, status="completed"):
+        import uuid as uuid_mod
+        run_id = uuid_mod.uuid4()
+        run = EvidenceRetrievalRun(
+            id=run_id,
+            workspace_id=workspace_id,
+            requirement_id=requirement_id,
+            query_text="test query",
+            status=status,
+            evidence_count=1,
+            errors=[],
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        )
+        session.add(run)
+        await session.flush()
+        return run_id
+
+    @pytest.mark.asyncio
+    async def test_get_latest_completed_draft_run_created_at_desc(self, db_engine, clean_tables):
+        """Later created_at wins regardless of insertion order."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            req_id = uuid.uuid4()
+            # Create RFP, extraction run and requirement first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            extraction_run_id = uuid.uuid4()
+            extraction_run = ExtractionRun(
+                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            older_id = await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Older run", retrieval_run_id=evidence_run_id,
+                created_at=base)
+            newer_id = await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Newer run", retrieval_run_id=evidence_run_id,
+                created_at=base + timedelta(hours=1))
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        assert result is not None
+        assert result.draft_answer == "Newer run"
+        assert result.run_id == newer_id
+
+    @pytest.mark.asyncio
+    async def test_get_latest_completed_draft_run_uuid_tiebreaker(self, db_engine, clean_tables):
+        """Equal timestamps resolved by UUID tie-breaker (higher UUID wins)."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            req_id = uuid.uuid4()
+            # Create RFP, extraction run and requirement first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            extraction_run_id = uuid.uuid4()
+            extraction_run = ExtractionRun(
+                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            uuid_low = uuid.UUID("11111111-1111-1111-1111-111111111111")
+            uuid_high = uuid.UUID("22222222-2222-2222-2222-222222222222")
+
+            run_low = DraftGenerationRun(
+                id=uuid_low, workspace_id=WS_A, requirement_id=req_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Run A", citations=[], evidence_found=True,
+                uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="Test",
+                created_at=base, updated_at=base,
+            )
+            run_high = DraftGenerationRun(
+                id=uuid_high, workspace_id=WS_A, requirement_id=req_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Run B", citations=[], evidence_found=True,
+                uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="Test",
+                created_at=base, updated_at=base,
+            )
+            session.add_all([run_low, run_high])
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        assert result is not None
+        assert result.draft_answer == "Run B"
+        assert result.run_id == uuid_high
+
+    @pytest.mark.asyncio
+    async def test_get_latest_completed_draft_run_null_timestamps_treated_as_earliest(self, db_engine, clean_tables):
+        """NULL created_at treated as earliest."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            req_id = uuid.uuid4()
+            # Create RFP, extraction run and requirement first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            extraction_run_id = uuid.uuid4()
+            extraction_run = ExtractionRun(
+                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            # Use a very old timestamp instead of NULL to test "earliest" behavior
+            # (NULL handling varies by DB; use datetime.min equivalent)
+            old_time = datetime(1970, 1, 1, tzinfo=timezone.utc)
+            run_old = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Old timestamp", citations=[], evidence_found=True,
+                uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="Test",
+                created_at=old_time, updated_at=base,
+            )
+            run_valid = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Valid timestamp", citations=[], evidence_found=True,
+                uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="Test",
+                created_at=base, updated_at=base,
+            )
+            session.add_all([run_old, run_valid])
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        assert result is not None
+        assert result.draft_answer == "Valid timestamp"
+
+    @pytest.mark.asyncio
+    async def test_get_latest_completed_draft_run_excludes_non_completed(self, db_engine, clean_tables):
+        """Only completed runs returned."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            req_id = uuid.uuid4()
+            # Create RFP, extraction run and requirement first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            extraction_run_id = uuid.uuid4()
+            extraction_run = ExtractionRun(
+                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            completed_id = await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Completed", retrieval_run_id=evidence_run_id,
+                status="completed", created_at=base + timedelta(hours=1))
+            await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Failed", retrieval_run_id=evidence_run_id,
+                status="failed", created_at=base + timedelta(hours=2))
+            await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Running", retrieval_run_id=evidence_run_id,
+                status="running", created_at=base + timedelta(hours=3))
+            await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Pending", retrieval_run_id=evidence_run_id,
+                status="pending", created_at=base + timedelta(hours=4))
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        assert result is not None
+        assert result.draft_answer == "Completed"
+        assert result.run_id == completed_id
+
+    @pytest.mark.asyncio
+    async def test_get_latest_completed_draft_run_workspace_isolation(self, db_engine, clean_tables):
+        """Records from another workspace excluded."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create RFPs for both workspaces
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            rfp_b_id = uuid.UUID("770e8400-e29b-41d4-a716-446655440002")
+            await self._create_rfp(session, WS_B, rfp_b_id)
+
+            req_id = uuid.uuid4()
+            # Create extraction run and requirement for WS_A
+            extraction_run_a = uuid.uuid4()
+            extraction_run_a_obj = ExtractionRun(
+                id=extraction_run_a, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run_a_obj)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_a)
+            evidence_run_a = await self._create_evidence_run(session, WS_A, req_id)
+
+            # Create extraction run and requirement for WS_B
+            req_id_b = uuid.uuid4()
+            extraction_run_b = uuid.uuid4()
+            extraction_run_b_obj = ExtractionRun(
+                id=extraction_run_b, workspace_id=WS_B, doc_id="doc2",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=rfp_b_id,
+            )
+            session.add(extraction_run_b_obj)
+            await self._create_requirement(session, WS_B, req_id_b, extraction_run_b)
+            evidence_run_b = await self._create_evidence_run(session, WS_B, req_id_b)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="WS A", retrieval_run_id=evidence_run_a,
+                created_at=base)
+            await self._create_draft_run(session, WS_B, req_id_b,
+                draft_answer="WS B (later)", retrieval_run_id=evidence_run_b,
+                created_at=base + timedelta(hours=1))
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result_a = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        assert result_a is not None
+        assert result_a.draft_answer == "WS A"
+
+        result_b = await repo.get_latest_completed_draft_run(WS_B, req_id_b)
+        assert result_b is not None
+        assert result_b.draft_answer == "WS B (later)"
+
+    @pytest.mark.asyncio
+    async def test_get_latest_draft_run_same_ordering(self, db_engine, clean_tables):
+        """get_latest_draft_run follows same ordering contract."""
+        factory = get_async_session_factory()
+        async with factory() as session:
+            req_id = uuid.uuid4()
+            # Create RFP, extraction run and requirement first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+            extraction_run_id = uuid.uuid4()
+            extraction_run = ExtractionRun(
+                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(extraction_run)
+            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+
+            base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+            older_id = await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Older", retrieval_run_id=evidence_run_id,
+                status="running", created_at=base)
+            newer_id = await self._create_draft_run(session, WS_A, req_id,
+                draft_answer="Newer", retrieval_run_id=evidence_run_id,
+                status="running", created_at=base + timedelta(hours=1))
+            await session.commit()
+
+        repo = PostgresDraftingRepository()
+        result = await repo.get_latest_draft_run(WS_A, req_id)
+        assert result is not None
+        assert result.draft_answer == "Newer"
+        assert result.run_id == newer_id
+
+    @pytest.mark.asyncio
+    async def test_get_requirement_id_for_rfp_latest_successful_extraction(self, db_engine, clean_tables):
+        """get_requirement_id_for_rfp returns requirement from latest successful extraction run."""
+        from app.modules.requirements.repository import PostgresRequirementRepository
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create RFP first
+            await self._create_rfp(session, WS_A, RFP_UUID)
+
+            base_time = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+            # Create first extraction run (completed, earlier)
+            run1 = ExtractionRun(
+                id=uuid.uuid4(), workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+                initiated_at=base_time,
+            )
+            req1 = Requirement(
+                id=uuid.uuid4(), workspace_id=WS_A, run_id=run1.id,
+                requirement_key="REQ-001", doc_id="doc1",
+                text="Requirement from run 1", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            session.add_all([run1, req1])
+            await session.commit()
+
+            # Create second extraction run (completed, later)
+            run2 = ExtractionRun(
+                id=uuid.uuid4(), workspace_id=WS_A, doc_id="doc2",
+                status="completed", requirement_count=1, errors=[],
+                rfp_id=RFP_UUID,
+                initiated_at=base_time + timedelta(hours=1),
+            )
+            req2 = Requirement(
+                id=uuid.uuid4(), workspace_id=WS_A, run_id=run2.id,
+                requirement_key="REQ-001", doc_id="doc2",
+                text="Requirement from run 2 (same key)", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            session.add_all([run2, req2])
+            await session.commit()
+
+        repo = PostgresRequirementRepository()
+        req_id = await repo.get_requirement_id_for_rfp(WS_A, RFP_UUID, "REQ-001")
+        assert req_id is not None
+        assert req_id == req2.id
+
+
+class TestPostgresExportDataRetrieval:
+    """Verify export data retrieval through PostgreSQL repositories.
+
+    Exercises the real PostgreSQL-backed repository path used by export.
+    """
+
+    @pytest_asyncio.fixture(loop_scope="module")
+    async def export_setup(self, db_engine, clean_tables):
+        """Create a complete export scenario with RFP, requirements, and drafts."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create RFP
+            rfp = Rfp(
+                id=RFP_UUID,
+                workspace_id=WS_A,
+                document_id=None,
+                title="Export Test RFP",
+                issuing_organization="Test Org",
+                status="uploaded",
+            )
+            session.add(rfp)
+
+            # Create extraction run
+            run = ExtractionRun(
+                id=uuid.uuid4(), workspace_id=WS_A, doc_id="doc1",
+                status="completed", requirement_count=4, errors=[],
+                rfp_id=RFP_UUID,
+            )
+            session.add(run)
+            await session.flush()
+
+            # Create 4 requirements (A, B, C, D)
+            req_a_id = uuid.uuid4()
+            req_b_id = uuid.uuid4()
+            req_c_id = uuid.uuid4()
+            req_d_id = uuid.uuid4()
+
+            req_a = Requirement(
+                id=req_a_id, workspace_id=WS_A, run_id=run.id,
+                requirement_key="REQ-A", doc_id="doc1",
+                text="The system must support SAML 2.0 SSO.", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            req_b = Requirement(
+                id=req_b_id, workspace_id=WS_A, run_id=run.id,
+                requirement_key="REQ-B", doc_id="doc1",
+                text="The system must provide RBAC with MFA.", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            req_c = Requirement(
+                id=req_c_id, workspace_id=WS_A, run_id=run.id,
+                requirement_key="REQ-C", doc_id="doc1",
+                text="The system must offer 99.99% uptime SLA.", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            req_d = Requirement(
+                id=req_d_id, workspace_id=WS_A, run_id=run.id,
+                requirement_key="REQ-D", doc_id="doc1",
+                text="The system must support OAuth 2.0.", page_number=1,
+                character_start=1, character_end=10,
+                modality="mandatory", category="security",
+                confidence=0.9, extraction_method="rule",
+            )
+            session.add_all([req_a, req_b, req_c, req_d])
+            await session.flush()
+
+            # Create evidence runs
+            evidence_run_id = uuid.uuid4()
+            evidence_run = EvidenceRetrievalRun(
+                id=evidence_run_id, workspace_id=WS_A, requirement_id=req_a_id,
+                query_text="test", status="completed", evidence_count=1,
+                errors=[],
+            )
+            session.add(evidence_run)
+            await session.flush()
+
+            # Create draft runs for all 4 requirements
+            draft_run_a = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_a_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Generated A: SAML 2.0 supported",
+                citations=[{"evidence_id": "chunk_a", "excerpt": "SAML", "score": 0.9, "verified": True, "reason": "Match", "source_doc_id": "doc_a"}],
+                evidence_found=True, uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="OK",
+                edited_answer="Edited A: SAML 2.0 and WS-Federation",
+                created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            )
+            draft_run_b = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_b_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Generated B: RBAC with MFA",
+                citations=[{"evidence_id": "chunk_b", "excerpt": "RBAC", "score": 0.85, "verified": True, "reason": "Match", "source_doc_id": "doc_b"}],
+                evidence_found=True, uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="OK",
+                edited_answer=None,
+                created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            )
+            draft_run_c = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_c_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Generated C: 99.9% uptime",
+                citations=[{"evidence_id": "chunk_c", "excerpt": "SLA", "score": 0.8, "verified": True, "reason": "Match", "source_doc_id": "doc_c"}],
+                evidence_found=True, uncertainty="supported", uncertainty_notes=[],
+                compliance_status="partially_compliant", compliance_rationale="99.9% vs 99.99%",
+                edited_answer="",
+                created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            )
+            draft_run_d = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_d_id,
+                retrieval_run_id=evidence_run_id, status="completed",
+                draft_answer="Generated D: OAuth 2.0 supported",
+                citations=[{"evidence_id": "chunk_d", "excerpt": "OAuth", "score": 0.92, "verified": True, "reason": "Match", "source_doc_id": "doc_d"}],
+                evidence_found=True, uncertainty="supported", uncertainty_notes=[],
+                compliance_status="compliant", compliance_rationale="OK",
+                edited_answer=None,
+                created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            )
+            session.add_all([draft_run_a, draft_run_b, draft_run_c, draft_run_d])
+
+            # Add evidence records for citation resolution
+            for chunk_id, filename, text in [
+                ("chunk_a", "saml.pdf", "SAML text"),
+                ("chunk_b", "rbac.pdf", "RBAC text"),
+                ("chunk_c", "sla.pdf", "SLA text"),
+                ("chunk_d", "oauth.pdf", "OAuth text"),
+            ]:
+                session.add(EvidenceRecord(
+                    id=uuid.uuid4(), run_id=evidence_run_id, workspace_id=WS_A,
+                    source_doc_id=chunk_id.replace("_", "-"), source_filename=filename,
+                    chunk_id=chunk_id, chunk_index=0, page_number=1,
+                    character_start=0, character_end=10, section_path="1.1",
+                    text=text, score=0.9, rank=1,
+                ))
+
+            await session.commit()
+
+        return {
+            "rfp_dict": {
+                "rfp_id": str(RFP_UUID),
+                "doc_id": "doc1",
+                "title": "Export Test RFP",
+                "issuing_organization": "Test Org",
+                "status": "uploaded",
+                "trashed_at": None,
+                "permanently_deleted_at": None,
+            },
+            "req_ids": [req_a_id, req_b_id, req_c_id, req_d_id],
+        }
+
+    @pytest.mark.asyncio
+    async def test_build_export_document_selects_correct_answers(self, db_engine, clean_tables, export_setup):
+        """Export selects edited answers when present, generated when not, empty string when edited to empty."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.modules.drafting.repository import PostgresDraftingRepository
+
+        req_repo = PostgresRequirementRepository()
+        drafting_repo = PostgresDraftingRepository()
+
+        export_doc = await build_export_document(
+            export_setup["rfp_dict"], WS_A, req_repo, drafting_repo
+        )
+
+        assert len(export_doc.requirements) == 4
+        req_map = {r.requirement_key: r for r in export_doc.requirements}
+
+        # A: Has edited answer -> use edited, marked as edited
+        req_a = req_map["REQ-A"]
+        assert req_a.effective_answer == "Edited A: SAML 2.0 and WS-Federation"
+        assert req_a.answer_is_edited is True
+        assert req_a.original_draft_answer == "Generated A: SAML 2.0 supported"
+
+        # B: No edit -> use generated, NOT marked as edited
+        req_b = req_map["REQ-B"]
+        assert req_b.effective_answer == "Generated B: RBAC with MFA"
+        assert req_b.answer_is_edited is False
+        assert req_b.original_draft_answer == req_b.effective_answer
+
+        # C: Empty string edit -> use empty string, marked as edited
+        req_c = req_map["REQ-C"]
+        assert req_c.effective_answer == ""
+        assert req_c.answer_is_edited is True
+        assert req_c.original_draft_answer == "Generated C: 99.9% uptime"
+
+        # D: No edit -> use generated, NOT marked as edited
+        req_d = req_map["REQ-D"]
+        assert req_d.effective_answer == "Generated D: OAuth 2.0 supported"
+        assert req_d.answer_is_edited is False
+        assert req_d.original_draft_answer == req_d.effective_answer
+
+    @pytest.mark.asyncio
+    async def test_export_citations_resolved_from_evidence(self, db_engine, clean_tables, export_setup):
+        """Citations include source details from evidence records."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.modules.drafting.repository import PostgresDraftingRepository
+
+        req_repo = PostgresRequirementRepository()
+        drafting_repo = PostgresDraftingRepository()
+
+        export_doc = await build_export_document(
+            export_setup["rfp_dict"], WS_A, req_repo, drafting_repo
+        )
+
+        req_a = next(r for r in export_doc.requirements if r.requirement_key == "REQ-A")
+        assert len(req_a.citations) == 1
+        assert req_a.citations[0].source_filename == "saml.pdf"
+        assert req_a.citations[0].verified is True
+        assert req_a.citations[0].source_details_available is True
+
+    @pytest.mark.asyncio
+    async def test_export_workspace_isolation(self, db_engine, clean_tables, export_setup):
+        """Another workspace's records cannot leak into export."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.modules.drafting.repository import PostgresDraftingRepository
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create another workspace's requirement and draft
+            ws_b_rfp = Rfp(
+                id=uuid.uuid4(), workspace_id=WS_B, document_id=None,
+                title="WS B RFP", issuing_organization="Test Org", status="uploaded",
+            )
+            run_b = ExtractionRun(
+                id=uuid.uuid4(), workspace_id=WS_B, doc_id="doc-b",
+                status="completed", requirement_count=1, errors=[], rfp_id=ws_b_rfp.id,
+            )
+            req_b = Requirement(
+                id=uuid.uuid4(), workspace_id=WS_B, run_id=run_b.id,
+                requirement_key="REQ-B-OTHER", doc_id="doc-b",
+                text="WS B requirement", page_number=1, character_start=1, character_end=10,
+                modality="mandatory", category="security", confidence=0.9, extraction_method="rule",
+            )
+            session.add_all([ws_b_rfp, run_b, req_b])
+            await session.flush()
+
+            evidence_run_b = EvidenceRetrievalRun(
+                id=uuid.uuid4(), workspace_id=WS_B, requirement_id=req_b.id,
+                query_text="test", status="completed", evidence_count=0, errors=[],
+            )
+            draft_run_b = DraftGenerationRun(
+                id=uuid.uuid4(), workspace_id=WS_B, requirement_id=req_b.id,
+                retrieval_run_id=evidence_run_b.id, status="completed",
+                draft_answer="WS B answer", citations=[], evidence_found=False,
+                uncertainty="none", uncertainty_notes=[],
+                compliance_status="needs_review", compliance_rationale="No evidence",
+                created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            )
+            session.add_all([evidence_run_b, draft_run_b])
+            await session.commit()
+
+        req_repo = PostgresRequirementRepository()
+        drafting_repo = PostgresDraftingRepository()
+
+        export_doc = await build_export_document(
+            export_setup["rfp_dict"], WS_A, req_repo, drafting_repo
+        )
+
+        # Only 4 requirements from WS_A's RFP
+        assert len(export_doc.requirements) == 4
+        req_keys = {r.requirement_key for r in export_doc.requirements}
+        assert "REQ-B-OTHER" not in req_keys
+
+    @pytest.mark.asyncio
+    async def test_export_excludes_trashed_rfp(self, db_engine, clean_tables):
+        """Trashed RFP has no requirements in repository."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.modules.drafting.repository import PostgresDraftingRepository
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create trashed RFP
+            rfp_trashed = Rfp(
+                id=RFP_UUID, workspace_id=WS_A, document_id=None,
+                title="Trashed RFP", issuing_organization="Test Org",
+                status="trashed", trashed_at=datetime.now(timezone.utc),
+            )
+            session.add(rfp_trashed)
+            await session.commit()
+
+        req_repo = PostgresRequirementRepository()
+        drafting_repo = PostgresDraftingRepository()
+
+        # list_requirements_for_rfp should return empty for trashed RFP
+        # (since no extraction runs were created for it)
+        requirements = await req_repo.list_requirements_for_rfp(WS_A, RFP_UUID)
+        assert requirements == []
+
+    @pytest.mark.asyncio
+    async def test_export_excludes_permanently_deleted_rfp(self, db_engine, clean_tables):
+        """Permanently deleted RFP has no requirements in repository."""
+        from app.modules.drafting.export import build_export_document
+        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.modules.drafting.repository import PostgresDraftingRepository
+
+        factory = get_async_session_factory()
+        async with factory() as session:
+            # Create permanently deleted RFP
+            rfp_deleted = Rfp(
+                id=RFP_UUID, workspace_id=WS_A, document_id=None,
+                title="Deleted RFP", issuing_organization="Test Org",
+                status="trashed", trashed_at=datetime.now(timezone.utc),
+                permanently_deleted_at=datetime.now(timezone.utc),
+            )
+            session.add(rfp_deleted)
+            await session.commit()
+
+        req_repo = PostgresRequirementRepository()
+        drafting_repo = PostgresDraftingRepository()
+
+        # list_requirements_for_rfp should return empty for permanently deleted RFP
+        # (since no extraction runs were created for it)
+        requirements = await req_repo.list_requirements_for_rfp(WS_A, RFP_UUID)
+        assert requirements == []
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
 

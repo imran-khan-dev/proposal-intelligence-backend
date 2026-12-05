@@ -1,9 +1,10 @@
 """HTTP routes for requirement-level evidence retrieval and drafting."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 
 from app.modules.drafting.controller import (
     edit_answer_controller,
+    export_rfp_controller,
     get_draft_controller,
     get_drafting_status_controller,
     list_drafts_controller,
@@ -31,6 +32,12 @@ async def start_drafting_route(
     The workspace is resolved server-side; clients cannot select a workspace.
     """
     return await start_drafting_controller(request)
+
+
+@router.get("/rfps/{rfp_id}/export")
+async def export_rfp_route(rfp_id: str, format: str = "docx") -> Response:
+    """Export an RFP's drafts as a downloadable DOCX or PDF (internal review)."""
+    return await export_rfp_controller(rfp_id, format)
 
 
 @router.get("/{doc_id}", response_model=DraftListResponse)

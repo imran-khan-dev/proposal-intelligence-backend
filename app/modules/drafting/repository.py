@@ -24,6 +24,7 @@ from app.models.drafting import (
 )
 from app.modules.drafting.generation import EvidenceCitation, RequirementDraft, UncertaintyLevel
 from app.modules.drafting.retrieval import EvidencePassage
+from app.modules.drafting.schema import DraftGenerationRunRecord
 from app.modules.drafting.service import DraftingResult
 from app.modules.requirements.schema import RequirementRecord
 
@@ -39,6 +40,7 @@ class DraftingRepository(ABC):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         query_text: str,
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> "EvidenceRetrievalRunRecord":
         """Create a pending evidence retrieval run."""
         ...
@@ -87,6 +89,7 @@ class DraftingRepository(ABC):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         retrieval_run_id: Optional[uuid.UUID],
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> "DraftGenerationRunRecord":
         """Create a pending draft generation run."""
         ...
@@ -117,6 +120,13 @@ class DraftingRepository(ABC):
         self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
     ) -> Optional["DraftGenerationRunRecord"]:
         """Get the latest draft run for a requirement."""
+        ...
+
+    @abstractmethod
+    async def get_latest_completed_draft_run(
+        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+    ) -> Optional["DraftGenerationRunRecord"]:
+        """Get the latest completed draft run for a requirement."""
         ...
 
     @abstractmethod
@@ -154,6 +164,7 @@ class EvidenceRetrievalRunRecord(BaseModel):
     errors: List[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
+    evaluation_run_id: Optional[uuid.UUID] = None
 
 
 class EvidenceRecordRecord(BaseModel):
@@ -172,26 +183,6 @@ class EvidenceRecordRecord(BaseModel):
     score: float
     rank: int
     created_at: datetime
-
-
-class DraftGenerationRunRecord(BaseModel):
-    run_id: uuid.UUID
-    workspace_id: uuid.UUID
-    requirement_id: uuid.UUID
-    retrieval_run_id: Optional[uuid.UUID]
-    draft_answer: Optional[str]
-    citations: List[dict] = Field(default_factory=list)
-    evidence_found: bool
-    uncertainty: str
-    uncertainty_notes: List[str] = Field(default_factory=list)
-    compliance_status: Optional[str] = None
-    compliance_rationale: Optional[str] = None
-    # User's manually edited answer (separate from AI-generated draft_answer).
-    edited_answer: Optional[str] = None
-    status: str
-    errors: List[str] = Field(default_factory=list)
-    created_at: datetime
-    updated_at: datetime
 
 
 # --- Conversion Helpers ---
@@ -221,6 +212,7 @@ def _citations_with_verification(draft: RequirementDraft) -> List[dict]:
         )
     return serialized
 
+
 def _evidence_run_to_record(run: EvidenceRetrievalRun) -> EvidenceRetrievalRunRecord:
     return EvidenceRetrievalRunRecord(
         run_id=run.id,
@@ -232,6 +224,7 @@ def _evidence_run_to_record(run: EvidenceRetrievalRun) -> EvidenceRetrievalRunRe
         errors=list(run.errors or []),
         created_at=run.created_at,
         updated_at=run.updated_at,
+        evaluation_run_id=run.evaluation_run_id,
     )
 
 
@@ -269,10 +262,17 @@ def _draft_run_to_record(run: DraftGenerationRun) -> DraftGenerationRunRecord:
         compliance_status=run.compliance_status,
         compliance_rationale=run.compliance_rationale,
         edited_answer=run.edited_answer,
+        composed_answer=run.composed_answer,
+        composed_segments=list(run.composed_segments or []),
+        integrity=run.integrity,
+        excluded_claims=list(run.excluded_claims or []),
+        review_notes=list(run.review_notes or []),
+        claim_semantic_results=list(run.claim_semantic_results or []),
         status=run.status,
         errors=list(run.errors or []),
         created_at=run.created_at,
         updated_at=run.updated_at,
+        evaluation_run_id=run.evaluation_run_id,
     )
 
 
@@ -291,6 +291,7 @@ class PostgresDraftingRepository(DraftingRepository):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         query_text: str,
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> EvidenceRetrievalRunRecord:
         async with self._session_factory() as session:
             run = EvidenceRetrievalRun(
@@ -300,6 +301,7 @@ class PostgresDraftingRepository(DraftingRepository):
                 status="running",
                 evidence_count=0,
                 errors=[],
+                evaluation_run_id=evaluation_run_id,
             )
             session.add(run)
             await session.commit()
@@ -389,12 +391,14 @@ class PostgresDraftingRepository(DraftingRepository):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         retrieval_run_id: Optional[uuid.UUID],
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> DraftGenerationRunRecord:
         async with self._session_factory() as session:
             run = DraftGenerationRun(
                 workspace_id=workspace_id,
                 requirement_id=requirement_id,
                 retrieval_run_id=retrieval_run_id,
+                evaluation_run_id=evaluation_run_id,
                 status="running",
                 draft_answer=None,
                 citations=[],
@@ -430,6 +434,12 @@ class PostgresDraftingRepository(DraftingRepository):
                     else None
                 )
                 run.compliance_rationale = draft.compliance_rationale
+                run.composed_answer = draft.composed_answer
+                run.composed_segments = list(draft.composed_segments or [])
+                run.integrity = draft.integrity
+                run.excluded_claims = list(draft.excluded_claims or [])
+                run.review_notes = list(draft.review_notes or [])
+                run.claim_semantic_results = list(draft.claim_semantic_results or [])
                 await session.commit()
 
     async def fail_draft_run(self, run_id: uuid.UUID, errors: List[str]) -> None:
@@ -457,7 +467,31 @@ class PostgresDraftingRepository(DraftingRepository):
                     DraftGenerationRun.workspace_id == workspace_id,
                     DraftGenerationRun.requirement_id == requirement_id,
                 )
-                .order_by(DraftGenerationRun.created_at.desc())
+                .order_by(
+                    DraftGenerationRun.created_at.desc().nullslast(),
+                    DraftGenerationRun.id.desc(),
+                )
+                .limit(1)
+            )
+            result = await session.execute(stmt)
+            run = result.scalar_one_or_none()
+            return _draft_run_to_record(run) if run else None
+
+    async def get_latest_completed_draft_run(
+        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+    ) -> Optional[DraftGenerationRunRecord]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(DraftGenerationRun)
+                .where(
+                    DraftGenerationRun.workspace_id == workspace_id,
+                    DraftGenerationRun.requirement_id == requirement_id,
+                    DraftGenerationRun.status == "completed",
+                )
+                .order_by(
+                    DraftGenerationRun.created_at.desc().nullslast(),
+                    DraftGenerationRun.id.desc(),
+                )
                 .limit(1)
             )
             result = await session.execute(stmt)
@@ -515,6 +549,7 @@ class InMemoryDraftingRepository(DraftingRepository):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         query_text: str,
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> EvidenceRetrievalRunRecord:
         run_id = uuid.uuid4()
         record = EvidenceRetrievalRunRecord(
@@ -527,6 +562,7 @@ class InMemoryDraftingRepository(DraftingRepository):
             errors=[],
             created_at=datetime.now(),
             updated_at=datetime.now(),
+            evaluation_run_id=evaluation_run_id,
         )
         self._evidence_runs[run_id] = record
         self._evidence_records[run_id] = []
@@ -596,6 +632,7 @@ class InMemoryDraftingRepository(DraftingRepository):
         workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         retrieval_run_id: Optional[uuid.UUID],
+        evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> DraftGenerationRunRecord:
         run_id = uuid.uuid4()
         record = DraftGenerationRunRecord(
@@ -603,6 +640,7 @@ class InMemoryDraftingRepository(DraftingRepository):
             workspace_id=workspace_id,
             requirement_id=requirement_id,
             retrieval_run_id=retrieval_run_id,
+            evaluation_run_id=evaluation_run_id,
             status="running",
             draft_answer=None,
             citations=[],
@@ -639,6 +677,12 @@ class InMemoryDraftingRepository(DraftingRepository):
                 else None
             )
             record.compliance_rationale = draft.compliance_rationale
+            record.composed_answer = draft.composed_answer
+            record.composed_segments = list(draft.composed_segments or [])
+            record.integrity = draft.integrity
+            record.excluded_claims = list(draft.excluded_claims or [])
+            record.review_notes = list(draft.review_notes or [])
+            record.claim_semantic_results = list(draft.claim_semantic_results or [])
             record.updated_at = datetime.now()
 
     async def fail_draft_run(self, run_id: uuid.UUID, errors: List[str]) -> None:
@@ -656,10 +700,67 @@ class InMemoryDraftingRepository(DraftingRepository):
     async def get_latest_draft_run(
         self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
     ) -> Optional[DraftGenerationRunRecord]:
-        for run in reversed(list(self._draft_runs.values())):
-            if run.workspace_id == workspace_id and run.requirement_id == requirement_id:
-                return run
-        return None
+        # Filter and sort by created_at DESC, then run_id DESC (tie-breaker)
+        # This matches PostgreSQL ordering contract.
+        matching = [
+            run
+            for run in self._draft_runs.values()
+            if (
+                run.workspace_id == workspace_id
+                and run.requirement_id == requirement_id
+            )
+        ]
+        if not matching:
+            return None
+        # Use timezone-aware minimum datetime for null handling
+        def _normalize(dt):
+            if dt is None:
+                return datetime.min.replace(tzinfo=timezone.utc)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+
+        matching.sort(
+            key=lambda r: (
+                _normalize(r.created_at),
+                r.run_id,
+            ),
+            reverse=True,
+        )
+        return matching[0]
+
+    async def get_latest_completed_draft_run(
+        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+    ) -> Optional[DraftGenerationRunRecord]:
+        # Filter and sort by created_at DESC, then run_id DESC (tie-breaker)
+        # This matches PostgreSQL ordering contract.
+        matching = [
+            run
+            for run in self._draft_runs.values()
+            if (
+                run.workspace_id == workspace_id
+                and run.requirement_id == requirement_id
+                and run.status == "completed"
+            )
+        ]
+        if not matching:
+            return None
+        # Use timezone-aware minimum datetime for null handling
+        def _normalize(dt):
+            if dt is None:
+                return datetime.min.replace(tzinfo=timezone.utc)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+
+        matching.sort(
+            key=lambda r: (
+                _normalize(r.created_at),
+                r.run_id,
+            ),
+            reverse=True,
+        )
+        return matching[0]
 
     async def list_draft_runs_for_requirement(
         self, workspace_id: uuid.UUID, requirement_id: uuid.UUID

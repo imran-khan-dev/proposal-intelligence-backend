@@ -97,6 +97,18 @@ class RequirementRepository(ABC):
         ...
 
     @abstractmethod
+    async def get_requirement_id_for_rfp(
+        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID, requirement_key: str
+    ) -> Optional[uuid.UUID]:
+        """Return the requirement UUID for a key within the RFP's latest successful run.
+
+        Unlike :meth:`get_requirement_id`, this constrains the lookup to the
+        extraction run that supplied the RFP's exported requirements, so a
+        requirement key cannot resolve to a row from another run or RFP.
+        """
+        ...
+
+    @abstractmethod
     async def list_requirements_for_rfp(
         self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
     ) -> List[RequirementRecord]:
@@ -338,6 +350,23 @@ class PostgresRequirementRepository(RequirementRepository):
             result = await session.execute(stmt)
             return result.scalar_one_or_none()
 
+    async def get_requirement_id_for_rfp(
+        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID, requirement_key: str
+    ) -> Optional[uuid.UUID]:
+        """Return the requirement UUID for a key within the RFP's latest successful run."""
+        async with self._session_factory() as session:
+            run = await self._latest_successful_run_for_rfp(
+                session, workspace_id, rfp_id
+            )
+            if run is None:
+                return None
+            stmt = select(Requirement.id).where(
+                Requirement.run_id == run.id,
+                Requirement.requirement_key == requirement_key,
+            )
+            result = await session.execute(stmt)
+            return result.scalar_one_or_none()
+
     async def list_requirements_for_rfp(
         self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
     ) -> List[RequirementRecord]:
@@ -526,6 +555,17 @@ class InMemoryRequirementRepository(RequirementRepository):
         for req in await self.list_requirements(workspace_id, doc_id):
             if req.requirement_key == requirement_key:
                 # Generate a deterministic UUID from the requirement key
+                return uuid.uuid5(uuid.NAMESPACE_DNS, requirement_key)
+        return None
+
+    async def get_requirement_id_for_rfp(
+        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID, requirement_key: str
+    ) -> Optional[uuid.UUID]:
+        run_id = self._latest_successful_run_id_for_rfp(workspace_id, rfp_id)
+        if run_id is None:
+            return None
+        for req in self._requirements.get(run_id, []):
+            if req.requirement_key == requirement_key:
                 return uuid.uuid5(uuid.NAMESPACE_DNS, requirement_key)
         return None
 

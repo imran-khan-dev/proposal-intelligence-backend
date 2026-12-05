@@ -26,6 +26,11 @@ from app.rag.hybrid_retrieval import HybridRetrievalService, get_or_create_hybri
 from app.rag.ingest import async_ingest_document
 from app.rag.hybrid_retrieval import async_retrieve
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
+from app.modules.documents.service import (
+    async_trash_document,
+    async_restore_document,
+    async_permanently_delete_document,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -642,5 +647,276 @@ class TestBm25RfpExclusion:
         assert results[0].record.metadata.get("source_type") == "company_knowledge"
 
 
+class TestBm25LifecycleFilter:
+    """Tests for BM25 index lifecycle_status filter and cache invalidation.
+
+    These tests verify that:
+    1. BM25 index building only includes documents with lifecycle_status='active'
+    2. Trashing a document removes it from BM25 search results (via cache invalidation)
+    3. Restoring a document adds it back to BM25 search results (via cache invalidation)
+    4. Permanently deleting a document removes it from BM25 search results (via cache invalidation)
+    """
+
+    async def test_bm25_excludes_trashed_documents(self, db_engine, clean_tables):
+        """Trashed documents should not appear in BM25 search results."""
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Add active company_knowledge document
+        await _add_doc(store, "doc-1", "Active policy document about refunds", WS_A)
+        await _add_doc(store, "doc-2", "Another active policy", WS_A)
+
+        # Search - should find both
+        results = await async_retrieve(
+            query="policy",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+        assert len(results) == 2
+
+        # Trash doc-1
+        trash_result = await async_trash_document("doc-1", WS_A)
+        assert trash_result is not None
+        assert trash_result["trashed"] is True
+
+        # Search again - should only find doc-2 (trashed doc excluded via lifecycle filter)
+        results = await async_retrieve(
+            query="policy",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "doc-2"
+
+    async def test_bm25_includes_restored_documents(self, db_engine, clean_tables):
+        """Restored documents should appear in BM25 search results again."""
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Add document and trash it
+        await _add_doc(store, "doc-1", "Policy document about refunds", WS_A)
+        await async_trash_document("doc-1", WS_A)
+
+        # Search - should find nothing (trashed)
+        results = await async_retrieve(
+            query="refunds",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+        assert len(results) == 0
+
+        # Restore the document
+        restore_result = await async_restore_document("doc-1", WS_A)
+        assert restore_result is not None
+        assert restore_result["restored"] is True
+
+        # Search again - should find the restored document
+        results = await async_retrieve(
+            query="refunds",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "doc-1"
+
+    async def test_bm25_excludes_permanently_deleted_documents(self, db_engine, clean_tables):
+        """Permanently deleted documents should not appear in BM25 search results."""
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Add document, trash it, then permanently delete
+        await _add_doc(store, "doc-1", "Policy document about refunds", WS_A)
+        await async_trash_document("doc-1", WS_A)
+        delete_result = await async_permanently_delete_document("doc-1", WS_A)
+        assert delete_result is not None
+        assert delete_result["deleted"] is True
+
+        # Search - should find nothing
+        results = await async_retrieve(
+            query="refunds",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+        assert len(results) == 0
+
+    async def test_bm25_lifecycle_filter_async_path(self, db_engine, clean_tables):
+        """Verify async BM25 index building (_async_ensure_bm25_index) excludes trashed documents."""
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Add document and trash it via direct DB
+        factory = get_async_session_factory()
+        async with factory() as session:
+            from app.models.document import Document
+            doc = Document(
+                workspace_id=WS_A,
+                doc_id="trashed-doc",
+                source_type="company_knowledge",
+                lifecycle_status="trashed",
+            )
+            session.add(doc)
+            await session.flush()
+            await session.refresh(doc)
+            # Add chunks for the trashed document
+            from app.models.document_chunk import DocumentChunk
+            chunk = DocumentChunk(
+                document_id=doc.id,
+                chunk_index=0,
+                text="Trashed document content about SAML",
+                embedding=[0.1] * 384,
+            )
+            session.add(chunk)
+            await session.commit()
+
+        # Add active document
+        await _add_doc(store, "active-doc", "Active document about SAML", WS_A)
+
+        # Use async hybrid search (async path)
+        results = await async_retrieve(
+            query="SAML",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+        )
+
+        # Should only get active document, not trashed
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "active-doc"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestRerankerRfpExclusion:
+    """Tests for reranker RFP exclusion (M6.3).
+
+    These tests verify that RFP-associated documents are excluded before
+    reaching the reranker, even when mislabeled as company_knowledge.
+    """
+
+    async def test_reranker_never_receives_rfp_associated_document(self, db_engine, clean_tables):
+        """Reranker should never receive RFP-associated documents.
+
+        An inconsistent record (source_type=company_knowledge, Rfp exists)
+        should be excluded during retrieval (both dense and BM25), so the
+        reranker never sees it.
+        """
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Create RFP with backing document that has source_type="company_knowledge"
+        factory = get_async_session_factory()
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_doc(session, WS_A, "rerank-rfp", source_type="company_knowledge")
+            await session.commit()
+            rfp_doc_id = doc.id
+
+        # Add normal company_knowledge document
+        await _add_doc(store, "comp-1", "Normal company knowledge about SAML authentication", WS_A, source_type="company_knowledge")
+
+        # Search with hybrid + reranking enabled
+        # This tests that the reranker only receives the normal company_knowledge document
+        results = await async_retrieve(
+            query="SAML authentication",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+            enable_reranking=True,
+        )
+
+        # Should only get the normal company_knowledge document
+        # The RFP-associated document should be excluded before reranking
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "comp-1"
+        assert results[0].record.metadata.get("source_type") == "company_knowledge"
+
+        # Verify the RFP-associated document is not in results at all
+        doc_ids = {r.record.metadata.get("doc_id") for r in results}
+        assert str(rfp_doc_id) not in doc_ids
+
+    async def test_reranker_excludes_rfp_source_type_document(self, db_engine, clean_tables):
+        """Reranker should never receive documents with source_type='rfp'.
+
+        This is a sanity check that the existing source_type filter works
+        with reranking enabled.
+        """
+        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        embedder = FakeEmbedder()
+
+        # Add RFP document (source_type="rfp")
+        await _add_doc(store, "rfp-doc", "RFP document about SAML requirements", WS_A, source_type="rfp")
+
+        # Add normal company_knowledge document
+        await _add_doc(store, "comp-1", "Company knowledge about SAML implementation", WS_A, source_type="company_knowledge")
+
+        # Search with hybrid + reranking enabled
+        results = await async_retrieve(
+            query="SAML",
+            embedder=embedder,
+            store=store,
+            top_k=5,
+            source_type="company_knowledge",
+            use_hybrid=True,
+            enable_reranking=True,
+        )
+
+        # Should only get the company_knowledge document
+        assert len(results) == 1
+        assert results[0].record.metadata.get("doc_id") == "comp-1"
+        assert results[0].record.metadata.get("source_type") == "company_knowledge"
+
+    # Helper method from TestBm25RfpExclusion
+    async def _create_rfp_with_doc(self, session, workspace_id, doc_id, source_type="rfp"):
+        from app.models.rfp import Rfp
+        from app.models.document import Document
+        import uuid
+
+        doc = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type=source_type,
+            lifecycle_status="active",
+        )
+        session.add(doc)
+        await session.flush()
+        await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            status="uploaded",
+        )
+        session.add(rfp)
+        await session.flush()
+
+        # Add chunks
+        from app.models.document_chunk import DocumentChunk
+        chunk = DocumentChunk(
+            document_id=doc.id,
+            chunk_index=0,
+            text=f"Content for {doc_id} about SAML authentication",
+            embedding=[0.1] * 384,
+        )
+        session.add(chunk)
+
+        return rfp, doc

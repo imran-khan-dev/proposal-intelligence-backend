@@ -138,10 +138,14 @@ class PostgreSQLVectorStore(VectorStore):
         The chunk's ``workspace_id`` column is merged into the record metadata
         (when not already present) so downstream consumers such as citation
         verification can confirm workspace provenance from search results.
+        The ``document_id`` (UUID) is also included to allow citation verification
+        to check for Rfp association as a defense-in-depth measure.
         """
         metadata = dict(chunk.chunk_metadata or {})
         if chunk.workspace_id is not None and "workspace_id" not in metadata:
             metadata["workspace_id"] = str(chunk.workspace_id)
+        if chunk.document_id is not None and "document_id" not in metadata:
+            metadata["document_id"] = str(chunk.document_id)
         return VectorRecord(
             id=str(chunk.id),
             text=chunk.text,
