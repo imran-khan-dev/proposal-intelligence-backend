@@ -3234,9 +3234,13 @@ class TestDocumentReadPathFixes:
         await session.refresh(doc)
         return doc.id
 
-
-class TestDocumentReadPathFixes:
-    """Tests for document read-path workspace UUID conversion and listing boundary fixes."""
+    # Alias for compatibility with tests that use the other naming convention
+    async def _create_company_doc_in_db(
+        self, session, doc_id: str, workspace_id: uuid.UUID,
+        lifecycle_status: str = "active",
+        source_type: str = "company_knowledge",
+    ) -> uuid.UUID:
+        return await self._create_doc(session, doc_id, workspace_id, lifecycle_status, source_type)
 
     async def _add_chunk(
         self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
@@ -3255,6 +3259,13 @@ class TestDocumentReadPathFixes:
             },
         )
         session.add(chunk)
+
+    # Alias for compatibility
+    async def _add_chunk_in_db(
+        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
+        doc_id: str, text: str, chunk_index: int = 0,
+    ) -> None:
+        await self._add_chunk(session, document_id, workspace_id, doc_id, text, chunk_index)
 
     async def test_uuid_object_input_returns_correct_workspace_documents(
         self, db_engine, clean_tables
