@@ -147,14 +147,9 @@ async def draft_for_requirement(
         draft.claims, passages, provider
     )
 
-    # Assign a conservative compliance status from verified evidence only
-    # (M3.4). Never mutates the draft answer, citations, or verifications.
-    assessment = assess_requirement_compliance(draft, provider)
-    draft.compliance_status = assessment.status
-    draft.compliance_rationale = assessment.rationale
-
     # Deterministic answer composition from verified claims (M6.5.3).
     # Populates composed answer metadata without mutating the original draft.
+    # Must run before assessment so integrity gate can constrain compliance.
     composition: CompositionResult = compose_answer(
         claims=draft.claims,
         citation_verifications=draft.citation_verifications,
@@ -197,6 +192,14 @@ async def draft_for_requirement(
     elif composition.composed_answer is not None:
         # Use composed answer when fully/partially composed
         draft.draft_answer = composition.composed_answer
+
+    # Assign a conservative compliance status from verified evidence only
+    # (M3.4). Never mutates the draft answer, citations, or verifications.
+    # Composition integrity gate in assessment constrains NO_SUPPORTED_CONTENT
+    # and VERIFICATION_INCOMPLETE to NEEDS_REVIEW.
+    assessment = assess_requirement_compliance(draft, provider)
+    draft.compliance_status = assessment.status
+    draft.compliance_rationale = assessment.rationale
 
     return DraftingResult(
         requirement=requirement,

@@ -12,6 +12,7 @@ from typing import List
 import pytest
 
 from app.ai.provider import AIProvider
+from app.modules.drafting.assessment import ComplianceAssessmentModel, ComplianceStatus
 from app.modules.drafting.generation import (
     DraftResponseModel,
     EvidenceCitation,
@@ -31,6 +32,11 @@ from app.modules.drafting.verification import (
     REASON_WORKSPACE_UNKNOWN,
     REASON_WRONG_WORKSPACE,
     verify_citations,
+)
+from app.modules.drafting.semantic_verification import (
+    SemanticSupportStatus,
+    SemanticVerificationExecutionStatus,
+    SemanticVerificationModel,
 )
 from app.modules.requirements.schema import RequirementRecord
 from app.rag.store import InMemoryVectorStore, VectorRecord
@@ -880,3 +886,317 @@ class TestInMemoryComposedAnswerPersistence:
         assert updated.integrity == "fully_composed"
         assert len(updated.composed_segments) == 1
         assert updated.composed_segments[0]["claim_text"] == "Original answer."
+
+
+class _FullPipelineProvider(AIProvider):
+    """Provider that handles DraftResponseModel, SemanticVerificationModel, and ComplianceAssessmentModel.
+    
+    Tracks which models were called to verify the pipeline execution order.
+    """
+
+    def __init__(
+        self,
+        draft_response: dict,
+        semantic_responses: List[dict] = None,
+        assessment_response: dict = None,
+    ):
+        self._draft_response = draft_response
+        self._semantic_responses = semantic_responses or []
+        self._assessment_response = assessment_response
+        self.draft_calls = 0
+        self.semantic_calls = 0
+        self.assessment_calls = 0
+
+    def generate_structured(self, system_prompt, user_text, response_model):
+        from app.modules.drafting.generation import DraftResponseModel
+        from app.modules.drafting.semantic_verification import SemanticVerificationModel
+        from app.modules.drafting.assessment import ComplianceAssessmentModel
+
+        if response_model is DraftResponseModel:
+            self.draft_calls += 1
+            return DraftResponseModel(**self._draft_response)
+
+        if response_model is SemanticVerificationModel:
+            self.semantic_calls += 1
+            idx = self.semantic_calls - 1
+            if idx < len(self._semantic_responses):
+                return SemanticVerificationModel(**self._semantic_responses[idx])
+            # Default fallback for unexpected calls
+            return SemanticVerificationModel(
+                status=SemanticSupportStatus.UNSUPPORTED.value,
+                explanation="No response configured",
+            )
+
+        if response_model is ComplianceAssessmentModel:
+            self.assessment_calls += 1
+            if self._assessment_response:
+                return ComplianceAssessmentModel(**self._assessment_response)
+            # Should not be called for fail-closed integrity states
+            return ComplianceAssessmentModel(
+                status="compliant",
+                rationale="Should not be called",
+            )
+
+        raise ValueError(f"Unexpected response model: {response_model}")
+
+    def chat_with_tools(self, messages, tools):
+        raise NotImplementedError
+
+
+class TestServiceCompositionIntegrityGates:
+    """Service-level tests proving the composition integrity gate constrains assessment."""
+
+    @pytest.mark.asyncio
+    async def test_no_supported_content_gate_blocks_assessment(self):
+        """NO_SUPPORTED_CONTENT integrity -> NEEDS_REVIEW, assessment provider not called."""
+        # Provider returns empty claims list -> composition yields NO_SUPPORTED_CONTENT
+        draft_response = {
+            "draft_answer": "We support SAML 2.0.",
+            "citations": [
+                {"evidence_id": "chunk_1", "excerpt": "SAML 2.0 single sign-on", "score": 0.9}
+            ],
+            "claims": [],  # No claims -> NO_SUPPORTED_CONTENT
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": [],
+        }
+        # Assessment response should NOT be used; gate should block it
+        assessment_response = {"status": "compliant", "rationale": "Should not be called"}
+
+        provider = _FullPipelineProvider(
+            draft_response=draft_response,
+            assessment_response=assessment_response,
+        )
+
+        query = "The system must support SAML 2.0 single sign-on."
+        store = InMemoryVectorStore()
+        store.add([
+            VectorRecord(
+                id="chunk_1",
+                text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
+                embedding=[0.0, 1.0, 0.0, 0.0],
+                metadata={
+                    "doc_id": "comp_doc",
+                    "chunk_index": 0,
+                    "source_filename": "company.pdf",
+                    "workspace_id": str(WS_A),
+                    "source_type": "company_knowledge",
+                },
+            )
+        ])
+        embedder = _ControlledEmbedder({query: [1.0, 0.0, 0.0, 0.0]})
+
+        result = await draft_for_requirement(
+            requirement=_make_requirement(),
+            workspace_id=WS_A,
+            embedder=embedder,
+            store=store,
+            provider=provider,
+            top_k=5,
+            rfp_document_ids=set(),
+        )
+
+        # Composition integrity gate triggered
+        assert result.draft.integrity == "no_supported_content"
+        assert result.draft.composed_answer is None
+        assert result.draft.draft_answer == (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+
+        # Assessment gate blocked provider call
+        assert provider.assessment_calls == 0, "Assessment provider should not be called for NO_SUPPORTED_CONTENT"
+
+        # Compliance result is NEEDS_REVIEW (from integrity gate)
+        assert result.draft.compliance_status == ComplianceStatus.NEEDS_REVIEW
+        assert "No supported composed content" in result.draft.compliance_rationale
+
+    @pytest.mark.asyncio
+    async def test_verification_incomplete_gate_blocks_assessment(self):
+        """VERIFICATION_INCOMPLETE integrity -> NEEDS_REVIEW, assessment provider not called."""
+        # Provider returns claims but semantic verification fails -> VERIFICATION_INCOMPLETE
+        draft_response = {
+            "draft_answer": "We support SAML 2.0.",
+            "citations": [
+                {"evidence_id": "chunk_1", "excerpt": "SAML 2.0 single sign-on", "score": 0.9}
+            ],
+            "claims": [
+                {"claim_text": "We support SAML 2.0.", "claim_type": "capability", "evidence_ids": ["chunk_1"]}
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": [],
+        }
+        # Semantic verification returns FAILED execution status
+        semantic_responses = [
+            {
+                "claim_id": str(uuid.uuid4()),
+                "claim_text": "We support SAML 2.0.",
+                "status": None,
+                "explanation": "Provider error",
+                "evidence_ids": ["chunk_1"],
+                "execution_status": SemanticVerificationExecutionStatus.FAILED.value,
+            }
+        ]
+        assessment_response = {"status": "compliant", "rationale": "Should not be called"}
+
+        provider = _FullPipelineProvider(
+            draft_response=draft_response,
+            semantic_responses=semantic_responses,
+            assessment_response=assessment_response,
+        )
+
+        query = "The system must support SAML 2.0 single sign-on."
+        store = InMemoryVectorStore()
+        store.add([
+            VectorRecord(
+                id="chunk_1",
+                text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
+                embedding=[0.0, 1.0, 0.0, 0.0],
+                metadata={
+                    "doc_id": "comp_doc",
+                    "chunk_index": 0,
+                    "source_filename": "company.pdf",
+                    "workspace_id": str(WS_A),
+                    "source_type": "company_knowledge",
+                },
+            )
+        ])
+        embedder = _ControlledEmbedder({query: [1.0, 0.0, 0.0, 0.0]})
+
+        result = await draft_for_requirement(
+            requirement=_make_requirement(),
+            workspace_id=WS_A,
+            embedder=embedder,
+            store=store,
+            provider=provider,
+            top_k=5,
+            rfp_document_ids=set(),
+        )
+
+        # Composition integrity gate triggered
+        assert result.draft.integrity == "verification_incomplete"
+        assert result.draft.composed_answer is None
+        assert result.draft.draft_answer == (
+            "No supported composed content; compliance cannot be determined "
+            "from an empty or incomplete composition."
+        )
+
+        # Assessment gate blocked provider call
+        assert provider.assessment_calls == 0, "Assessment provider should not be called for VERIFICATION_INCOMPLETE"
+
+        # Compliance result is NEEDS_REVIEW (from integrity gate)
+        assert result.draft.compliance_status == ComplianceStatus.NEEDS_REVIEW
+        assert "No supported composed content" in result.draft.compliance_rationale
+
+    @pytest.mark.asyncio
+    async def test_partially_composed_applies_semantic_ceiling(self):
+        """PARTIALLY_COMPOSED integrity -> semantic ceiling caps assessment at PARTIALLY_COMPLIANT."""
+        # Two claims: one SUPPORTED, one PARTIALLY_SUPPORTED -> PARTIALLY_COMPOSED
+        draft_response = {
+            "draft_answer": "We support SAML 2.0 and OAuth.",
+            "citations": [
+                {"evidence_id": "chunk_1", "excerpt": "SAML 2.0 single sign-on", "score": 0.9},
+                {"evidence_id": "chunk_2", "excerpt": "OAuth 2.0", "score": 0.8},
+            ],
+            "claims": [
+                {"claim_text": "We support SAML 2.0.", "claim_type": "capability", "evidence_ids": ["chunk_1"]},
+                {"claim_text": "We support OAuth 2.0.", "claim_type": "capability", "evidence_ids": ["chunk_2"]},
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": [],
+        }
+        # First claim SUPPORTED, second PARTIALLY_SUPPORTED (no claim_id - added by service)
+        semantic_responses = [
+            {
+                "claim_text": "We support SAML 2.0.",
+                "status": SemanticSupportStatus.SUPPORTED.value,
+                "explanation": "Fully supported",
+                "evidence_ids": ["chunk_1"],
+                "execution_status": SemanticVerificationExecutionStatus.COMPLETED.value,
+            },
+            {
+                "claim_text": "We support OAuth 2.0.",
+                "status": SemanticSupportStatus.PARTIALLY_SUPPORTED.value,
+                "explanation": "Partially supported",
+                "evidence_ids": ["chunk_2"],
+                "execution_status": SemanticVerificationExecutionStatus.COMPLETED.value,
+            },
+        ]
+        # Provider would return COMPLIANT but semantic ceiling should cap at PARTIALLY_COMPLIANT
+        assessment_response = {"status": "compliant", "rationale": "Provider says compliant"}
+
+        provider = _FullPipelineProvider(
+            draft_response=draft_response,
+            semantic_responses=semantic_responses,
+            assessment_response=assessment_response,
+        )
+
+        # Use the exact query that _build_retrieval_query produces for the standard requirement
+        query = (
+            "The system must support SAML 2.0 single sign-on. | "
+            "Section: Authentication | Path: 2.1 | Category: security"
+        )
+        store = InMemoryVectorStore()
+        store.add([
+            VectorRecord(
+                id="chunk_1",
+                text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
+                embedding=[0.0, 1.0, 0.0, 0.0],
+                metadata={
+                    "doc_id": "comp_doc",
+                    "chunk_index": 0,
+                    "source_filename": "company.pdf",
+                    "workspace_id": str(WS_A),
+                    "source_type": "company_knowledge",
+                },
+            ),
+            VectorRecord(
+                id="chunk_2",
+                text="Our platform supports OAuth 2.0 for authorization.",
+                embedding=[0.1, 0.8, 0.0, 0.0],
+                metadata={
+                    "doc_id": "comp_doc",
+                    "chunk_index": 1,
+                    "source_filename": "company.pdf",
+                    "workspace_id": str(WS_A),
+                    "source_type": "company_knowledge",
+                },
+            ),
+        ])
+        embedder = _ControlledEmbedder({query: [1.0, 0.0, 0.0, 0.0]})
+
+        result = await draft_for_requirement(
+            requirement=_make_requirement(),
+            workspace_id=WS_A,
+            embedder=embedder,
+            store=store,
+            provider=provider,
+            top_k=5,
+            rfp_document_ids=set(),
+        )
+
+        # Composition produced PARTIALLY_COMPOSED
+        assert result.draft.integrity == "partially_composed"
+        assert result.draft.composed_answer is not None
+        # Only the SUPPORTED claim should be in composed answer
+        assert "SAML 2.0" in result.draft.composed_answer
+        assert "OAuth" not in result.draft.composed_answer
+
+        # draft_answer should equal composed_answer (not the original provider free text with both claims)
+        assert result.draft.draft_answer == result.draft.composed_answer
+
+        # Assessment was called (integrity gate passed)
+        assert provider.assessment_calls == 1
+
+        # Semantic ceiling applied: cannot be COMPLIANT, capped at PARTIALLY_COMPLIANT
+        assert result.draft.compliance_status == ComplianceStatus.PARTIALLY_COMPLIANT
+        assert "constrained by semantic verification" in result.draft.compliance_rationale
+
+        # Persisted metadata matches composition result
+        assert result.draft.composed_segments is not None
+        assert len(result.draft.composed_segments) == 1
+        assert result.draft.excluded_claims is not None
+        assert len(result.draft.excluded_claims) == 1
+        assert result.draft.excluded_claims[0]["reason"] == "semantic_partially_supported"
