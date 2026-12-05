@@ -298,6 +298,15 @@ def scratch_db():
     Yields control to tests, then drops the scratch database.
     """
     import psycopg
+    from app.core.database import get_database_config
+
+    # alembic/env.py overrides sqlalchemy.url from get_database_config().url,
+    # which caches the first DATABASE_URL it observes. A sibling integration
+    # suite may have cached a different database, so pin both the environment
+    # and the cached config to the scratch DB for the lifetime of these tests.
+    prev_url = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = SCRATCH_DB_URL
+    get_database_config()._url = SCRATCH_DB_URL
 
     admin_conn = psycopg.connect(
         "host=localhost port=5432 dbname=postgres user=postgres password=45.86.86.86"
@@ -331,6 +340,13 @@ def scratch_db():
     cur.execute("DROP DATABASE IF EXISTS rfp_ai_test_scratch_011")
     cur.close()
     admin_conn.close()
+
+    # Restore the previously cached config URL and DATABASE_URL.
+    get_database_config()._url = prev_url
+    if prev_url is None:
+        os.environ.pop("DATABASE_URL", None)
+    else:
+        os.environ["DATABASE_URL"] = prev_url
 
 
 # ---------------------------------------------------------------------------

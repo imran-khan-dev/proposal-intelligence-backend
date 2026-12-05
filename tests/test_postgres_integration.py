@@ -21,6 +21,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import pytest_asyncio
 from fastapi import HTTPException
 from pathlib import Path
 from sqlalchemy import select, text
@@ -31,6 +32,7 @@ from app.core.database import (
     initialize_database,
     shutdown_database,
 )
+from app.core.singletons import shutdown_singletons
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.drafting import DraftGenerationRun, EvidenceRecord, EvidenceRetrievalRun
@@ -105,8 +107,65 @@ WS_A = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
 WS_B = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
 RFP_UUID = uuid.UUID("660e8400-e29b-41d4-a716-446655440002")
 
+# Tables owned by Alembic migration 011 (workspace ID consolidation) Mode A.
+MIGRATION_011_TABLES = (
+    "workspace_id_consolidation_backup",
+    "workspace_consolidation_meta",
+)
 
-@pytest.fixture(scope="module")
+
+async def _drop_migration_owned_tables() -> None:
+    """Drop migration-011-owned tables so Mode A can run from a clean state."""
+    factory = get_async_session_factory()
+    async with factory() as session:
+        for table in MIGRATION_011_TABLES:
+            await session.execute(text(f"DROP TABLE IF EXISTS {table}"))
+        await session.commit()
+
+
+def _run_alembic(args: list[str]) -> subprocess.CompletedProcess:
+    """Run the project's alembic CLI against the configured test database."""
+    return subprocess.run(
+        [sys.executable, "-m", "alembic", *args],
+        cwd=os.path.dirname(os.path.dirname(__file__)),
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+async def _ensure_schema_at_head() -> None:
+    """Bring the shared test database to a consistent schema at head.
+
+    Migration 011 Mode A owns bookkeeping tables whose pre-flight refuses to
+    reuse them, so drop leftovers first. If ``upgrade head`` fails because the
+    schema objects already exist but ``alembic_version`` drifted (for example a
+    sibling suite downgraded the shared test database), reconcile the version
+    pointer with ``stamp head`` instead of recreating existing tables.
+    """
+    await _drop_migration_owned_tables()
+    result = _run_alembic(
+        [
+            "-x",
+            "consolidation_mode=A",
+            "-x",
+            "consolidation_confirm=yes",
+            "upgrade",
+            "head",
+        ]
+    )
+    if result.returncode != 0:
+        stamp = _run_alembic(["stamp", "head"])
+        if stamp.returncode != 0:
+            raise RuntimeError(
+                "alembic upgrade head failed and stamp head could not reconcile "
+                f"the schema:\nUPGRADE:\n{result.stderr}\n{result.stdout}\n"
+                f"STAMP:\n{stamp.stderr}\n{stamp.stdout}"
+            )
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def db_engine():
     """Initialize the test database and run migrations via alembic."""
     os.environ["DATABASE_URL"] = TEST_DATABASE_URL
@@ -114,42 +173,33 @@ async def db_engine():
     os.environ["DATABASE_USE_NULL_POOL"] = "true"
     initialize_database()
 
-    # Apply migrations head using the project's alembic config.
-    # Migration 011 requires explicit consolidation mode via -x arguments.
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "alembic",
-            "-x",
-            "consolidation_mode=A",
-            "-x",
-            "consolidation_confirm=yes",
-            "upgrade",
-            "head",
-        ],
-        cwd=os.path.dirname(os.path.dirname(__file__)),
-        env=os.environ.copy(),
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"alembic upgrade head failed:\n{result.stderr}\n{result.stdout}"
-        )
+    await _ensure_schema_at_head()
 
     # Yield the engine instance so it stays alive for the module
     from app.core.database import _async_engine
 
     yield _async_engine
 
+    # Leave the shared test database at head and free of migration-011
+    # bookkeeping tables so subsequent suites/runs start from a clean state.
+    await _drop_migration_owned_tables()
+    _run_alembic(["stamp", "head"])
     await shutdown_database()
 
 
-@pytest.fixture
+@pytest_asyncio.fixture(loop_scope="module")
 async def clean_tables(db_engine):
     """Truncate document tables before each test for isolation."""
+    # A TestClient(app) lifespan exit (e.g. route-registration tests) calls
+    # shutdown_database(), clearing the module-scoped engine singleton. Re-
+    # establish it here so every test owns a live engine regardless of order.
+    initialize_database()
+    # Some tests set VECTOR_STORE_TYPE=postgresql and initialize the vector
+    # store singleton, which would otherwise leak into later tests and cause
+    # the upload path to double-insert the backing Document row. Reset both so
+    # each test starts from the same clean baseline.
+    os.environ.pop("VECTOR_STORE_TYPE", None)
+    shutdown_singletons()
     factory = get_async_session_factory()
     async with factory() as session:
         await session.execute(text("DELETE FROM requirements"))
@@ -160,6 +210,8 @@ async def clean_tables(db_engine):
         await session.execute(text("DELETE FROM documents"))
         await session.commit()
     yield
+    os.environ.pop("VECTOR_STORE_TYPE", None)
+    shutdown_singletons()
     async with factory() as session:
         await session.execute(text("DELETE FROM requirements"))
         await session.execute(text("DELETE FROM evaluation_runs"))
@@ -943,7 +995,7 @@ class TestPostgresStructuredAnswerPersistence:
     review_notes, claim_semantic_results.
     """
 
-    @pytest.fixture
+    @pytest_asyncio.fixture(loop_scope="module")
     async def repo(self, db_engine, clean_tables):
         """Fresh PostgresDraftingRepository for each test."""
         return PostgresDraftingRepository()
@@ -8172,7 +8224,7 @@ class TestPostgresExportDataRetrieval:
     Exercises the real PostgreSQL-backed repository path used by export.
     """
 
-    @pytest.fixture
+    @pytest_asyncio.fixture(loop_scope="module")
     async def export_setup(self, db_engine, clean_tables):
         """Create a complete export scenario with RFP, requirements, and drafts."""
         from app.modules.drafting.export import build_export_document
