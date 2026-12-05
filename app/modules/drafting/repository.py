@@ -468,7 +468,7 @@ class PostgresDraftingRepository(DraftingRepository):
                     DraftGenerationRun.requirement_id == requirement_id,
                 )
                 .order_by(
-                    DraftGenerationRun.created_at.desc(),
+                    DraftGenerationRun.created_at.desc().nullslast(),
                     DraftGenerationRun.id.desc(),
                 )
                 .limit(1)
@@ -489,7 +489,7 @@ class PostgresDraftingRepository(DraftingRepository):
                     DraftGenerationRun.status == "completed",
                 )
                 .order_by(
-                    DraftGenerationRun.created_at.desc(),
+                    DraftGenerationRun.created_at.desc().nullslast(),
                     DraftGenerationRun.id.desc(),
                 )
                 .limit(1)
@@ -713,10 +713,16 @@ class InMemoryDraftingRepository(DraftingRepository):
         if not matching:
             return None
         # Use timezone-aware minimum datetime for null handling
-        min_dt = datetime.min.replace(tzinfo=timezone.utc)
+        def _normalize(dt):
+            if dt is None:
+                return datetime.min.replace(tzinfo=timezone.utc)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+
         matching.sort(
             key=lambda r: (
-                r.created_at if r.created_at is not None else min_dt,
+                _normalize(r.created_at),
                 r.run_id,
             ),
             reverse=True,
@@ -740,10 +746,16 @@ class InMemoryDraftingRepository(DraftingRepository):
         if not matching:
             return None
         # Use timezone-aware minimum datetime for null handling
-        min_dt = datetime.min.replace(tzinfo=timezone.utc)
+        def _normalize(dt):
+            if dt is None:
+                return datetime.min.replace(tzinfo=timezone.utc)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+
         matching.sort(
             key=lambda r: (
-                r.created_at if r.created_at is not None else min_dt,
+                _normalize(r.created_at),
                 r.run_id,
             ),
             reverse=True,
