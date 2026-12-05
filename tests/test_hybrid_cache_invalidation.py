@@ -891,15 +891,6 @@ class TestRerankerRfpExclusion:
         from app.models.document import Document
         import uuid
 
-        rfp = Rfp(
-            workspace_id=workspace_id,
-            doc_id=doc_id,
-            status="uploaded",
-            source_type=source_type,
-        )
-        session.add(rfp)
-        await session.flush()
-
         doc = Document(
             workspace_id=workspace_id,
             doc_id=doc_id,
@@ -909,6 +900,14 @@ class TestRerankerRfpExclusion:
         session.add(doc)
         await session.flush()
         await session.refresh(doc)
+
+        rfp = Rfp(
+            workspace_id=workspace_id,
+            document_id=doc.id,
+            status="uploaded",
+        )
+        session.add(rfp)
+        await session.flush()
 
         # Add chunks
         from app.models.document_chunk import DocumentChunk
