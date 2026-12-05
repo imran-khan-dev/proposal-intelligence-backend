@@ -123,6 +123,13 @@ class DraftingRepository(ABC):
         ...
 
     @abstractmethod
+    async def get_latest_completed_draft_run(
+        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+    ) -> Optional["DraftGenerationRunRecord"]:
+        """Get the latest completed draft run for a requirement."""
+        ...
+
+    @abstractmethod
     async def list_draft_runs_for_requirement(
         self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
     ) -> List["DraftGenerationRunRecord"]:
@@ -467,6 +474,24 @@ class PostgresDraftingRepository(DraftingRepository):
             run = result.scalar_one_or_none()
             return _draft_run_to_record(run) if run else None
 
+    async def get_latest_completed_draft_run(
+        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+    ) -> Optional[DraftGenerationRunRecord]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(DraftGenerationRun)
+                .where(
+                    DraftGenerationRun.workspace_id == workspace_id,
+                    DraftGenerationRun.requirement_id == requirement_id,
+                    DraftGenerationRun.status == "completed",
+                )
+                .order_by(DraftGenerationRun.created_at.desc())
+                .limit(1)
+            )
+            result = await session.execute(stmt)
+            run = result.scalar_one_or_none()
+            return _draft_run_to_record(run) if run else None
+
     async def list_draft_runs_for_requirement(
         self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
     ) -> List[DraftGenerationRunRecord]:
@@ -671,6 +696,18 @@ class InMemoryDraftingRepository(DraftingRepository):
     ) -> Optional[DraftGenerationRunRecord]:
         for run in reversed(list(self._draft_runs.values())):
             if run.workspace_id == workspace_id and run.requirement_id == requirement_id:
+                return run
+        return None
+
+    async def get_latest_completed_draft_run(
+        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+    ) -> Optional[DraftGenerationRunRecord]:
+        for run in reversed(list(self._draft_runs.values())):
+            if (
+                run.workspace_id == workspace_id
+                and run.requirement_id == requirement_id
+                and run.status == "completed"
+            ):
                 return run
         return None
 

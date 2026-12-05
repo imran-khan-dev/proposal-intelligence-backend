@@ -17,6 +17,14 @@ from app.ai.error_handling import handle_ai_exception
 from app.core.database import get_async_session_factory
 from app.core.workspace import resolve_workspace_id, workspace_id_str
 from app.modules.drafting.repository import PostgresDraftingRepository
+from app.modules.drafting.export import (
+    ExportFormat,
+    RfpNotFoundError,
+    UnsupportedFormatError,
+    build_export_document,
+    parse_format,
+    render_export,
+)
 from app.modules.drafting.schema import (
     CitationVerificationResponse,
     DraftListResponse,
@@ -42,11 +50,13 @@ from app.modules.drafting.assessment import assess_requirement_compliance
 from app.modules.drafting.verification import verify_citations
 from app.modules.requirements.repository import PostgresRequirementRepository
 from app.modules.requirements.service import list_requirements
+from app.modules.rfp_analyze.service import async_get_rfp
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 from app.models.evaluation_run import EvaluationRun
 from app.models.rfp import Rfp
 from app.models.document import Document
+from fastapi import Response
 
 logger = logging.getLogger(__name__)
 
@@ -813,4 +823,58 @@ async def edit_answer_controller(
         review_notes=list(updated_run.review_notes or []),
         claim_semantic_results=list(updated_run.claim_semantic_results or []),
         answer_is_edited=updated_run.edited_answer is not None,
+    )
+
+
+async def export_rfp_controller(rfp_id: str, format: str) -> Response:
+    """Export an RFP's drafts as a downloadable DOCX or PDF (internal review)."""
+    ws_uuid = _resolve_workspace_id()
+
+    # Validate format early
+    try:
+        export_format = parse_format(format)
+    except UnsupportedFormatError as exc:
+        raise HTTPException(status_code=422, detail=f"Unsupported export format: {exc}") from exc
+
+    # Fetch and validate RFP
+    try:
+        rfp = await async_get_rfp(uuid.UUID(rfp_id), ws_uuid)
+    except Exception as exc:
+        logger.exception("Failed to fetch RFP %s", rfp_id)
+        raise HTTPException(status_code=500, detail=f"Failed to fetch RFP: {exc}") from exc
+
+    if rfp is None:
+        raise HTTPException(status_code=404, detail=f"RFP '{rfp_id}' not found")
+
+    # Reject trashed or permanently deleted RFPs
+    if rfp.get("trashed_at") is not None or rfp.get("permanently_deleted_at") is not None:
+        raise HTTPException(status_code=404, detail=f"RFP '{rfp_id}' not found")
+
+    # Build export document using repositories
+    req_repo = PostgresRequirementRepository()
+    drafting_repo = PostgresDraftingRepository()
+
+    try:
+        export_doc = await build_export_document(rfp, ws_uuid, req_repo, drafting_repo)
+    except RfpNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed to build export document for RFP %s", rfp_id)
+        raise HTTPException(status_code=500, detail=f"Failed to build export: {exc}") from exc
+
+    # Render to bytes
+    try:
+        content_bytes, media_type, extension = render_export(export_doc, export_format)
+    except Exception as exc:
+        logger.exception("Failed to render export for RFP %s", rfp_id)
+        raise HTTPException(status_code=500, detail=f"Failed to render export: {exc}") from exc
+
+    # Sanitize filename
+    safe_title = "".join(c if c.isalnum() or c in (" ", "-", "_") else "_" for c in (export_doc.rfp_title or "RFP")).strip()
+    filename = f"{safe_title}_{export_doc.rfp_id[:8]}.{extension}"
+
+    return Response(
+        content=content_bytes,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
