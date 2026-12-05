@@ -1232,6 +1232,55 @@ class TestDraftRepositoryOrdering:
         assert result.draft_answer == "Newer"
 
 
+    @pytest.mark.asyncio
+    async def test_mixed_aware_and_naive_timestamps(self):
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+
+        aware = _make_draft_run(draft_answer="Aware", status="completed")
+        aware.run_id = uuid.UUID("11111111-1111-1111-1111-111111111111")
+        aware.requirement_id = req_id
+        aware.created_at = datetime(2026, 1, 1, 13, 0, 0, tzinfo=timezone.utc)
+
+        naive = _make_draft_run(draft_answer="Naive", status="completed")
+        naive.run_id = uuid.UUID("22222222-2222-2222-2222-222222222222")
+        naive.requirement_id = req_id
+        naive.created_at = datetime(2026, 1, 1, 12, 0, 0)  # naive, interpreted as UTC
+
+        repo._draft_runs[aware.run_id] = aware
+        repo._draft_runs[naive.run_id] = naive
+
+        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        assert result.draft_answer == "Aware"
+
+        result2 = await repo.get_latest_draft_run(WS_UUID, req_id)
+        assert result2.draft_answer == "Aware"
+
+    @pytest.mark.asyncio
+    async def test_equivalent_instants_use_uuid_tiebreaker(self):
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+
+        run_a = _make_draft_run(draft_answer="Run A", status="completed")
+        run_a.run_id = uuid.UUID("11111111-1111-1111-1111-111111111111")
+        run_a.requirement_id = req_id
+        run_a.created_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+
+        run_b = _make_draft_run(draft_answer="Run B", status="completed")
+        run_b.run_id = uuid.UUID("22222222-2222-2222-2222-222222222222")
+        run_b.requirement_id = req_id
+        run_b.created_at = datetime(2026, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
+
+        repo._draft_runs[run_a.run_id] = run_a
+        repo._draft_runs[run_b.run_id] = run_b
+
+        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        assert result.draft_answer == "Run B"
+
+        result2 = await repo.get_latest_draft_run(WS_UUID, req_id)
+        assert result2.draft_answer == "Run B"
+
+
 # --- No Mutation Tests ---
 
 class TestExportDoesNotMutate:
