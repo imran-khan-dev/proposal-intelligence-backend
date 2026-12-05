@@ -28,6 +28,7 @@ from app.modules.drafting.export import (
 )
 from app.modules.drafting.repository import (
     DraftGenerationRunRecord,
+    EvidenceRecordRecord,
     InMemoryDraftingRepository,
 )
 from app.modules.requirements.repository import InMemoryRequirementRepository
@@ -1406,6 +1407,600 @@ class TestCrossWorkspaceIsolation:
         # async_get_rfp is workspace-scoped and returns None if RFP not in workspace
         # This is tested by the controller returning 404 when async_get_rfp returns None
         pass  # Covered by test_rfp_not_found_returns_404
+
+
+# --- M6.5.8.6 Mixed Edited/Unedited Draft Export Integration Test ---
+
+class TestMixedEditedUneditedExport:
+    """Integration test for exporting an RFP with a mixture of edited and unedited drafts.
+
+    Scenario:
+    - Requirement A: has edited answer "Manually edited answer A"
+    - Requirement B: no edit (None), uses generated answer B
+    - Requirement C: empty string edit "", uses empty answer (intentional edit)
+    - Requirement D: no edit (None), uses generated answer D
+
+    Verifies:
+    - Correct answer selection per the "is not None" rule
+    - Edit markers present/absent correctly
+    - Original generated answers preserved as context
+    - Citations and metadata correctly associated
+    - Both DOCX and PDF export paths
+    - Persistence immutability (no mutations after export)
+    """
+
+    @pytest.fixture
+    def setup_mixed_export(self):
+        """Create a complete test scenario with 4 requirements in mixed edit states."""
+        # UUIDs for consistent references
+        ws_uuid = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
+        rfp_uuid = uuid.UUID("660e8400-e29b-41d4-a716-446655440002")
+        evidence_run_uuid = uuid.UUID("880e8400-e29b-41d4-a716-446655440004")
+        
+        # Requirement IDs (simulating database IDs)
+        req_a_id = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        req_b_id = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+        req_c_id = uuid.UUID("cccccccc-cccc-cccc-cccc-cccccccccccc")
+        req_d_id = uuid.UUID("dddddddd-dddd-dddd-dddd-dddddddddddd")
+        
+        # Draft run IDs
+        draft_run_a_id = uuid.UUID("11111111-1111-1111-1111-111111111111")
+        draft_run_b_id = uuid.UUID("22222222-2222-2222-2222-222222222222")
+        draft_run_c_id = uuid.UUID("33333333-3333-3333-3333-333333333333")
+        draft_run_d_id = uuid.UUID("44444444-4444-4444-4444-444444444444")
+
+        # Requirements
+        requirements = [
+            _make_requirement_record("REQ-A", "The system must support SAML 2.0 SSO."),
+            _make_requirement_record("REQ-B", "The system must provide RBAC with MFA."),
+            _make_requirement_record("REQ-C", "The system must offer 99.99% uptime SLA."),
+            _make_requirement_record("REQ-D", "The system must support OAuth 2.0."),
+        ]
+
+        # Draft runs with mixed edit states
+        draft_runs = {
+            draft_run_a_id: DraftGenerationRunRecord(
+                run_id=draft_run_a_id,
+                workspace_id=ws_uuid,
+                requirement_id=req_a_id,
+                retrieval_run_id=evidence_run_uuid,
+                draft_answer="Generated answer A: We support SAML 2.0 SSO via standard IdP integration.",
+                citations=[
+                    {"evidence_id": "chunk_a", "excerpt": "SAML 2.0 SSO supported", "score": 0.9, "verified": True, "reason": "Match", "source_doc_id": "doc_a"},
+                ],
+                evidence_found=True,
+                uncertainty="supported",
+                uncertainty_notes=[],
+                compliance_status="compliant",
+                compliance_rationale="Full SAML support confirmed.",
+                edited_answer="Manually edited answer A: We support SAML 2.0 and WS-Federation.",
+                composed_answer="Generated answer A: We support SAML 2.0 SSO via standard IdP integration.",
+                composed_segments=[],
+                integrity="fully_composed",
+                excluded_claims=[],
+                review_notes=[],
+                claim_semantic_results=[],
+                status="completed",
+                errors=[],
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+                evaluation_run_id=None,
+            ),
+            draft_run_b_id: DraftGenerationRunRecord(
+                run_id=draft_run_b_id,
+                workspace_id=ws_uuid,
+                requirement_id=req_b_id,
+                retrieval_run_id=evidence_run_uuid,
+                draft_answer="Generated answer B: We provide RBAC with MFA at org, project, and resource levels.",
+                citations=[
+                    {"evidence_id": "chunk_b", "excerpt": "RBAC with MFA supported", "score": 0.85, "verified": True, "reason": "Match", "source_doc_id": "doc_b"},
+                ],
+                evidence_found=True,
+                uncertainty="supported",
+                uncertainty_notes=[],
+                compliance_status="compliant",
+                compliance_rationale="RBAC with MFA confirmed.",
+                edited_answer=None,  # No edit
+                composed_answer="Generated answer B: We provide RBAC with MFA at org, project, and resource levels.",
+                composed_segments=[],
+                integrity="fully_composed",
+                excluded_claims=[],
+                review_notes=[],
+                claim_semantic_results=[],
+                status="completed",
+                errors=[],
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+                evaluation_run_id=None,
+            ),
+            draft_run_c_id: DraftGenerationRunRecord(
+                run_id=draft_run_c_id,
+                workspace_id=ws_uuid,
+                requirement_id=req_c_id,
+                retrieval_run_id=evidence_run_uuid,
+                draft_answer="Generated answer C: We offer 99.9% uptime SLA with 24/7 monitoring.",
+                citations=[
+                    {"evidence_id": "chunk_c", "excerpt": "99.9% uptime SLA", "score": 0.8, "verified": True, "reason": "Match", "source_doc_id": "doc_c"},
+                ],
+                evidence_found=True,
+                uncertainty="supported",
+                uncertainty_notes=[],
+                compliance_status="partially_compliant",
+                compliance_rationale="SLA is 99.9%, requirement asks for 99.99%.",
+                edited_answer="",  # Empty string - intentional edit to indicate "no answer"
+                composed_answer="Generated answer C: We offer 99.9% uptime SLA with 24/7 monitoring.",
+                composed_segments=[],
+                integrity="fully_composed",
+                excluded_claims=[],
+                review_notes=[],
+                claim_semantic_results=[],
+                status="completed",
+                errors=[],
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+                evaluation_run_id=None,
+            ),
+            draft_run_d_id: DraftGenerationRunRecord(
+                run_id=draft_run_d_id,
+                workspace_id=ws_uuid,
+                requirement_id=req_d_id,
+                retrieval_run_id=evidence_run_uuid,
+                draft_answer="Generated answer D: We support OAuth 2.0 authorization code flow with PKCE.",
+                citations=[
+                    {"evidence_id": "chunk_d", "excerpt": "OAuth 2.0 with PKCE supported", "score": 0.92, "verified": True, "reason": "Match", "source_doc_id": "doc_d"},
+                ],
+                evidence_found=True,
+                uncertainty="supported",
+                uncertainty_notes=[],
+                compliance_status="compliant",
+                compliance_rationale="OAuth 2.0 with PKCE confirmed.",
+                edited_answer=None,  # No edit
+                composed_answer="Generated answer D: We support OAuth 2.0 authorization code flow with PKCE.",
+                composed_segments=[],
+                integrity="fully_composed",
+                excluded_claims=[],
+                review_notes=[],
+                claim_semantic_results=[],
+                status="completed",
+                errors=[],
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+                evaluation_run_id=None,
+            ),
+        }
+
+        # Evidence records
+        evidence_records = [
+            EvidenceRecordRecord(
+                id=uuid.uuid4(),
+                run_id=evidence_run_uuid,
+                workspace_id=ws_uuid,
+                source_doc_id="doc_a",
+                source_filename="saml_integration.pdf",
+                chunk_id="chunk_a",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=100,
+                section_path="2.1",
+                text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
+                score=0.95,
+                rank=1,
+                created_at=datetime.now(timezone.utc),
+            ),
+            EvidenceRecordRecord(
+                id=uuid.uuid4(),
+                run_id=evidence_run_uuid,
+                workspace_id=ws_uuid,
+                source_doc_id="doc_b",
+                source_filename="rbac_architecture.pdf",
+                chunk_id="chunk_b",
+                chunk_index=0,
+                page_number=2,
+                character_start=0,
+                character_end=80,
+                section_path="3.1",
+                text="The system provides role-based access control with multi-factor authentication.",
+                score=0.85,
+                rank=2,
+                created_at=datetime.now(timezone.utc),
+            ),
+            EvidenceRecordRecord(
+                id=uuid.uuid4(),
+                run_id=evidence_run_uuid,
+                workspace_id=ws_uuid,
+                source_doc_id="doc_c",
+                source_filename="sla_commitments.pdf",
+                chunk_id="chunk_c",
+                chunk_index=0,
+                page_number=3,
+                character_start=0,
+                character_end=75,
+                section_path="4.2",
+                text="We offer a 99.9% uptime SLA with 24/7 monitoring and support.",
+                score=0.8,
+                rank=3,
+                created_at=datetime.now(timezone.utc),
+            ),
+            EvidenceRecordRecord(
+                id=uuid.uuid4(),
+                run_id=evidence_run_uuid,
+                workspace_id=ws_uuid,
+                source_doc_id="doc_d",
+                source_filename="oauth_guide.pdf",
+                chunk_id="chunk_d",
+                chunk_index=0,
+                page_number=1,
+                character_start=0,
+                character_end=90,
+                section_path="5.1",
+                text="We support OAuth 2.0 authorization code flow with PKCE for secure clients.",
+                score=0.92,
+                rank=4,
+                created_at=datetime.now(timezone.utc),
+            ),
+        ]
+
+        return {
+            "ws_uuid": ws_uuid,
+            "rfp_uuid": rfp_uuid,
+            "evidence_run_uuid": evidence_run_uuid,
+            "requirements": requirements,
+            "draft_runs": draft_runs,
+            "evidence_records": evidence_records,
+            "req_ids": [req_a_id, req_b_id, req_c_id, req_d_id],
+            "draft_run_ids": [draft_run_a_id, draft_run_b_id, draft_run_c_id, draft_run_d_id],
+        }
+
+    @pytest.mark.asyncio
+    async def test_build_export_document_mixed_edits(self, setup_mixed_export):
+        """build_export_document selects correct effective answers for mixed edit states."""
+        data = setup_mixed_export
+        
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        # Setup: create extraction run with requirements
+        run = await req_repo.create_run(data["ws_uuid"], "doc1", rfp_id=data["rfp_uuid"])
+        await req_repo.save_requirements(run.run_id, data["ws_uuid"], "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
+        await req_repo.complete_run(run.run_id, 4)
+
+        # Setup draft runs
+        for run_id, draft_run in data["draft_runs"].items():
+            drafting_repo._draft_runs[run_id] = draft_run
+
+        # Mock get_requirement_id_for_rfp to return our requirement UUIDs
+        req_id_map = {
+            "REQ-A": data["req_ids"][0],
+            "REQ-B": data["req_ids"][1],
+            "REQ-C": data["req_ids"][2],
+            "REQ-D": data["req_ids"][3],
+        }
+        async def mock_get_req_id(ws, rfp, key):
+            return req_id_map[key]
+        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+
+        # Mock get_latest_completed_draft_run to return correct draft run per requirement
+        draft_run_map = {
+            data["req_ids"][0]: data["draft_runs"][data["draft_run_ids"][0]],
+            data["req_ids"][1]: data["draft_runs"][data["draft_run_ids"][1]],
+            data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
+            data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
+        }
+        async def mock_get_draft(ws, req_id):
+            return draft_run_map.get(req_id)
+        drafting_repo.get_latest_completed_draft_run = mock_get_draft
+
+        # Mock list_evidence_for_run
+        async def mock_list_evidence(run_id):
+            return data["evidence_records"]
+        drafting_repo.list_evidence_for_run = mock_list_evidence
+
+        rfp_dict = {
+            "rfp_id": str(data["rfp_uuid"]),
+            "doc_id": "doc1",
+            "title": "Mixed Edit Test RFP",
+            "issuing_organization": "Test Org",
+            "status": "uploaded",
+            "trashed_at": None,
+            "permanently_deleted_at": None,
+        }
+
+        export_doc = await build_export_document(rfp_dict, data["ws_uuid"], req_repo, drafting_repo)
+
+        # Verify all 4 requirements present
+        assert len(export_doc.requirements) == 4
+        req_map = {r.requirement_key: r for r in export_doc.requirements}
+
+        # A: Has edited answer - should use edited answer, marked as edited
+        req_a = req_map["REQ-A"]
+        assert req_a.effective_answer == "Manually edited answer A: We support SAML 2.0 and WS-Federation."
+        assert req_a.answer_is_edited is True
+        assert req_a.original_draft_answer == "Generated answer A: We support SAML 2.0 SSO via standard IdP integration."
+
+        # B: No edit - should use generated answer, NOT marked as edited
+        req_b = req_map["REQ-B"]
+        assert req_b.effective_answer == "Generated answer B: We provide RBAC with MFA at org, project, and resource levels."
+        assert req_b.answer_is_edited is False
+        assert req_b.original_draft_answer == req_b.effective_answer
+
+        # C: Empty string edit - should use empty string (intentional edit), marked as edited
+        req_c = req_map["REQ-C"]
+        assert req_c.effective_answer == ""
+        assert req_c.answer_is_edited is True
+        assert req_c.original_draft_answer == "Generated answer C: We offer 99.9% uptime SLA with 24/7 monitoring."
+
+        # D: No edit - should use generated answer, NOT marked as edited
+        req_d = req_map["REQ-D"]
+        assert req_d.effective_answer == "Generated answer D: We support OAuth 2.0 authorization code flow with PKCE."
+        assert req_d.answer_is_edited is False
+        assert req_d.original_draft_answer == req_d.effective_answer
+
+    @pytest.mark.asyncio
+    async def test_docx_export_mixed_edits_content(self, setup_mixed_export):
+        """DOCX export renders correct answers, edit markers, and citations for mixed edits."""
+        data = setup_mixed_export
+        
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        run = await req_repo.create_run(data["ws_uuid"], "doc1", rfp_id=data["rfp_uuid"])
+        await req_repo.save_requirements(run.run_id, data["ws_uuid"], "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
+        await req_repo.complete_run(run.run_id, 4)
+
+        for run_id, draft_run in data["draft_runs"].items():
+            drafting_repo._draft_runs[run_id] = draft_run
+
+        req_id_map = {
+            "REQ-A": data["req_ids"][0],
+            "REQ-B": data["req_ids"][1],
+            "REQ-C": data["req_ids"][2],
+            "REQ-D": data["req_ids"][3],
+        }
+        async def mock_get_req_id(ws, rfp, key):
+            return req_id_map[key]
+        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+
+        draft_run_map = {
+            data["req_ids"][0]: data["draft_runs"][data["draft_run_ids"][0]],
+            data["req_ids"][1]: data["draft_runs"][data["draft_run_ids"][1]],
+            data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
+            data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
+        }
+        async def mock_get_draft(ws, req_id):
+            return draft_run_map.get(req_id)
+        drafting_repo.get_latest_completed_draft_run = mock_get_draft
+
+        async def mock_list_evidence(run_id):
+            return data["evidence_records"]
+        drafting_repo.list_evidence_for_run = mock_list_evidence
+
+        rfp_dict = {
+            "rfp_id": str(data["rfp_uuid"]),
+            "doc_id": "doc1",
+            "title": "Mixed Edit Test RFP",
+            "issuing_organization": "Test Org",
+            "status": "uploaded",
+            "trashed_at": None,
+            "permanently_deleted_at": None,
+        }
+
+        export_doc = await build_export_document(rfp_dict, data["ws_uuid"], req_repo, drafting_repo)
+        content = render_docx(export_doc)
+        
+        # Verify it's a valid DOCX
+        docx = DocxDocument(BytesIO(content))
+        full_text = "\n".join(p.text for p in docx.paragraphs)
+
+        # All four requirements appear
+        assert "REQ-A" in full_text
+        assert "REQ-B" in full_text
+        assert "REQ-C" in full_text
+        assert "REQ-D" in full_text
+
+        # A: Edited answer appears, marked as MANUALLY EDITED, original shown
+        assert "MANUALLY EDITED" in full_text
+        assert "Manually edited answer A: We support SAML 2.0 and WS-Federation." in full_text
+        assert "Original generated answer" in full_text
+        assert "Generated answer A: We support SAML 2.0 SSO via standard IdP integration." in full_text
+
+        # B: Generated answer appears, NOT marked as edited
+        assert "Generated answer B: We provide RBAC with MFA at org, project, and resource levels." in full_text
+        # The text "MANUALLY EDITED" should appear twice (for A and C - both have edits)
+        manually_edited_count = full_text.count("MANUALLY EDITED")
+        assert manually_edited_count == 2, f"Expected 2 MANUALLY EDITED markers, found {manually_edited_count}"
+
+        # C: Empty string edit - marked as edited, original shown, effective answer is empty
+        # For empty effective answer, the renderer should show the placeholder but with edit marker
+        assert "Original generated answer" in full_text  # Should appear for C too
+        assert "Generated answer C: We offer 99.9% uptime SLA with 24/7 monitoring." in full_text
+
+        # D: Generated answer appears, NOT marked as edited
+        assert "Generated answer D: We support OAuth 2.0 authorization code flow with PKCE." in full_text
+
+        # Citations correctly associated with each requirement
+        assert "saml_integration.pdf" in full_text
+        assert "rbac_architecture.pdf" in full_text
+        assert "sla_commitments.pdf" in full_text
+        assert "oauth_guide.pdf" in full_text
+
+        # Compliance and integrity metadata present
+        assert "Compliance (original answer)" in full_text
+        assert "Composition integrity & review (original answer)" in full_text
+
+    @pytest.mark.asyncio
+    async def test_pdf_export_mixed_edits_content(self, setup_mixed_export):
+        """PDF export renders correct answers, edit markers, and citations for mixed edits."""
+        data = setup_mixed_export
+        
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        run = await req_repo.create_run(data["ws_uuid"], "doc1", rfp_id=data["rfp_uuid"])
+        await req_repo.save_requirements(run.run_id, data["ws_uuid"], "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
+        await req_repo.complete_run(run.run_id, 4)
+
+        for run_id, draft_run in data["draft_runs"].items():
+            drafting_repo._draft_runs[run_id] = draft_run
+
+        req_id_map = {
+            "REQ-A": data["req_ids"][0],
+            "REQ-B": data["req_ids"][1],
+            "REQ-C": data["req_ids"][2],
+            "REQ-D": data["req_ids"][3],
+        }
+        async def mock_get_req_id(ws, rfp, key):
+            return req_id_map[key]
+        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+
+        draft_run_map = {
+            data["req_ids"][0]: data["draft_runs"][data["draft_run_ids"][0]],
+            data["req_ids"][1]: data["draft_runs"][data["draft_run_ids"][1]],
+            data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
+            data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
+        }
+        async def mock_get_draft(ws, req_id):
+            return draft_run_map.get(req_id)
+        drafting_repo.get_latest_completed_draft_run = mock_get_draft
+
+        async def mock_list_evidence(run_id):
+            return data["evidence_records"]
+        drafting_repo.list_evidence_for_run = mock_list_evidence
+
+        rfp_dict = {
+            "rfp_id": str(data["rfp_uuid"]),
+            "doc_id": "doc1",
+            "title": "Mixed Edit Test RFP",
+            "issuing_organization": "Test Org",
+            "status": "uploaded",
+            "trashed_at": None,
+            "permanently_deleted_at": None,
+        }
+
+        export_doc = await build_export_document(rfp_dict, data["ws_uuid"], req_repo, drafting_repo)
+        content = render_pdf(export_doc)
+        
+        # Verify it's a valid PDF
+        reader = PdfReader(BytesIO(content))
+        text = "\n".join(page.extract_text() for page in reader.pages)
+
+        # All four requirements appear
+        assert "REQ-A" in text
+        assert "REQ-B" in text
+        assert "REQ-C" in text
+        assert "REQ-D" in text
+
+        # A: Edited answer appears, marked as MANUALLY EDITED, original shown
+        assert "MANUALLY EDITED" in text
+        assert "Manually edited answer A: We support SAML 2.0 and WS-Federation." in text
+        assert "Original generated answer" in text
+        assert "Generated answer A: We support SAML 2.0 SSO via standard IdP integration." in text
+
+        # B: Generated answer appears, NOT marked as edited
+        assert "Generated answer B: We provide RBAC with MFA at org, project, and resource levels." in text
+        manually_edited_count = text.count("MANUALLY EDITED")
+        assert manually_edited_count == 2, f"Expected 2 MANUALLY EDITED markers, found {manually_edited_count}"
+
+        # C: Empty string edit - marked as edited, original shown
+        assert "Generated answer C: We offer 99.9% uptime SLA with 24/7 monitoring." in text
+
+        # D: Generated answer appears, NOT marked as edited
+        assert "Generated answer D: We support OAuth 2.0 authorization code flow with PKCE." in text
+
+        # Citations correctly associated
+        assert "saml_integration.pdf" in text
+        assert "rbac_architecture.pdf" in text
+        assert "sla_commitments.pdf" in text
+        assert "oauth_guide.pdf" in text
+
+    @pytest.mark.asyncio
+    async def test_export_persistence_immutability(self, setup_mixed_export):
+        """Export does not mutate persisted draft records or trigger new runs."""
+        data = setup_mixed_export
+        
+        req_repo = InMemoryRequirementRepository()
+        drafting_repo = InMemoryDraftingRepository()
+
+        run = await req_repo.create_run(data["ws_uuid"], "doc1", rfp_id=data["rfp_uuid"])
+        await req_repo.save_requirements(run.run_id, data["ws_uuid"], "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
+        await req_repo.complete_run(run.run_id, 4)
+
+        # Store original draft run values for comparison
+        original_draft_runs = {}
+        for run_id, draft_run in data["draft_runs"].items():
+            drafting_repo._draft_runs[run_id] = draft_run
+            original_draft_runs[run_id] = {
+                "draft_answer": draft_run.draft_answer,
+                "edited_answer": draft_run.edited_answer,
+                "composed_answer": draft_run.composed_answer,
+                "composed_segments": list(draft_run.composed_segments or []),
+                "integrity": draft_run.integrity,
+                "excluded_claims": list(draft_run.excluded_claims or []),
+                "review_notes": list(draft_run.review_notes or []),
+                "claim_semantic_results": list(draft_run.claim_semantic_results or []),
+                "citations": list(draft_run.citations or []),
+                "compliance_status": draft_run.compliance_status,
+                "compliance_rationale": draft_run.compliance_rationale,
+            }
+
+        req_id_map = {
+            "REQ-A": data["req_ids"][0],
+            "REQ-B": data["req_ids"][1],
+            "REQ-C": data["req_ids"][2],
+            "REQ-D": data["req_ids"][3],
+        }
+        async def mock_get_req_id(ws, rfp, key):
+            return req_id_map[key]
+        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+
+        draft_run_map = {
+            data["req_ids"][0]: data["draft_runs"][data["draft_run_ids"][0]],
+            data["req_ids"][1]: data["draft_runs"][data["draft_run_ids"][1]],
+            data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
+            data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
+        }
+        async def mock_get_draft(ws, req_id):
+            return draft_run_map.get(req_id)
+        drafting_repo.get_latest_completed_draft_run = mock_get_draft
+
+        async def mock_list_evidence(run_id):
+            return data["evidence_records"]
+        drafting_repo.list_evidence_for_run = mock_list_evidence
+
+        rfp_dict = {
+            "rfp_id": str(data["rfp_uuid"]),
+            "doc_id": "doc1",
+            "title": "Mixed Edit Test RFP",
+            "issuing_organization": "Test Org",
+            "status": "uploaded",
+            "trashed_at": None,
+            "permanently_deleted_at": None,
+        }
+
+        # Run export twice (both formats)
+        export_doc1 = await build_export_document(rfp_dict, data["ws_uuid"], req_repo, drafting_repo)
+        render_docx(export_doc1)
+        
+        export_doc2 = await build_export_document(rfp_dict, data["ws_uuid"], req_repo, drafting_repo)
+        render_pdf(export_doc2)
+
+        # Verify no mutations in persisted records
+        for run_id, original in original_draft_runs.items():
+            current = drafting_repo._draft_runs[run_id]
+            assert current.draft_answer == original["draft_answer"], f"draft_answer mutated for {run_id}"
+            assert current.edited_answer == original["edited_answer"], f"edited_answer mutated for {run_id}"
+            assert current.composed_answer == original["composed_answer"], f"composed_answer mutated for {run_id}"
+            assert current.composed_segments == original["composed_segments"], f"composed_segments mutated for {run_id}"
+            assert current.integrity == original["integrity"], f"integrity mutated for {run_id}"
+            assert current.excluded_claims == original["excluded_claims"], f"excluded_claims mutated for {run_id}"
+            assert current.review_notes == original["review_notes"], f"review_notes mutated for {run_id}"
+            assert current.claim_semantic_results == original["claim_semantic_results"], f"claim_semantic_results mutated for {run_id}"
+            assert current.citations == original["citations"], f"citations mutated for {run_id}"
+            assert current.compliance_status == original["compliance_status"], f"compliance_status mutated for {run_id}"
+            assert current.compliance_rationale == original["compliance_rationale"], f"compliance_rationale mutated for {run_id}"
+
+        # Verify no new draft runs were created
+        assert len(drafting_repo._draft_runs) == 4, "New draft runs created during export"
 
 
 if __name__ == "__main__":
