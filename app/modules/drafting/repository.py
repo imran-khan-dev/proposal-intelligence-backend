@@ -24,6 +24,7 @@ from app.models.drafting import (
 )
 from app.modules.drafting.generation import EvidenceCitation, RequirementDraft, UncertaintyLevel
 from app.modules.drafting.retrieval import EvidencePassage
+from app.modules.drafting.schema import DraftGenerationRunRecord
 from app.modules.drafting.service import DraftingResult
 from app.modules.requirements.schema import RequirementRecord
 
@@ -175,34 +176,6 @@ class EvidenceRecordRecord(BaseModel):
     score: float
     rank: int
     created_at: datetime
-
-
-class DraftGenerationRunRecord(BaseModel):
-    run_id: uuid.UUID
-    workspace_id: uuid.UUID
-    requirement_id: uuid.UUID
-    retrieval_run_id: Optional[uuid.UUID]
-    draft_answer: Optional[str]
-    citations: List[dict] = Field(default_factory=list)
-    evidence_found: bool
-    uncertainty: str
-    uncertainty_notes: List[str] = Field(default_factory=list)
-    compliance_status: Optional[str] = None
-    compliance_rationale: Optional[str] = None
-    # User's manually edited answer (separate from AI-generated draft_answer).
-    edited_answer: Optional[str] = None
-    # Composed answer metadata (M6.5.3.2)
-    composed_answer: Optional[str] = None
-    composed_segments: List[dict] = Field(default_factory=list)
-    integrity: Optional[str] = None
-    excluded_claims: List[dict] = Field(default_factory=list)
-    review_notes: List[str] = Field(default_factory=list)
-    claim_semantic_results: List[dict] = Field(default_factory=list)
-    status: str
-    errors: List[str] = Field(default_factory=list)
-    created_at: datetime
-    updated_at: datetime
-    evaluation_run_id: Optional[uuid.UUID] = None
 
 
 # --- Conversion Helpers ---
