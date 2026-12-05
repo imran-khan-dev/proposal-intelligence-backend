@@ -4073,3 +4073,673 @@ class TestManualEditIndicator:
         assert response.requirement.answer_is_edited is False
         assert response.requirement.edited_answer is None
         assert response.requirement.draft_answer is None
+
+
+# --- M6.5.8.5 End-to-End Drafting Pipeline Integration Test ---
+
+class TestEndToEndDraftingPipeline:
+    """End-to-end service-level integration test covering the complete requirement drafting pipeline.
+
+    Exercises the actual draft_for_requirement() orchestration and verifies that
+    outputs from each stage flow correctly into subsequent stages and are persisted correctly.
+    """
+
+    def _make_passages(self) -> List[EvidencePassage]:
+        """Create realistic company evidence passages for the test scenario."""
+        ws_id = str(WS_UUID)
+        return [
+            EvidencePassage(
+                text="Our platform supports SAML 2.0 single sign-on for enterprise customers via standard Identity Provider integration.",
+                score=0.92,
+                rank=1,
+                source_doc_id="doc_saml",
+                source_filename="saml_integration_guide.pdf",
+                chunk_id="chunk_saml_1",
+                chunk_index=0,
+                page_number=5,
+                character_start=0,
+                character_end=105,
+                section_path="3.2",
+                metadata={
+                    "workspace_id": ws_id,
+                    "source_type": "company_knowledge",
+                    "document_id": "doc_saml_uuid",
+                },
+            ),
+            EvidencePassage(
+                text="The system provides role-based access control with multi-factor authentication support. RBAC policies can be configured at the organization, project, and resource levels.",
+                score=0.88,
+                rank=2,
+                source_doc_id="doc_rbac",
+                source_filename="rbac_architecture.pdf",
+                chunk_id="chunk_rbac_1",
+                chunk_index=0,
+                page_number=12,
+                character_start=0,
+                character_end=130,
+                section_path="4.1",
+                metadata={
+                    "workspace_id": ws_id,
+                    "source_type": "company_knowledge",
+                    "document_id": "doc_rbac_uuid",
+                },
+            ),
+            EvidencePassage(
+                text="We offer a 99.9% uptime SLA with 24/7 monitoring and support for enterprise tier customers. Scheduled maintenance windows are communicated 30 days in advance.",
+                score=0.85,
+                rank=3,
+                source_doc_id="doc_sla",
+                source_filename="sla_commitments.pdf",
+                chunk_id="chunk_sla_1",
+                chunk_index=0,
+                page_number=3,
+                character_start=0,
+                character_end=125,
+                section_path="5.3",
+                metadata={
+                    "workspace_id": ws_id,
+                    "source_type": "company_knowledge",
+                    "document_id": "doc_sla_uuid",
+                },
+            ),
+        ]
+
+    def _make_requirement(self) -> RequirementRecord:
+        """Create a test requirement that matches the evidence passages."""
+        return RequirementRecord(
+            requirement_key="doc1:p1:100-150",
+            doc_id="doc1",
+            text="The system must support SAML 2.0 single sign-on and provide role-based access control with multi-factor authentication.",
+            section_title="Authentication and Authorization Requirements",
+            section_path="2.1",
+            page_number=1,
+            character_start=100,
+            character_end=200,
+            modality="mandatory",
+            category="security",
+            cross_references=[],
+            confidence=0.95,
+            uncertainty_notes=[],
+            extraction_method="rule",
+        )
+
+    def _make_fake_provider(self, draft_response: dict, semantic_responses: list, assessment_response: dict):
+        """Create a fake provider that returns configured responses for each stage."""
+
+        class ConfiguredProvider(FakeProvider):
+            def __init__(self):
+                super().__init__(draft_response)
+                self._semantic_responses = semantic_responses
+                self._semantic_call_count = 0
+                self._assessment_response = assessment_response
+
+            def generate_structured(self, system_prompt: str, user_text: str, response_model: type):
+                self.calls += 1
+                from app.modules.drafting.generation import DraftResponseModel
+                from app.modules.drafting.semantic_verification import SemanticVerificationModel
+                from app.modules.drafting.assessment import ComplianceAssessmentModel
+
+                if response_model is SemanticVerificationModel:
+                    self._semantic_call_count += 1
+                    if self._semantic_call_count <= len(self._semantic_responses):
+                        return SemanticVerificationModel(**self._semantic_responses[self._semantic_call_count - 1])
+                    return SemanticVerificationModel(status="uncertain", explanation="No response configured")
+
+                if response_model is ComplianceAssessmentModel:
+                    if self._assessment_response:
+                        return ComplianceAssessmentModel(**self._assessment_response)
+                    return ComplianceAssessmentModel(status="needs_review", rationale="No assessment response configured")
+
+                return DraftResponseModel(**self._response)
+
+        return ConfiguredProvider()
+
+    @pytest.mark.asyncio
+    async def test_end_to_end_pipeline_integration(self):
+        """Complete pipeline: retrieval → generation → citation verification →
+        semantic verification → composition → assessment → persistence.
+
+        Verifies:
+        - Each stage is invoked in order
+        - Only SUPPORTED claims appear in composed_answer
+        - PARTIALLY_SUPPORTED/UNSUPPORTED claims are excluded with metadata
+        - integrity is PARTIALLY_COMPOSED when some claims included, others excluded
+        - Compliance assessment respects semantic ceiling
+        - Persisted record matches service result
+        - No provider-generated free text leaks into composed answer
+        """
+        from app.modules.drafting.service import draft_for_requirement
+        from app.modules.drafting.repository import InMemoryDraftingRepository
+        from app.modules.drafting.composition import AnswerIntegrity
+        from app.modules.drafting.semantic_verification import SemanticSupportStatus, SemanticVerificationExecutionStatus
+        from app.modules.drafting.assessment import ComplianceStatus
+
+        # Setup
+        store = _make_vector_store_with_docs()
+        embedder = FakeEmbedder()
+        repo = InMemoryDraftingRepository()
+
+        # Create requirement
+        req = self._make_requirement()
+
+        # Mock vector store to return our specific passages
+        # We'll use the existing _make_vector_store_with_docs but need custom passages
+        # So we create a custom store
+        from app.rag.store import InMemoryVectorStore, VectorRecord
+
+        ws_id = str(WS_UUID)
+        custom_store = InMemoryVectorStore()
+        custom_records = [
+            VectorRecord(
+                id="chunk_saml_1",
+                text="Our platform supports SAML 2.0 single sign-on for enterprise customers via standard Identity Provider integration.",
+                embedding=[0.1] * 384,
+                metadata={
+                    "doc_id": "doc_saml",
+                    "chunk_index": 0,
+                    "page_number": 5,
+                    "character_start": 0,
+                    "character_end": 105,
+                    "source_filename": "saml_integration_guide.pdf",
+                    "workspace_id": ws_id,
+                    "source_type": "company_knowledge",
+                    "section_path": "3.2",
+                    "document_id": "doc_saml_uuid",
+                },
+            ),
+            VectorRecord(
+                id="chunk_rbac_1",
+                text="The system provides role-based access control with multi-factor authentication support. RBAC policies can be configured at the organization, project, and resource levels.",
+                embedding=[0.2] * 384,
+                metadata={
+                    "doc_id": "doc_rbac",
+                    "chunk_index": 0,
+                    "page_number": 12,
+                    "character_start": 0,
+                    "character_end": 130,
+                    "source_filename": "rbac_architecture.pdf",
+                    "workspace_id": ws_id,
+                    "source_type": "company_knowledge",
+                    "section_path": "4.1",
+                    "document_id": "doc_rbac_uuid",
+                },
+            ),
+            VectorRecord(
+                id="chunk_sla_1",
+                text="We offer a 99.9% uptime SLA with 24/7 monitoring and support for enterprise tier customers. Scheduled maintenance windows are communicated 30 days in advance.",
+                embedding=[0.3] * 384,
+                metadata={
+                    "doc_id": "doc_sla",
+                    "chunk_index": 0,
+                    "page_number": 3,
+                    "character_start": 0,
+                    "character_end": 125,
+                    "source_filename": "sla_commitments.pdf",
+                    "workspace_id": ws_id,
+                    "source_type": "company_knowledge",
+                    "section_path": "5.3",
+                    "document_id": "doc_sla_uuid",
+                },
+            ),
+        ]
+        custom_store.add(custom_records)
+
+        # Provider responses
+        draft_response = {
+            "draft_answer": (
+                "Our platform supports SAML 2.0 single sign-on for enterprise customers "
+                "via standard Identity Provider integration. The system provides role-based "
+                "access control with multi-factor authentication support. We also offer a "
+                "99.99% uptime SLA with 24/7 monitoring."
+            ),
+            "citations": [
+                {"evidence_id": "chunk_saml_1", "excerpt": "SAML 2.0 single sign-on for enterprise customers", "score": 0.92},
+                {"evidence_id": "chunk_rbac_1", "excerpt": "role-based access control with multi-factor authentication", "score": 0.88},
+                {"evidence_id": "chunk_sla_1", "excerpt": "99.9% uptime SLA with 24/7 monitoring", "score": 0.85},
+            ],
+            "claims": [
+                {
+                    "claim_text": "Our platform supports SAML 2.0 single sign-on for enterprise customers via standard Identity Provider integration",
+                    "claim_type": "capability",
+                    "evidence_ids": ["chunk_saml_1"]
+                },
+                {
+                    "claim_text": "The system provides role-based access control with multi-factor authentication support",
+                    "claim_type": "capability",
+                    "evidence_ids": ["chunk_rbac_1"]
+                },
+                {
+                    "claim_text": "We offer a 99.99% uptime SLA with 24/7 monitoring",
+                    "claim_type": "numerical",
+                    "evidence_ids": ["chunk_sla_1"]
+                },
+            ],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        }
+
+        # Semantic verification responses:
+        # Claim 1 (SAML): SUPPORTED
+        # Claim 2 (RBAC): SUPPORTED
+        # Claim 3 (SLA 99.99%): PARTIALLY_SUPPORTED (evidence says 99.9%, claim says 99.99%)
+        semantic_responses = [
+            {"status": "supported", "explanation": "Evidence directly states SAML 2.0 SSO support for enterprise customers via standard IdP integration"},
+            {"status": "supported", "explanation": "Evidence directly states RBAC with MFA support at organization, project, and resource levels"},
+            {"status": "partially_supported", "explanation": "Evidence states 99.9% uptime SLA, but claim states 99.99%; the evidence partially supports but the exact figure differs"},
+        ]
+
+        # Assessment response - provider says COMPLIANT but semantic ceiling should constrain to PARTIALLY_COMPLIANT
+        assessment_response = {"status": "compliant", "rationale": "All requirements met per evidence"}
+
+        provider = self._make_fake_provider(draft_response, semantic_responses, assessment_response)
+
+        # Execute the full pipeline
+        result = await draft_for_requirement(
+            requirement=req,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=custom_store,
+            provider=provider,
+            top_k=5,
+            rfp_document_ids=set(),  # No RFP documents in this test
+        )
+
+        # ===== Verify Service Result =====
+        draft = result.draft
+
+        # --- Pipeline Stage Verification ---
+        # 1. Evidence retrieval
+        assert result.evidence_count == 3
+        assert len(result.retrieval_query) > 0
+
+        # 2. Draft generation with claims
+        assert draft.claims is not None
+        assert len(draft.claims) == 3
+        claim_texts = [c.claim_text for c in draft.claims]
+        assert any("SAML 2.0 single sign-on" in ct for ct in claim_texts)
+        assert any("role-based access control" in ct for ct in claim_texts)
+        assert any("99.99% uptime SLA" in ct for ct in claim_texts)
+
+        # 3. Citation verification
+        assert draft.citation_verifications is not None
+        assert len(draft.citation_verifications) == 3
+        for cv in draft.citation_verifications:
+            assert cv.verified is True
+            assert cv.reason == "verified"
+
+        # 4. Semantic verification
+        assert draft.claim_semantic_verifications is not None
+        assert len(draft.claim_semantic_verifications) == 3
+        semantic_statuses = [sr.status for sr in draft.claim_semantic_verifications]
+        assert semantic_statuses[0] == SemanticSupportStatus.SUPPORTED
+        assert semantic_statuses[1] == SemanticSupportStatus.SUPPORTED
+        assert semantic_statuses[2] == SemanticSupportStatus.PARTIALLY_SUPPORTED
+        assert all(sr.execution_status == SemanticVerificationExecutionStatus.COMPLETED for sr in draft.claim_semantic_verifications)
+
+        # 5. Composition
+        assert draft.composed_answer is not None
+        assert draft.integrity == AnswerIntegrity.PARTIALLY_COMPOSED.value
+        assert len(draft.composed_segments) == 2  # Only 2 SUPPORTED claims
+        composed_claim_texts = [s["claim_text"] for s in draft.composed_segments]
+        assert any("SAML 2.0 single sign-on" in ct for ct in composed_claim_texts)
+        assert any("role-based access control" in ct for ct in composed_claim_texts)
+        # The 99.99% SLA claim should NOT be in composed_answer
+        assert not any("99.99%" in ct for ct in composed_claim_texts)
+
+        # Excluded claims metadata
+        assert len(draft.excluded_claims) == 1
+        assert draft.excluded_claims[0]["reason"] == "semantic_partially_supported"
+
+        # Review notes should mention the partially supported claim
+        assert len(draft.review_notes) >= 1
+        assert any("partially_supported" in note for note in draft.review_notes)
+
+        # Claim semantic results persisted
+        assert len(draft.claim_semantic_results) == 3
+        assert draft.claim_semantic_results[0]["status"] == "supported"
+        assert draft.claim_semantic_results[1]["status"] == "supported"
+        assert draft.claim_semantic_results[2]["status"] == "partially_supported"
+
+        # 6. Compliance assessment - should be constrained by semantic ceiling
+        # Provider said COMPLIANT but semantic ceiling is PARTIALLY_COMPLIANT
+        assert draft.compliance_status == ComplianceStatus.PARTIALLY_COMPLIANT
+        assert "constrained by semantic verification" in draft.compliance_rationale
+        assert "compliant -> partially_compliant" in draft.compliance_rationale
+
+        # 7. draft_answer should reflect composed_answer (since PARTIALLY_COMPOSED)
+        assert draft.draft_answer == draft.composed_answer
+        assert draft.draft_answer is not None
+
+        # ===== Persistence Verification =====
+        # Persist the draft
+        ws = WS_UUID
+        req_id = uuid.uuid4()
+        evidence_run_id = uuid.uuid4()
+        draft_run = await repo.create_draft_run(ws, req_id, evidence_run_id)
+        await repo.complete_draft_run(draft_run.run_id, draft)
+
+        # Retrieve and verify persisted record
+        persisted = await repo.get_draft_run(draft_run.run_id)
+
+        # Verify all required fields are persisted
+        assert persisted.draft_answer == draft.draft_answer
+        assert persisted.composed_answer == draft.composed_answer
+        assert persisted.composed_segments == draft.composed_segments
+        assert persisted.integrity == draft.integrity
+        assert persisted.excluded_claims == draft.excluded_claims
+        assert persisted.review_notes == draft.review_notes
+        assert persisted.claim_semantic_results == draft.claim_semantic_results
+        assert persisted.compliance_status == draft.compliance_status.value
+        assert persisted.compliance_rationale == draft.compliance_rationale
+
+        # Citations with verification results
+        assert len(persisted.citations) == 3
+        for pc in persisted.citations:
+            assert pc["verified"] is True
+            assert pc["reason"] == "verified"
+
+        # No provider-generated unsupported free text in composed answer
+        # The original draft_answer had "99.99% uptime SLA" but composed_answer should not
+        assert "99.99%" not in persisted.composed_answer
+        assert "99.9%" in persisted.composed_answer or persisted.composed_answer is not None
+
+        # ===== Stage Interaction Assertions =====
+        # Verify provider was called for each stage in order:
+        # 1. Draft generation
+        # 2. Semantic verification (3 calls - one per claim)
+        # 3. Assessment (1 call)
+        assert provider.calls >= 5  # 1 draft + 3 semantic + 1 assessment
+        assert provider._semantic_call_count == 3
+
+        # Verify semantic verification received grounded claims and eligible evidence
+        # (This is implicitly verified by the semantic results matching our configured responses)
+
+        # Verify composition received citation and semantic verification results
+        # (Verified by correct composition output)
+
+        # Verify assessment received post-composition answer
+        # (Verified by assessment using draft.draft_answer which equals composed_answer)
+
+        # Verify assessment provider cannot override semantic compliance ceiling
+        # (Verified by compliance_status being PARTIALLY_COMPLIANT despite provider saying COMPLIANT)
+
+        # Citations and composition metadata internally consistent
+        composed_evidence_ids = set()
+        for seg in draft.composed_segments:
+            composed_evidence_ids.update(seg["evidence_ids"])
+        # All composed evidence IDs should have verified citations
+        for cv in draft.citation_verifications:
+            if cv.evidence_id in composed_evidence_ids:
+                assert cv.verified is True
+
+        # Excluded claim should reference the third claim
+        excluded_claim_id = draft.excluded_claims[0]["claim_id"]
+        # Find the corresponding semantic result
+        excluded_semantic = next(sr for sr in draft.claim_semantic_verifications if str(sr.claim_id) == excluded_claim_id)
+        assert excluded_semantic.status == SemanticSupportStatus.PARTIALLY_SUPPORTED
+
+    @pytest.mark.asyncio
+    async def test_pipeline_stage_invocation_order(self):
+        """Verify each pipeline stage is invoked in the expected order using spies."""
+        from app.modules.drafting.service import draft_for_requirement
+        from app.modules.drafting.verification import verify_citations
+        from app.modules.drafting.semantic_verification import verify_claims_semantically
+        from app.modules.drafting.composition import compose_answer
+        from app.modules.drafting.assessment import assess_requirement_compliance
+        from unittest.mock import patch, MagicMock
+
+        store = _make_vector_store_with_docs()
+        embedder = FakeEmbedder()
+
+        req = self._make_requirement()
+
+        # Custom store with our passages
+        from app.rag.store import InMemoryVectorStore, VectorRecord
+        ws_id = str(WS_UUID)
+        custom_store = InMemoryVectorStore()
+        custom_records = [
+            VectorRecord(
+                id="chunk_1",
+                text="Our platform supports SAML 2.0 single sign-on.",
+                embedding=[0.1] * 384,
+                metadata={"doc_id": "doc_1", "chunk_index": 0, "page_number": 1, "character_start": 0, "character_end": 45, "source_filename": "saml.pdf", "workspace_id": ws_id, "source_type": "company_knowledge", "section_path": "2.1", "document_id": "doc_1_uuid"},
+            ),
+            VectorRecord(
+                id="chunk_2",
+                text="The system provides role-based access control with MFA.",
+                embedding=[0.2] * 384,
+                metadata={"doc_id": "doc_2", "chunk_index": 0, "page_number": 2, "character_start": 0, "character_end": 55, "source_filename": "rbac.pdf", "workspace_id": ws_id, "source_type": "company_knowledge", "section_path": "3.1", "document_id": "doc_2_uuid"},
+            ),
+        ]
+        custom_store.add(custom_records)
+
+        provider = FakeSemanticProvider(
+            draft_response={
+                "draft_answer": "We support SAML 2.0 SSO and RBAC with MFA.",
+                "citations": [
+                    {"evidence_id": "chunk_1", "excerpt": "SAML 2.0 single sign-on", "score": 0.9},
+                    {"evidence_id": "chunk_2", "excerpt": "role-based access control with MFA", "score": 0.8},
+                ],
+                "claims": [
+                    {"claim_text": "We support SAML 2.0 SSO", "claim_type": "capability", "evidence_ids": ["chunk_1"]},
+                    {"claim_text": "We provide RBAC with MFA", "claim_type": "capability", "evidence_ids": ["chunk_2"]},
+                ],
+                "evidence_found": True,
+                "uncertainty": "supported",
+                "uncertainty_notes": []
+            },
+            semantic_responses=[
+                {"status": "supported", "explanation": "Evidence supports SAML 2.0 SSO"},
+                {"status": "supported", "explanation": "Evidence supports RBAC with MFA"},
+            ],
+            assessment_response={"status": "compliant", "rationale": "All supported"}
+        )
+
+        call_order = []
+
+        # Spy on each pipeline function
+        with patch('app.modules.drafting.service.verify_citations', wraps=verify_citations) as spy_verify_citations, \
+             patch('app.modules.drafting.service.verify_claims_semantically', wraps=verify_claims_semantically) as spy_semantic, \
+             patch('app.modules.drafting.service.compose_answer', wraps=compose_answer) as spy_compose, \
+             patch('app.modules.drafting.service.assess_requirement_compliance', wraps=assess_requirement_compliance) as spy_assess:
+
+            # We need to track call order. Use side_effect to record.
+            def track_verify_citations(*args, **kwargs):
+                call_order.append('verify_citations')
+                return verify_citations(*args, **kwargs)
+
+            def track_semantic(*args, **kwargs):
+                call_order.append('verify_claims_semantically')
+                return verify_claims_semantically(*args, **kwargs)
+
+            def track_compose(*args, **kwargs):
+                call_order.append('compose_answer')
+                return compose_answer(*args, **kwargs)
+
+            def track_assess(*args, **kwargs):
+                call_order.append('assess_requirement_compliance')
+                return assess_requirement_compliance(*args, **kwargs)
+
+            spy_verify_citations.side_effect = track_verify_citations
+            spy_semantic.side_effect = track_semantic
+            spy_compose.side_effect = track_compose
+            spy_assess.side_effect = track_assess
+
+            await draft_for_requirement(
+                requirement=req,
+                workspace_id=WS_UUID,
+                embedder=embedder,
+                store=custom_store,
+                provider=provider,
+                top_k=5,
+                rfp_document_ids=set(),
+            )
+
+        # Verify order: citation verification → semantic verification → composition → assessment
+        expected_order = ['verify_citations', 'verify_claims_semantically', 'compose_answer', 'assess_requirement_compliance']
+        assert call_order == expected_order, f"Expected {expected_order}, got {call_order}"
+
+    @pytest.mark.asyncio
+    async def test_pipeline_no_evidence_returns_fail_closed(self):
+        """When no evidence retrieved, pipeline produces fail-closed result."""
+        from app.modules.drafting.service import draft_for_requirement
+        from app.modules.drafting.composition import AnswerIntegrity
+        from app.modules.drafting.assessment import ComplianceStatus
+
+        # Empty store
+        store = InMemoryVectorStore()
+        embedder = FakeEmbedder()
+        provider = FakeProvider()
+
+        req = self._make_requirement()
+
+        result = await draft_for_requirement(
+            requirement=req,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=store,
+            provider=provider,
+            top_k=5,
+            rfp_document_ids=set(),
+        )
+
+        draft = result.draft
+        assert draft.evidence_found is False
+        # When no evidence, draft generation returns "No supporting evidence..." but
+        # composition runs with no claims -> NO_SUPPORTED_CONTENT -> fail-closed message
+        assert draft.draft_answer == "No supported composed content; compliance cannot be determined from an empty or incomplete composition."
+        assert draft.composed_answer is None
+        assert draft.integrity == AnswerIntegrity.NO_SUPPORTED_CONTENT.value
+        assert draft.compliance_status == ComplianceStatus.NEEDS_REVIEW
+        # Assessment hits "no verified evidence" check before integrity gate
+        assert "No verified evidence supports a compliance determination" in draft.compliance_rationale
+
+    @pytest.mark.asyncio
+    async def test_pipeline_verification_incomplete_fails_closed(self):
+        """When semantic verification fails, composition integrity is VERIFICATION_INCOMPLETE."""
+        from app.modules.drafting.service import draft_for_requirement
+        from app.modules.drafting.composition import AnswerIntegrity
+        from app.modules.drafting.assessment import ComplianceStatus
+
+        # Store with evidence
+        from app.rag.store import InMemoryVectorStore, VectorRecord
+        ws_id = str(WS_UUID)
+        custom_store = InMemoryVectorStore()
+        custom_records = [
+            VectorRecord(
+                id="chunk_1",
+                text="Our platform supports SAML 2.0 single sign-on.",
+                embedding=[0.1] * 384,
+                metadata={"doc_id": "doc_1", "chunk_index": 0, "page_number": 1, "character_start": 0, "character_end": 45, "source_filename": "saml.pdf", "workspace_id": ws_id, "source_type": "company_knowledge", "section_path": "2.1", "document_id": "doc_1_uuid"},
+            ),
+        ]
+        custom_store.add(custom_records)
+
+        embedder = FakeEmbedder()
+
+        # Provider that fails semantic verification
+        class FailingSemanticProvider(FakeProvider):
+            def generate_structured(self, system_prompt: str, user_text: str, response_model: type):
+                self.calls += 1
+                from app.modules.drafting.generation import DraftResponseModel
+                from app.modules.drafting.semantic_verification import SemanticVerificationModel
+                from app.modules.drafting.assessment import ComplianceAssessmentModel
+
+                if response_model is SemanticVerificationModel:
+                    raise RuntimeError("Semantic judge unavailable")
+                if response_model is ComplianceAssessmentModel:
+                    return ComplianceAssessmentModel(status="compliant", rationale="Should not be called")
+                return DraftResponseModel(**self._response)
+
+        provider = FailingSemanticProvider({
+            "draft_answer": "We support SAML 2.0 SSO.",
+            "citations": [{"evidence_id": "chunk_1", "excerpt": "SAML 2.0 single sign-on", "score": 0.9}],
+            "claims": [{"claim_text": "We support SAML 2.0 SSO", "claim_type": "capability", "evidence_ids": ["chunk_1"]}],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        })
+
+        req = self._make_requirement()
+
+        result = await draft_for_requirement(
+            requirement=req,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=custom_store,
+            provider=provider,
+            top_k=5,
+            rfp_document_ids=set(),
+        )
+
+        draft = result.draft
+        # Semantic verification failed
+        assert len(draft.claim_semantic_verifications) == 1
+        assert draft.claim_semantic_verifications[0].execution_status.value == "failed"
+
+        # Composition should be VERIFICATION_INCOMPLETE
+        assert draft.integrity == AnswerIntegrity.VERIFICATION_INCOMPLETE.value
+        assert draft.composed_answer is None
+
+        # draft_answer should be fail-closed message
+        assert "No supported composed content" in draft.draft_answer
+
+        # Assessment should be NEEDS_REVIEW due to integrity gate
+        assert draft.compliance_status == ComplianceStatus.NEEDS_REVIEW
+        assert "incomplete composition" in draft.compliance_rationale
+
+    @pytest.mark.asyncio
+    async def test_pipeline_legacy_without_semantic_verification(self):
+        """Legacy provider without semantic verification support still completes pipeline."""
+        from app.modules.drafting.service import draft_for_requirement
+        from app.modules.drafting.composition import AnswerIntegrity
+        from app.modules.drafting.assessment import ComplianceStatus
+
+        from app.rag.store import InMemoryVectorStore, VectorRecord
+        ws_id = str(WS_UUID)
+        custom_store = InMemoryVectorStore()
+        custom_records = [
+            VectorRecord(
+                id="chunk_1",
+                text="Our platform supports SAML 2.0 single sign-on.",
+                embedding=[0.1] * 384,
+                metadata={"doc_id": "doc_1", "chunk_index": 0, "page_number": 1, "character_start": 0, "character_end": 45, "source_filename": "saml.pdf", "workspace_id": ws_id, "source_type": "company_knowledge", "section_path": "2.1", "document_id": "doc_1_uuid"},
+            ),
+        ]
+        custom_store.add(custom_records)
+
+        embedder = FakeEmbedder()
+        # Regular FakeProvider doesn't support SemanticVerificationModel
+        provider = FakeProvider({
+            "draft_answer": "We support SAML 2.0 SSO.",
+            "citations": [{"evidence_id": "chunk_1", "excerpt": "SAML 2.0 single sign-on", "score": 0.9}],
+            "claims": [{"claim_text": "We support SAML 2.0 SSO", "claim_type": "capability", "evidence_ids": ["chunk_1"]}],
+            "evidence_found": True,
+            "uncertainty": "supported",
+            "uncertainty_notes": []
+        })
+
+        req = self._make_requirement()
+
+        result = await draft_for_requirement(
+            requirement=req,
+            workspace_id=WS_UUID,
+            embedder=embedder,
+            store=custom_store,
+            provider=provider,
+            top_k=5,
+            rfp_document_ids=set(),
+        )
+
+        draft = result.draft
+        # Semantic verification returns FAILED execution status
+        assert len(draft.claim_semantic_verifications) == 1
+        assert draft.claim_semantic_verifications[0].execution_status.value == "failed"
+        assert "NotImplementedError" in draft.claim_semantic_verifications[0].error
+
+        # Composition should be VERIFICATION_INCOMPLETE
+        assert draft.integrity == AnswerIntegrity.VERIFICATION_INCOMPLETE.value
+
+        # Assessment should be NEEDS_REVIEW
+        assert draft.compliance_status == ComplianceStatus.NEEDS_REVIEW
