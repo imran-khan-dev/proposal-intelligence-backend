@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1032,6 +1032,204 @@ class TestRepositoryParity:
         assert result is not None
         assert result.draft_answer == "Completed"
         assert result.status == "completed"
+
+
+class TestDraftRepositoryOrdering:
+    """Tests for deterministic draft run ordering across repositories."""
+
+    @pytest.mark.asyncio
+    async def test_later_created_wins_over_earlier_inserted(self):
+        """A later-created record wins even when inserted earlier."""
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+
+        # Create older record (earlier timestamp) but insert it LAST
+        # This tests that ordering is by created_at, not insertion order
+        base_time = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+        older = _make_draft_run(draft_answer="Older run", status="completed")
+        older.run_id = uuid.UUID("11111111-1111-1111-1111-111111111111")
+        older.requirement_id = req_id
+        older.created_at = base_time  # Earlier
+
+        newer = _make_draft_run(draft_answer="Newer run", status="completed")
+        newer.run_id = uuid.UUID("22222222-2222-2222-2222-222222222222")
+        newer.requirement_id = req_id
+        newer.created_at = base_time + timedelta(hours=1)  # Later
+
+        # Insert OLDER first, then NEWER
+        repo._draft_runs[older.run_id] = older
+        repo._draft_runs[newer.run_id] = newer
+
+        # But the NEWER one should win because it has a later created_at
+        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        assert result is not None
+        assert result.draft_answer == "Newer run"
+
+    @pytest.mark.asyncio
+    async def test_equal_timestamps_resolved_by_id_tiebreaker(self):
+        """Equal timestamps are resolved by the same ID tie-breaker."""
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+
+        base_time = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+        # Same timestamp, different UUIDs - higher UUID should win
+        run_a = _make_draft_run(draft_answer="Run A", status="completed")
+        run_a.run_id = uuid.UUID("11111111-1111-1111-1111-111111111111")
+        run_a.requirement_id = req_id
+        run_a.created_at = base_time
+
+        run_b = _make_draft_run(draft_answer="Run B", status="completed")
+        run_b.run_id = uuid.UUID("22222222-2222-2222-2222-222222222222")
+        run_b.requirement_id = req_id
+        run_b.created_at = base_time  # Same timestamp
+
+        # Insert in arbitrary order
+        repo._draft_runs[run_a.run_id] = run_a
+        repo._draft_runs[run_b.run_id] = run_b
+
+        # Higher UUID (run_b) should win
+        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        assert result is not None
+        assert result.draft_answer == "Run B"
+        assert result.run_id == run_b.run_id
+
+    @pytest.mark.asyncio
+    async def test_null_timestamps_treated_as_earliest(self):
+        """Null timestamps follow the agreed ordering contract (treated as earliest)."""
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+
+        # Run with null created_at
+        null_ts = _make_draft_run(draft_answer="Null timestamp", status="completed")
+        null_ts.run_id = uuid.UUID("11111111-1111-1111-1111-111111111111")
+        null_ts.requirement_id = req_id
+        null_ts.created_at = None  # Null timestamp
+
+        # Run with actual timestamp
+        valid_ts = _make_draft_run(draft_answer="Valid timestamp", status="completed")
+        valid_ts.run_id = uuid.UUID("22222222-2222-2222-2222-222222222222")
+        valid_ts.requirement_id = req_id
+        valid_ts.created_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+        repo._draft_runs[null_ts.run_id] = null_ts
+        repo._draft_runs[valid_ts.run_id] = valid_ts
+
+        # Valid timestamp should win over null
+        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        assert result is not None
+        assert result.draft_answer == "Valid timestamp"
+        assert result.run_id == valid_ts.run_id
+
+    @pytest.mark.asyncio
+    async def test_incomplete_records_excluded(self):
+        """Records with non-completed status are excluded."""
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+
+        completed = _make_draft_run(draft_answer="Completed", status="completed")
+        completed.run_id = uuid.uuid4()
+        completed.requirement_id = req_id
+
+        failed = _make_draft_run(draft_answer="Failed", status="failed")
+        failed.run_id = uuid.uuid4()
+        failed.requirement_id = req_id
+
+        running = _make_draft_run(draft_answer="Running", status="running")
+        running.run_id = uuid.uuid4()
+        running.requirement_id = req_id
+
+        pending = _make_draft_run(draft_answer="Pending", status="pending")
+        pending.run_id = uuid.uuid4()
+        pending.requirement_id = req_id
+
+        repo._draft_runs[completed.run_id] = completed
+        repo._draft_runs[failed.run_id] = failed
+        repo._draft_runs[running.run_id] = running
+        repo._draft_runs[pending.run_id] = pending
+
+        # Only completed should be returned
+        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        assert result is not None
+        assert result.draft_answer == "Completed"
+        assert result.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_other_workspace_or_requirement_excluded(self):
+        """Records from another workspace or requirement are excluded."""
+        repo = InMemoryDraftingRepository()
+
+        ws_a = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
+        ws_b = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
+        req_a = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        req_b = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+
+        # Run in workspace A, requirement A
+        run_aa = _make_draft_run(draft_answer="WS A / Req A", status="completed")
+        run_aa.run_id = uuid.uuid4()
+        run_aa.workspace_id = ws_a
+        run_aa.requirement_id = req_a
+        run_aa.created_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+        # Run in workspace B, requirement A (same requirement, different workspace)
+        run_ba = _make_draft_run(draft_answer="WS B / Req A", status="completed")
+        run_ba.run_id = uuid.uuid4()
+        run_ba.workspace_id = ws_b
+        run_ba.requirement_id = req_a
+        run_ba.created_at = datetime(2026, 1, 1, 13, 0, 0, tzinfo=timezone.utc)
+
+        # Run in workspace A, requirement B (same workspace, different requirement)
+        run_ab = _make_draft_run(draft_answer="WS A / Req B", status="completed")
+        run_ab.run_id = uuid.uuid4()
+        run_ab.workspace_id = ws_a
+        run_ab.requirement_id = req_b
+        run_ab.created_at = datetime(2026, 1, 1, 14, 0, 0, tzinfo=timezone.utc)
+
+        repo._draft_runs[run_aa.run_id] = run_aa
+        repo._draft_runs[run_ba.run_id] = run_ba
+        repo._draft_runs[run_ab.run_id] = run_ab
+
+        # Query for workspace A, requirement A - should only get run_aa
+        result = await repo.get_latest_completed_draft_run(ws_a, req_a)
+        assert result is not None
+        assert result.draft_answer == "WS A / Req A"
+
+        # Query for workspace B, requirement A - should only get run_ba
+        result = await repo.get_latest_completed_draft_run(ws_b, req_a)
+        assert result is not None
+        assert result.draft_answer == "WS B / Req A"
+
+        # Query for workspace A, requirement B - should only get run_ab
+        result = await repo.get_latest_completed_draft_run(ws_a, req_b)
+        assert result is not None
+        assert result.draft_answer == "WS A / Req B"
+
+    @pytest.mark.asyncio
+    async def test_get_latest_draft_run_same_ordering(self):
+        """get_latest_draft_run follows the same ordering contract."""
+        repo = InMemoryDraftingRepository()
+        req_id = uuid.uuid4()
+
+        base_time = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+        older = _make_draft_run(draft_answer="Older", status="running")
+        older.run_id = uuid.UUID("11111111-1111-1111-1111-111111111111")
+        older.requirement_id = req_id
+        older.created_at = base_time
+
+        newer = _make_draft_run(draft_answer="Newer", status="running")
+        newer.run_id = uuid.UUID("22222222-2222-2222-2222-222222222222")
+        newer.requirement_id = req_id
+        newer.created_at = base_time + timedelta(hours=1)
+
+        repo._draft_runs[older.run_id] = older
+        repo._draft_runs[newer.run_id] = newer
+
+        # get_latest_draft_run should also use created_at DESC ordering
+        result = await repo.get_latest_draft_run(WS_UUID, req_id)
+        assert result is not None
+        assert result.draft_answer == "Newer"
 
 
 # --- No Mutation Tests ---

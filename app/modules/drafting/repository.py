@@ -467,7 +467,10 @@ class PostgresDraftingRepository(DraftingRepository):
                     DraftGenerationRun.workspace_id == workspace_id,
                     DraftGenerationRun.requirement_id == requirement_id,
                 )
-                .order_by(DraftGenerationRun.created_at.desc())
+                .order_by(
+                    DraftGenerationRun.created_at.desc(),
+                    DraftGenerationRun.id.desc(),
+                )
                 .limit(1)
             )
             result = await session.execute(stmt)
@@ -485,7 +488,10 @@ class PostgresDraftingRepository(DraftingRepository):
                     DraftGenerationRun.requirement_id == requirement_id,
                     DraftGenerationRun.status == "completed",
                 )
-                .order_by(DraftGenerationRun.created_at.desc())
+                .order_by(
+                    DraftGenerationRun.created_at.desc(),
+                    DraftGenerationRun.id.desc(),
+                )
                 .limit(1)
             )
             result = await session.execute(stmt)
@@ -694,22 +700,55 @@ class InMemoryDraftingRepository(DraftingRepository):
     async def get_latest_draft_run(
         self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
     ) -> Optional[DraftGenerationRunRecord]:
-        for run in reversed(list(self._draft_runs.values())):
-            if run.workspace_id == workspace_id and run.requirement_id == requirement_id:
-                return run
-        return None
+        # Filter and sort by created_at DESC, then run_id DESC (tie-breaker)
+        # This matches PostgreSQL ordering contract.
+        matching = [
+            run
+            for run in self._draft_runs.values()
+            if (
+                run.workspace_id == workspace_id
+                and run.requirement_id == requirement_id
+            )
+        ]
+        if not matching:
+            return None
+        # Use timezone-aware minimum datetime for null handling
+        min_dt = datetime.min.replace(tzinfo=timezone.utc)
+        matching.sort(
+            key=lambda r: (
+                r.created_at if r.created_at is not None else min_dt,
+                r.run_id,
+            ),
+            reverse=True,
+        )
+        return matching[0]
 
     async def get_latest_completed_draft_run(
         self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
     ) -> Optional[DraftGenerationRunRecord]:
-        for run in reversed(list(self._draft_runs.values())):
+        # Filter and sort by created_at DESC, then run_id DESC (tie-breaker)
+        # This matches PostgreSQL ordering contract.
+        matching = [
+            run
+            for run in self._draft_runs.values()
             if (
                 run.workspace_id == workspace_id
                 and run.requirement_id == requirement_id
                 and run.status == "completed"
-            ):
-                return run
-        return None
+            )
+        ]
+        if not matching:
+            return None
+        # Use timezone-aware minimum datetime for null handling
+        min_dt = datetime.min.replace(tzinfo=timezone.utc)
+        matching.sort(
+            key=lambda r: (
+                r.created_at if r.created_at is not None else min_dt,
+                r.run_id,
+            ),
+            reverse=True,
+        )
+        return matching[0]
 
     async def list_draft_runs_for_requirement(
         self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
