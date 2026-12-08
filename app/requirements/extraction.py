@@ -1,6 +1,6 @@
 """Requirement extraction from a structured document.
 
-Turns a :class:`~app.modules.requirements.structured_document.StructuredDocument`
+Turns a :class:`~app.requirements.structured_document.StructuredDocument`
 into individually identifiable, validated requirements.
 
 Pipeline:
@@ -12,7 +12,7 @@ Pipeline:
 4. Extract cross-references, assign stable IDs, and de-duplicate repeats.
 
 Extraction and classification are independent: this module consumes the
-:class:`~app.modules.requirements.classification.RuleClassification` /
+:class:`~app.requirements.classification.RuleClassification` /
 ``LLMClassification`` results and never calls a model directly.
 """
 
@@ -23,7 +23,7 @@ from typing import List, Optional
 
 from pydantic import BaseModel, Field
 
-from app.modules.requirements.classification import (
+from app.requirements.classification import (
     LLMClassification,
     RequirementCategory,
     RequirementModality,
@@ -31,7 +31,7 @@ from app.modules.requirements.classification import (
     classify_by_rules,
     classify_with_llm,
 )
-from app.modules.requirements.structured_document import (
+from app.requirements.structured_document import (
     DocumentElement,
     StructuredDocument,
 )

@@ -9,7 +9,7 @@ Orchestrates the pipeline:
         -> persist requirements + run status
 
 The service is persistence-agnostic (takes a
-:class:`~app.modules.requirements.repository.RequirementRepository`) and
+:class:`~app.requirements.repository.RequirementRepository`) and
 provider-optional (LLM classification is best-effort).  No background-job
 infrastructure is used: extraction runs inline within the request and the run
 record captures status/errors for later reporting.
@@ -21,16 +21,16 @@ import logging
 import uuid
 from typing import List, Optional
 
-from app.modules.requirements.extraction import (
+from app.requirements.extraction import (
     ExtractedRequirement,
     extract_requirements,
 )
-from app.modules.requirements.parsing import (
+from app.requirements.parsing import (
     StructuredTextParser,
     reconstruct_pages_from_chunks,
 )
-from app.modules.requirements.repository import RequirementRepository
-from app.modules.requirements.schema import (
+from app.requirements.repository import RequirementRepository
+from app.requirements.schema import (
     ExtractionRunRecord,
     RequirementRecord,
 )

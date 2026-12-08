@@ -4,7 +4,7 @@ from typing import List, Optional
 
 from pydantic import BaseModel, Field
 
-from app.modules.requirements.classification import (
+from app.requirements.classification import (
     RequirementCategory,
     RequirementModality,
 )

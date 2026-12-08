@@ -5,7 +5,7 @@ from fastapi import HTTPException, UploadFile
 from unittest.mock import AsyncMock, MagicMock, patch
 import io
 
-from app.modules.rfp_analyze.controller import analyze_rfp_controller
+from app.modules.rfp.controller import analyze_rfp_controller
 
 def create_mock_request():
     mock_request = MagicMock()

@@ -13,7 +13,7 @@ It preserves the information the downstream requirement extractor needs:
 - reading order
 
 The representation is intentionally decoupled from any specific parser.  A
-parser (see :mod:`app.modules.requirements.parsing`) produces a
+parser (see :mod:`app.requirements.parsing`) produces a
 :class:`StructuredDocument` from per-page text segments.  Nothing here
 re-implements ingestion, chunking, or embedding.
 """

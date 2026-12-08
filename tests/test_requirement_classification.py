@@ -11,7 +11,7 @@ from typing import Type, TypeVar
 
 from pydantic import BaseModel
 
-from app.modules.requirements.classification import (
+from app.requirements.classification import (
     RequirementCategory,
     RequirementModality,
     RuleClassification,
@@ -42,7 +42,7 @@ class _FakeProvider:
 
 def _items(n, modality=RequirementModality.MANDATORY,
            category=RequirementCategory.SECURITY, is_req=True):
-    from app.modules.requirements.classification import LLMClassification, _ClassificationsResponse
+    from app.requirements.classification import LLMClassification, _ClassificationsResponse
 
     return _ClassificationsResponse(
         items=[

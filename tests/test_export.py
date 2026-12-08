@@ -31,8 +31,8 @@ from app.modules.drafting.repository import (
     EvidenceRecordRecord,
     InMemoryDraftingRepository,
 )
-from app.modules.requirements.repository import InMemoryRequirementRepository
-from app.modules.requirements.schema import RequirementRecord
+from app.requirements.repository import InMemoryRequirementRepository
+from app.requirements.schema import RequirementRecord
 
 
 # --- Fixtures ---

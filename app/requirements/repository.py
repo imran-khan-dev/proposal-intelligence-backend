@@ -7,7 +7,7 @@ Two implementations:
 - :class:`InMemoryRequirementRepository` — deterministic, dependency-free
   store used by unit tests.
 
-Both return Pydantic records from :mod:`app.modules.requirements.schema` so
+Both return Pydantic records from :mod:`app.requirements.schema` so
 the service layer is persistence-agnostic.
 """
 
@@ -24,8 +24,8 @@ from app.core.database import get_async_session_factory
 from app.models.document import Document
 from app.models.extraction_run import ExtractionRun
 from app.models.requirement import Requirement
-from app.modules.requirements.extraction import ExtractedRequirement
-from app.modules.requirements.schema import (
+from app.requirements.extraction import ExtractedRequirement
+from app.requirements.schema import (
     ExtractionRunRecord,
     RequirementRecord,
 )

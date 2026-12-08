@@ -2,7 +2,7 @@
 
 Turns per-page text segments (the same segments produced by the ingestion
 pipeline and reconstructable from stored chunks) into a
-:class:`~app.modules.requirements.structured_document.StructuredDocument`.
+:class:`~app.requirements.structured_document.StructuredDocument`.
 
 The parser is deliberately lightweight (no external framework).  It detects:
 
@@ -28,7 +28,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import List, Optional
 
-from app.modules.requirements.structured_document import (
+from app.requirements.structured_document import (
     DocumentElement,
     Section,
     SourceSpan,

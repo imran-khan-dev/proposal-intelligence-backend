@@ -20,14 +20,14 @@ import pytest
 from fastapi import HTTPException
 
 from fixtures import rfp_fixtures as fx
-from app.modules.requirements.controller import (
+from app.requirements.controller import (
     get_rfp_requirement_controller,
     list_rfps_requirements_controller,
     list_requirements_controller,
     extract_requirements_controller,
 )
-from app.modules.requirements.repository import InMemoryRequirementRepository
-from app.modules.requirements.schema import (
+from app.requirements.repository import InMemoryRequirementRepository
+from app.requirements.schema import (
     ExtractionRunRecord,
     RequirementRecord,
 )
@@ -102,14 +102,14 @@ def _patch_validation(raise_404: bool = False, rfp_id: uuid.UUID = RFP_1):
         return rfp_id
 
     return patch(
-        "app.modules.requirements.controller._validate_rfp_access",
+        "app.requirements.controller._validate_rfp_access",
         new=_validate,
     )
 
 
 def _patch_common(repo):
     return patch(
-        "app.modules.requirements.controller.PostgresRequirementRepository",
+        "app.requirements.controller.PostgresRequirementRepository",
         return_value=repo,
     )
 
@@ -274,16 +274,16 @@ class TestExistingEndpointsUnchanged:
             for p in pages
         ]
         with patch(
-            "app.modules.requirements.controller.PostgresRequirementRepository",
+            "app.requirements.controller.PostgresRequirementRepository",
             return_value=repo,
         ), patch(
-            "app.modules.requirements.controller.async_get_document_chunks",
+            "app.requirements.controller.async_get_document_chunks",
             new=AsyncMock(return_value=chunks),
         ), patch(
-            "app.modules.requirements.controller._scoped_store",
+            "app.requirements.controller._scoped_store",
             return_value=MagicMock(),
         ), patch(
-            "app.modules.requirements.controller._get_provider_optional",
+            "app.requirements.controller._get_provider_optional",
             return_value=None,
         ):
             await extract_requirements_controller("doc1")

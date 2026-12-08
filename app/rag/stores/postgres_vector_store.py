@@ -3,9 +3,7 @@
 import uuid
 from typing import Any, List, Optional
 
-from pgvector.sqlalchemy import Vector
 from sqlalchemy import delete, func, select
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 
 from app.core.database import get_async_session_factory, is_database_initialized
 from app.core.workspace import resolve_workspace_id
@@ -48,7 +46,6 @@ def _summarize_chunks(chunks: List[DocumentChunk]) -> List[dict]:
         entry["pages"] = sorted(entry["pages"])
         result.append(entry)
     return result
-
 
 class PostgreSQLVectorStore(VectorStore):
     """PostgreSQL-backed vector store using pgvector for similarity search.
@@ -345,7 +342,9 @@ class PostgreSQLVectorStore(VectorStore):
         self, workspace_id: Optional[str] = None
     ) -> List[dict]:
         """List ingested documents in this workspace."""
+        
         target_workspace = self._workspace_id
+        
         if workspace_id is not None:
             if isinstance(workspace_id, uuid.UUID):
                 target_workspace = workspace_id
@@ -359,10 +358,7 @@ class PostgreSQLVectorStore(VectorStore):
                 .where(
                     Document.workspace_id == target_workspace,
                     Document.lifecycle_status == "active",
-                    Document.source_type == "company_knowledge",
-                    ~Document.id.in_(
-                        select(Rfp.document_id).where(Rfp.document_id.is_not(None))
-                    ),
+                    Document.source_type == "company_knowledge"
                 )
                 .order_by(DocumentChunk.chunk_index)
             )
@@ -375,10 +371,35 @@ class PostgreSQLVectorStore(VectorStore):
         self, doc_id: str, workspace_id: Optional[str] = None
     ) -> Optional[dict]:
         """Get metadata for a single document within this workspace."""
-        documents = await self.async_list_documents(workspace_id=workspace_id)
-        for document in documents:
-            if document["doc_id"] == doc_id:
-                return document
+        target_workspace = self._workspace_id
+        if workspace_id is not None:
+            if isinstance(workspace_id, uuid.UUID):
+                target_workspace = workspace_id
+            else:
+                target_workspace = uuid.UUID(workspace_id)
+
+        async with self._session_factory() as session:
+            stmt = (
+                select(DocumentChunk)
+                .join(Document, DocumentChunk.document_id == Document.id)
+                .where(
+                    Document.workspace_id == target_workspace,
+                    Document.doc_id == doc_id,
+                    Document.lifecycle_status == "active",
+                    Document.source_type == "company_knowledge",
+                    ~Document.id.in_(
+                        select(Rfp.document_id).where(Rfp.document_id.is_not(None))
+                    ),
+                )
+                .order_by(DocumentChunk.chunk_index)
+            )
+            result = await session.execute(stmt)
+            chunks = result.scalars().all()
+
+        summaries = _summarize_chunks(chunks)
+        for summary in summaries:
+            if summary["doc_id"] == doc_id:
+                return summary
         return None
 
     async def async_get_document_chunks(

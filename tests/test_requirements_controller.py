@@ -19,13 +19,13 @@ import pytest
 from fastapi import HTTPException
 
 from fixtures import rfp_fixtures as fx
-from app.modules.requirements.controller import (
+from app.requirements.controller import (
     extract_requirements_controller,
     get_requirement_controller,
     get_status_controller,
     list_requirements_controller,
 )
-from app.modules.requirements.repository import InMemoryRequirementRepository
+from app.requirements.repository import InMemoryRequirementRepository
 
 WS = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
 
@@ -49,19 +49,19 @@ def _patch_common(repo, chunks):
     """Patch controller dependencies with an in-memory repo and fixed chunks."""
     return (
         patch(
-            "app.modules.requirements.controller.PostgresRequirementRepository",
+            "app.requirements.controller.PostgresRequirementRepository",
             return_value=repo,
         ),
         patch(
-            "app.modules.requirements.controller.async_get_document_chunks",
+            "app.requirements.controller.async_get_document_chunks",
             new=AsyncMock(return_value=chunks),
         ),
         patch(
-            "app.modules.requirements.controller._scoped_store",
+            "app.requirements.controller._scoped_store",
             return_value=MagicMock(),
         ),
         patch(
-            "app.modules.requirements.controller._get_provider_optional",
+            "app.requirements.controller._get_provider_optional",
             return_value=None,
         ),
     )
@@ -110,7 +110,7 @@ class TestExtractController:
         repo = InMemoryRequirementRepository()
         p1, p2, p3, p4 = _patch_common(repo, _chunks_from_pages(fx.numbered_fixture()))
         with p1, p2, p3, patch(
-            "app.modules.requirements.controller._get_provider_optional",
+            "app.requirements.controller._get_provider_optional",
             return_value=_BadProvider(),
         ):
             resp = await extract_requirements_controller("doc1")
