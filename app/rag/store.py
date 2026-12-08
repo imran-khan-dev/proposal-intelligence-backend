@@ -27,53 +27,8 @@ class VectorStore(ABC):
     """Abstract base class for vector stores."""
 
     @abstractmethod
-    def add(self, records: List[VectorRecord]) -> None:
-        """Add records to the store.
-
-        Args:
-            records: List of VectorRecord objects to add.
-
-        Raises:
-            ValueError: If any record has invalid embedding dimension
-                or if records have inconsistent dimensions.
-        """
-        ...
-
-    @abstractmethod
     async def async_add(self, records: List[VectorRecord]) -> None:
-        """Asynchronously add records to the store.
-
-        Args:
-            records: List of VectorRecord objects to add.
-
-        Raises:
-            ValueError: If any record has invalid embedding dimension
-                or if records have inconsistent dimensions.
-        """
-        ...
-
-    @abstractmethod
-    def search(
-        self, query_embedding: List[float], k: int = 5,
-        source_type: Optional[str] = None,
-    ) -> List[SearchResult]:
-        """Search for the top-k most similar records.
-
-        Args:
-            query_embedding: The query vector to search for.
-            k: Number of top results to return (default: 5).
-            source_type: Optional document category filter. When set, only
-                records whose metadata ``source_type`` matches are returned.
-                The filter is applied before the top-k cut so a strong match
-                of another category cannot crowd out matching records.
-
-        Returns:
-            List of SearchResult objects sorted by similarity (highest first).
-            Returns empty list if store is empty or k <= 0.
-
-        Raises:
-            ValueError: If query_embedding has invalid dimension.
-        """
+        """Asynchronously add records to the store."""
         ...
 
     @abstractmethod
@@ -81,64 +36,17 @@ class VectorStore(ABC):
         self, query_embedding: List[float], k: int = 5,
         source_type: Optional[str] = None,
     ) -> List[SearchResult]:
-        """Asynchronously search for the top-k most similar records.
-
-        Args:
-            query_embedding: The query vector to search for.
-            k: Number of top results to return (default: 5).
-            source_type: Optional document category filter (see
-                :meth:`search`).
-
-        Returns:
-            List of SearchResult objects sorted by similarity (highest first).
-            Returns empty list if store is empty or k <= 0.
-
-        Raises:
-            ValueError: If query_embedding has invalid dimension.
-        """
-        ...
-
-    @abstractmethod
-    def delete_by_metadata(self, metadata_filter: dict[str, Any]) -> int:
-        """Delete records matching a metadata filter.
-
-        Args:
-            metadata_filter: Dictionary of key/value pairs. A record matches
-                if its metadata contains all specified key/value pairs.
-                An empty filter is a no-op and returns 0.
-
-        Returns:
-            Number of records deleted.
-        """
+        """Asynchronously search for the top-k most similar records."""
         ...
 
     @abstractmethod
     async def async_delete_by_metadata(self, metadata_filter: dict[str, Any]) -> int:
-        """Asynchronously delete records matching a metadata filter.
-
-        Args:
-            metadata_filter: Dictionary of key/value pairs. A record matches
-                if its metadata contains all specified key/value pairs.
-                An empty filter is a no-op and returns 0.
-
-        Returns:
-            Number of records deleted.
-        """
-        ...
-
-    @abstractmethod
-    def clear(self) -> None:
-        """Remove all records from the store."""
+        """Asynchronously delete records matching a metadata filter."""
         ...
 
     @abstractmethod
     async def async_clear(self) -> None:
         """Asynchronously remove all records from the store."""
-        ...
-
-    @abstractmethod
-    def count(self) -> int:
-        """Return the number of records in the store."""
         ...
 
     @abstractmethod

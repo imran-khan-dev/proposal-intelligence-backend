@@ -19,10 +19,10 @@ from app.modules.documents.schema import (
 )
 from app.modules.documents.service import (
     SUPPORTED_EXTENSIONS,
-    async_get_document,
-    async_get_document_chunks,
-    async_ingest_document_from_text,
-    async_list_documents,
+    get_document,
+    get_document_chunks,
+    ingest_document_from_text,
+    list_documents,
     async_permanently_delete_document,
     async_restore_document,
     async_trash_document,
@@ -157,7 +157,7 @@ async def ingest_document_controller(
 
     # --- Ingest (async) ---
     try:
-        chunk_count = await async_ingest_document_from_text(
+        chunk_count = await ingest_document_from_text(
             text=text,
             doc_id=doc_id,
             store=store,
@@ -204,7 +204,7 @@ async def list_documents_controller(
     store = get_vector_store()
 
     try:
-        documents = await async_list_documents(store, workspace_id=ws_str)
+        documents = await list_documents(store, workspace_id=ws_str)
     except NotImplementedError as exc:
         logger.warning("Store does not support document listing: %s", exc)
         raise HTTPException(
@@ -229,7 +229,7 @@ async def get_document_controller(
     ws_str = workspace_id_str(ws_uuid)
     store = get_vector_store()
     try:
-        document = await async_get_document(
+        document = await get_document(
             store, doc_id, workspace_id=ws_str
         )
     except NotImplementedError as exc:
@@ -261,7 +261,7 @@ async def get_document_chunks_controller(
     ws_str = workspace_id_str(ws_uuid)
     store = get_vector_store()
     try:
-        chunks = await async_get_document_chunks(
+        chunks = await get_document_chunks(
             store, doc_id, workspace_id=ws_str
         )
     except NotImplementedError as exc:
