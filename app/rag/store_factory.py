@@ -2,7 +2,7 @@
 
 import os
 
-from app.rag.store import InMemoryVectorStore, PersistentVectorStore, VectorStore
+from app.rag.store import VectorStore
 from app.core.singletons import (
     get_vector_store as _get_vector_store_singleton,
     _create_vector_store,

@@ -118,9 +118,8 @@ def main(argv: list[str] = None) -> int:
         print(f"File size: {args.file.stat().st_size} bytes")
         print(f"Chunk size: {args.chunk_size}, Overlap: {args.overlap}")
 
-    # Initialize database if using PostgreSQL vector store
-    store_type = os.environ.get("VECTOR_STORE_TYPE", "memory").lower()
-    if store_type == "postgresql" and not is_database_initialized():
+    # Initialize database for PostgreSQL vector store
+    if not is_database_initialized():
         initialize_database()
 
     # Initialize embedding provider and vector store via factories

@@ -20,7 +20,6 @@ from app.ai.google import GoogleProvider
 from app.ai.groq import GroqProvider
 from app.ai.embeddings_local import LocalEmbeddingProvider
 from app.ai.embeddings_api import ApiEmbeddingProvider
-from app.rag.store import InMemoryVectorStore, PersistentVectorStore
 
 
 _ai_provider: Optional[AIProvider] = None
@@ -214,36 +213,9 @@ def _create_embedding_provider() -> EmbeddingProvider:
 
 
 def _create_vector_store() -> VectorStore:
-    """Create a new vector store instance based on environment configuration."""
-    store_type = (
-        os.environ.get("VECTOR_STORE_TYPE", "memory")
-        .strip()
-        .strip('"')
-        .strip("'")
-        .lower()
-    )
-
-    if store_type == "memory":
-        return InMemoryVectorStore()
-
-    if store_type == "persistent":
-        path = os.environ.get("VECTOR_STORE_PATH")
-        if not path:
-            # Default to a local data directory
-            path = os.path.join(os.getcwd(), "data", "vector_store.jsonl")
-        # Ensure parent directory exists
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        return PersistentVectorStore(path)
-
-    if store_type == "postgresql":
-        # Lazy import to avoid circular dependency
-        from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
-        return PostgreSQLVectorStore()
-
-    raise RuntimeError(
-        f"Invalid VECTOR_STORE_TYPE: '{store_type}'. "
-        "Must be 'memory', 'persistent', or 'postgresql'."
-    )
+    """Create the PostgreSQL vector store instance."""
+    from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
+    return PostgreSQLVectorStore()
 
 
 def initialize_singletons() -> None:
