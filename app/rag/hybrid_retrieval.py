@@ -4,7 +4,7 @@ This module adapts the Retrieval Stack's BM25, Hybrid Search (RRF), and Rerankin
 components to work with the PostgreSQL vector store, preserving workspace isolation
 and source-type filtering at the database level.
 """
-
+ 
 from __future__ import annotations
 
 import logging

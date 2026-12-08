@@ -85,65 +85,7 @@ def _extract_pdf_pages_from_bytes(content: bytes, filename: str) -> List[dict]:
             os.unlink(temp_path)
 
 
-def ingest_document_from_text(
-    text: str,
-    doc_id: str,
-    store: VectorStore,
-    embedder: EmbeddingProvider,
-    chunk_size: int = 800,
-    overlap: int = 100,
-    metadata: Optional[dict] = None,
-    pages: Optional[List[dict]] = None,
-    source_filename: Optional[str] = None,
-    workspace_id: Optional[str] = None,
-    source_type: str = "rfp",
-) -> int:
-    """Validate and ingest document text into a vector store (sync version).
-
-    Delegates to :func:`app.rag.ingest.ingest_document` without duplicating
-    any chunking or embedding logic. When ``pages`` are provided (e.g. from a
-    PDF), chunks are produced per-page with absolute character offsets and
-    page numbers so every stored chunk carries a traceable source reference.
-
-    Args:
-        text: Document text to ingest.
-        doc_id: Unique identifier for the document.
-        store: Vector store to write to.
-        embedder: Embedding provider to generate vectors.
-        chunk_size: Maximum chunk size in characters (default: 800).
-        overlap: Overlap between chunks in characters (default: 100).
-        metadata: Optional metadata to include with each chunk.
-        pages: Optional list of page segment dicts (see
-            :func:`app.rag.ingest.chunk_pages`).
-        source_filename: Original filename of the source document.
-        workspace_id: Workspace identifier for isolation, stored in chunk
-            metadata.
-        source_type: Document category (e.g. ``"rfp"`` or
-            ``"company_knowledge"``). Defaults to ``"rfp"``.
-
-    Returns:
-        Number of chunks ingested.
-
-    Raises:
-        ValueError: If the text is empty or embedding dimensions mismatch.
-        RuntimeError: If embedding fails.
-    """
-    return ingest_document(
-        text=text,
-        doc_id=doc_id,
-        store=store,
-        embedder=embedder,
-        chunk_size=chunk_size,
-        overlap=overlap,
-        metadata=metadata,
-        pages=pages,
-        source_filename=source_filename,
-        workspace_id=workspace_id,
-        source_type=source_type,
-    )
-
-
-async def async_ingest_document_from_text(
+async def ingest_document_from_text(
     text: str,
     doc_id: str,
     store: VectorStore,
@@ -203,116 +145,25 @@ async def async_ingest_document_from_text(
 # Document query operations (list / get / get-chunks)
 # ---------------------------------------------------------------------------
 
-def list_documents(
+async def list_documents(
     store: VectorStore, workspace_id: Optional[str] = None
 ) -> List[dict]:
-    """List ingested documents, optionally scoped to a workspace.
-
-    Args:
-        store: Vector store to query.
-        workspace_id: If set, only documents in this workspace are returned.
-
-    Returns:
-        A list of document summary dicts:
-        ``doc_id``, ``source_filename``, ``title``, ``chunk_count``,
-        ``workspace_id``.
-    """
-    if hasattr(store, "list_documents"):
-        return store.list_documents(workspace_id=workspace_id)  # type: ignore[attr-defined]
-    if hasattr(store, "async_list_documents"):
-        import asyncio
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(
-                store.async_list_documents(workspace_id=workspace_id)  # type: ignore[attr-defined]
-            )
-        raise RuntimeError("Use async_list_documents() from an async context.")
-    raise NotImplementedError(
-        f"Store {type(store).__name__} does not support list_documents()."
-    )
+    """List ingested documents, optionally scoped to a workspace."""
+    return await store.async_list_documents(workspace_id=workspace_id)
 
 
-async def async_list_documents(
-    store: VectorStore, workspace_id: Optional[str] = None
-) -> List[dict]:
-    """Async variant of :func:`list_documents`."""
-    if hasattr(store, "async_list_documents"):
-        return await store.async_list_documents(workspace_id=workspace_id)  # type: ignore[attr-defined]
-    if hasattr(store, "list_documents"):
-        return store.list_documents(workspace_id=workspace_id)  # type: ignore[attr-defined]
-    raise NotImplementedError(
-        f"Store {type(store).__name__} does not support async_list_documents()."
-    )
-
-
-def get_document(
+async def get_document(
     store: VectorStore, doc_id: str, workspace_id: Optional[str] = None
 ) -> Optional[dict]:
     """Get metadata for a single document, optionally scoped to a workspace."""
-    if hasattr(store, "get_document"):
-        return store.get_document(doc_id, workspace_id=workspace_id)  # type: ignore[attr-defined]
-    if hasattr(store, "async_get_document"):
-        import asyncio
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(
-                store.async_get_document(doc_id, workspace_id=workspace_id)  # type: ignore[attr-defined]
-            )
-        raise RuntimeError("Use async_get_document() from an async context.")
-    raise NotImplementedError(
-        f"Store {type(store).__name__} does not support get_document()."
-    )
+    return await store.async_get_document(doc_id, workspace_id=workspace_id)
 
 
-async def async_get_document(
-    store: VectorStore, doc_id: str, workspace_id: Optional[str] = None
-) -> Optional[dict]:
-    """Async variant of :func:`get_document`."""
-    if hasattr(store, "async_get_document"):
-        return await store.async_get_document(doc_id, workspace_id=workspace_id)  # type: ignore[attr-defined]
-    if hasattr(store, "get_document"):
-        return store.get_document(doc_id, workspace_id=workspace_id)  # type: ignore[attr-defined]
-    raise NotImplementedError(
-        f"Store {type(store).__name__} does not support async_get_document()."
-    )
-
-
-def get_document_chunks(
+async def get_document_chunks(
     store: VectorStore, doc_id: str, workspace_id: Optional[str] = None
 ) -> List[dict]:
     """Get all chunks for a document with their source references."""
-    if hasattr(store, "get_document_chunks"):
-        return store.get_document_chunks(doc_id, workspace_id=workspace_id)  # type: ignore[attr-defined]
-    if hasattr(store, "async_get_document_chunks"):
-        import asyncio
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(
-                store.async_get_document_chunks(doc_id, workspace_id=workspace_id)  # type: ignore[attr-defined]
-            )
-        raise RuntimeError("Use async_get_document_chunks() from an async context.")
-    raise NotImplementedError(
-        f"Store {type(store).__name__} does not support get_document_chunks()."
-    )
-
-
-async def async_get_document_chunks(
-    store: VectorStore, doc_id: str, workspace_id: Optional[str] = None
-) -> List[dict]:
-    """Async variant of :func:`get_document_chunks`."""
-    if hasattr(store, "async_get_document_chunks"):
-        return await store.async_get_document_chunks(doc_id, workspace_id=workspace_id)  # type: ignore[attr-defined]
-    if hasattr(store, "get_document_chunks"):
-        return store.get_document_chunks(doc_id, workspace_id=workspace_id)  # type: ignore[attr-defined]
-    raise NotImplementedError(
-        f"Store {type(store).__name__} does not support async_get_document_chunks()."
-    )
+    return await store.async_get_document_chunks(doc_id, workspace_id=workspace_id)
 
 
 # ---------------------------------------------------------------------------

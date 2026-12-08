@@ -1,6 +1,5 @@
 """PostgreSQL + pgvector vector store implementation."""
 
-import asyncio
 import uuid
 from typing import Any, List, Optional
 
@@ -17,27 +16,6 @@ from app.rag.store import SearchResult, VectorRecord, VectorStore
 
 
 EXPECTED_DIMENSION = 384
-
-
-def _run_async(coro):
-    """Run an async coroutine in a synchronous context.
-
-    This is a fallback for CLI/scripts where there's no running event loop.
-    In FastAPI (async context), callers should use the async methods directly.
-    """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        # No running loop, safe to use asyncio.run()
-        return asyncio.run(coro)
-
-    # There's a running loop - we're in an async context but called from sync code.
-    # This should not happen in normal FastAPI operation if callers use async methods.
-    # Raise an error to catch misuse early.
-    raise RuntimeError(
-        "PostgreSQLVectorStore sync methods called from an async context. "
-        "Use the async_* methods (e.g., async_add, async_search) instead."
-    )
 
 
 def _summarize_chunks(chunks: List[DocumentChunk]) -> List[dict]:
@@ -455,51 +433,6 @@ class PostgreSQLVectorStore(VectorStore):
             }
             for chunk in chunks
         ]
-
-    # --- Sync methods (fallback for CLI/non-async contexts) ---
-
-    def add(self, records: List[VectorRecord]) -> None:
-        """Add records to the store (sync fallback)."""
-        _run_async(self.async_add(records))
-
-    def search(
-        self, query_embedding: List[float], k: int = 5,
-        source_type: Optional[str] = None,
-    ) -> List[SearchResult]:
-        """Search for the top-k most similar records (sync fallback)."""
-        return _run_async(
-            self.async_search(query_embedding, k, source_type=source_type)
-        )
-
-    def delete_by_metadata(self, metadata_filter: dict[str, Any]) -> int:
-        """Delete records matching a metadata filter (sync fallback)."""
-        return _run_async(self.async_delete_by_metadata(metadata_filter))
-
-    def clear(self) -> None:
-        """Remove all records for the current workspace (sync fallback)."""
-        _run_async(self.async_clear())
-
-    def count(self) -> int:
-        """Return the number of records for the current workspace (sync fallback)."""
-        return _run_async(self.async_count())
-
-    def list_documents(self, workspace_id: Optional[str] = None) -> List[dict]:
-        """List ingested documents in this workspace (sync fallback)."""
-        return _run_async(self.async_list_documents(workspace_id=workspace_id))
-
-    def get_document(
-        self, doc_id: str, workspace_id: Optional[str] = None
-    ) -> Optional[dict]:
-        """Get metadata for a single document (sync fallback)."""
-        return _run_async(self.async_get_document(doc_id, workspace_id=workspace_id))
-
-    def get_document_chunks(
-        self, doc_id: str, workspace_id: Optional[str] = None
-    ) -> List[dict]:
-        """Get all chunks for a document with source references (sync fallback)."""
-        return _run_async(
-            self.async_get_document_chunks(doc_id, workspace_id=workspace_id)
-        )
 
     @property
     def dimension(self) -> Optional[int]:
