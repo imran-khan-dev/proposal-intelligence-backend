@@ -14,12 +14,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fixtures import rfp_fixtures as fx
-from app.modules.requirements.classification import (
+from app.requirements.classification import (
     RequirementCategory,
     RequirementModality,
 )
-from app.modules.requirements.extraction import extract_requirements
-from app.modules.requirements.parsing import StructuredTextParser
+from app.requirements.extraction import extract_requirements
+from app.requirements.parsing import StructuredTextParser
 
 
 def _extract(pages, provider=None, doc_id="doc1"):
@@ -114,7 +114,7 @@ class TestMultiplePagesAndSourceIntegrity:
 
 class TestLLMIntegration:
     def test_llm_used_for_uncertain_candidate(self):
-        from app.modules.requirements.classification import (
+        from app.requirements.classification import (
             LLMClassification,
             _ClassificationsResponse,
         )

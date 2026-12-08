@@ -41,8 +41,8 @@ from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGen
 from app.modules.drafting.service import DraftingResult, draft_for_requirement
 from app.modules.drafting.controller import start_drafting_controller
 from app.modules.drafting.schema import StartDraftingRequest
-from app.modules.requirements.repository import InMemoryRequirementRepository
-from app.modules.requirements.schema import RequirementRecord
+from app.requirements.repository import InMemoryRequirementRepository
+from app.requirements.schema import RequirementRecord
 from app.rag.store import InMemoryVectorStore, SearchResult, VectorRecord
 
 
@@ -3300,8 +3300,8 @@ class TestStructuredAnswerControllerContract:
         """list_drafts_controller returns all six structured fields from persisted records."""
         from app.modules.drafting.controller import list_drafts_controller
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
-        from app.modules.requirements.schema import RequirementRecord
+        from app.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.schema import RequirementRecord
 
         ws = WS_UUID_CTRL
         doc_id = DOC_ID
@@ -3372,8 +3372,8 @@ class TestStructuredAnswerControllerContract:
         """get_draft_controller returns all six structured fields from persisted record."""
         from app.modules.drafting.controller import get_draft_controller
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
-        from app.modules.requirements.schema import RequirementRecord
+        from app.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.schema import RequirementRecord
 
         ws = WS_UUID_CTRL
         doc_id = DOC_ID
@@ -3437,8 +3437,8 @@ class TestStructuredAnswerControllerContract:
         """list_drafts_controller maps NULL integrity to LEGACY_UNVERIFIED."""
         from app.modules.drafting.controller import list_drafts_controller
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
-        from app.modules.requirements.schema import RequirementRecord
+        from app.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.schema import RequirementRecord
         from app.modules.drafting.schema import LEGACY_UNVERIFIED
 
         ws = WS_UUID_CTRL
@@ -3500,8 +3500,8 @@ class TestStructuredAnswerControllerContract:
         """get_draft_controller maps NULL integrity to LEGACY_UNVERIFIED."""
         from app.modules.drafting.controller import get_draft_controller
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
-        from app.modules.requirements.schema import RequirementRecord
+        from app.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.schema import RequirementRecord
         from app.modules.drafting.schema import LEGACY_UNVERIFIED
 
         ws = WS_UUID_CTRL
@@ -3558,8 +3558,8 @@ class TestStructuredAnswerControllerContract:
         from app.modules.drafting.controller import edit_answer_controller
         from app.modules.drafting.schema import EditAnswerRequest, LEGACY_UNVERIFIED
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
-        from app.modules.requirements.schema import RequirementRecord
+        from app.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.schema import RequirementRecord
 
         ws = WS_UUID_CTRL
         doc_id = DOC_ID
@@ -3638,8 +3638,8 @@ class TestStructuredAnswerControllerContract:
         from app.modules.drafting.controller import edit_answer_controller
         from app.modules.drafting.schema import EditAnswerRequest, LEGACY_UNVERIFIED
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
-        from app.modules.requirements.schema import RequirementRecord
+        from app.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.schema import RequirementRecord
 
         ws = WS_UUID_CTRL
         doc_id = DOC_ID
@@ -3701,7 +3701,7 @@ class TestManualEditIndicator:
         """Unedited answer → answer_is_edited is False in detail response."""
         from app.modules.drafting.controller import get_draft_controller
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.repository import InMemoryRequirementRepository
 
         ws = WS_UUID_CTRL
         doc_id = DOC_ID
@@ -3758,7 +3758,7 @@ class TestManualEditIndicator:
         from app.modules.drafting.controller import get_draft_controller, edit_answer_controller
         from app.modules.drafting.schema import EditAnswerRequest
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.repository import InMemoryRequirementRepository
 
         ws = WS_UUID_CTRL
         doc_id = DOC_ID
@@ -3825,7 +3825,7 @@ class TestManualEditIndicator:
         from app.modules.drafting.controller import edit_answer_controller
         from app.modules.drafting.schema import EditAnswerRequest
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.repository import InMemoryRequirementRepository
 
         ws = WS_UUID_CTRL
         doc_id = DOC_ID
@@ -3896,7 +3896,7 @@ class TestManualEditIndicator:
         from app.modules.drafting.controller import get_draft_controller, edit_answer_controller
         from app.modules.drafting.schema import EditAnswerRequest, LEGACY_UNVERIFIED
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.repository import InMemoryRequirementRepository
 
         ws = WS_UUID_CTRL
         doc_id = DOC_ID
@@ -3962,7 +3962,7 @@ class TestManualEditIndicator:
         """List response correctly distinguishes edited and unedited answers."""
         from app.modules.drafting.controller import list_drafts_controller
         from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGenerationRunRecord
-        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.repository import InMemoryRequirementRepository
 
         ws = WS_UUID_CTRL
         doc_id = DOC_ID
@@ -4056,7 +4056,7 @@ class TestManualEditIndicator:
         """No-draft response → answer_is_edited is False."""
         from app.modules.drafting.controller import get_draft_controller
         from app.modules.drafting.repository import InMemoryDraftingRepository
-        from app.modules.requirements.repository import InMemoryRequirementRepository
+        from app.requirements.repository import InMemoryRequirementRepository
 
         ws = WS_UUID_CTRL
         doc_id = DOC_ID

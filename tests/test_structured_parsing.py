@@ -13,11 +13,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fixtures import rfp_fixtures as fx
-from app.modules.requirements.parsing import (
+from app.requirements.parsing import (
     StructuredTextParser,
     reconstruct_pages_from_chunks,
 )
-from app.modules.requirements.structured_document import StructuredDocument
+from app.requirements.structured_document import StructuredDocument
 
 
 def _parse(pages, doc_id="doc1", filename="rfp.pdf"):

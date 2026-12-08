@@ -16,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pytest
 
 from fixtures import rfp_fixtures as fx
-from app.modules.requirements.repository import InMemoryRequirementRepository
-from app.modules.requirements.service import (
+from app.requirements.repository import InMemoryRequirementRepository
+from app.requirements.service import (
     extract_from_chunks,
     extract_from_pages,
     get_requirement,

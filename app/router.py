@@ -2,8 +2,8 @@
 from fastapi import APIRouter
 
 from app.modules.documents.route import router as DocumentsRoutes
-from app.modules.requirements.route import router as RequirementsRoutes
-from app.modules.rfp_analyze.route import router as RfpAnalyzeRoutes
+from app.requirements.route import router as RequirementsRoutes
+from app.modules.rfp.route import router as RfpAnalyzeRoutes
 from app.modules.drafting.route import router as DraftingRoutes
 
 

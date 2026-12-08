@@ -3,13 +3,13 @@
 from fastapi import APIRouter
 from typing import Optional
 
-from app.modules.requirements.controller import (
+from app.requirements.controller import (
     extract_requirements_controller,
     get_requirement_controller,
     get_status_controller,
     list_requirements_controller,
 )
-from app.modules.requirements.schema import (
+from app.requirements.schema import (
     ExtractRequest,
     ExtractResponse,
     ExtractionStatusResponse,

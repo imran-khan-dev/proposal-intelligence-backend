@@ -42,8 +42,8 @@ from app.modules.drafting.repository import InMemoryDraftingRepository, DraftGen
 from app.modules.drafting.service import DraftingResult, draft_for_requirement
 from app.modules.drafting.controller import start_drafting_controller
 from app.modules.drafting.schema import StartDraftingRequest
-from app.modules.requirements.repository import InMemoryRequirementRepository
-from app.modules.requirements.schema import RequirementRecord
+from app.requirements.repository import InMemoryRequirementRepository
+from app.requirements.schema import RequirementRecord
 from app.rag.store import InMemoryVectorStore, SearchResult, VectorRecord
 
 

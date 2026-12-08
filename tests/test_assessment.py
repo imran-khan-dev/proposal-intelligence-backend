@@ -40,7 +40,7 @@ from app.modules.drafting.semantic_verification import (
     SemanticVerificationExecutionStatus,
     SemanticVerificationModel,
 )
-from app.modules.requirements.schema import RequirementRecord
+from app.requirements.schema import RequirementRecord
 from app.rag.store import InMemoryVectorStore, VectorRecord
 
 WS_A = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")

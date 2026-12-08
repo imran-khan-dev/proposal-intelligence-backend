@@ -67,8 +67,8 @@ from app.modules.documents.service import (
     async_restore_document,
     async_trash_document,
 )
-from app.modules.requirements.repository import PostgresRequirementRepository
-from app.modules.rfp_analyze.controller import (
+from app.requirements.repository import PostgresRequirementRepository
+from app.modules.rfp.controller import (
     analyze_rfp_by_id_controller,
     get_rfp_controller,
     list_rfps_controller,
@@ -77,14 +77,14 @@ from app.modules.rfp_analyze.controller import (
     trash_rfp_controller,
     upload_rfp_controller,
 )
-from app.modules.requirements.controller import list_rfps_requirements_controller
-from app.modules.rfp_analyze.schema import (
+from app.requirements.controller import list_rfps_requirements_controller
+from app.modules.rfp.schema import (
     RFPAnalysis,
     RfpPermanentDeleteResponse,
     RfpRestoreResponse,
     RfpTrashResponse,
 )
-from app.modules.rfp_analyze.service import (
+from app.modules.rfp.service import (
     async_analyze_rfp_by_id,
     async_get_rfp,
     async_list_rfps,
@@ -2604,7 +2604,7 @@ class TestRfpTrashRestoreApi:
         assert listed.rfps[0].status == "uploaded"
 
         # Upload controller still works (schema import works).
-        from app.modules.rfp_analyze.schema import RfpUploadResponse
+        from app.modules.rfp.schema import RfpUploadResponse
         assert RfpUploadResponse is not None
 
 
@@ -4903,7 +4903,7 @@ class TestRfpAnalyzeApiPath:
 
     def test_both_routes_delegate_to_same_controller(self):
         """Test that both route variants invoke the same handler."""
-        from app.modules.rfp_analyze.route import router
+        from app.modules.rfp.route import router
 
         # Find the analyze route in the RFP router
         analyze_routes = [
@@ -5536,7 +5536,7 @@ class TestRfpReanalysisAndConcurrency:
         # The legacy endpoint (analyze_rfp_controller) does not touch
         # ExtractionRun or processing_status; it only returns RFPAnalysis.
         # Verify it can be imported and its signature is unchanged.
-        from app.modules.rfp_analyze.controller import analyze_rfp_controller
+        from app.modules.rfp.controller import analyze_rfp_controller
         assert analyze_rfp_controller is not None
 
 
@@ -8167,7 +8167,7 @@ class TestPostgresRepositoryOrdering:
     @pytest.mark.asyncio
     async def test_get_requirement_id_for_rfp_latest_successful_extraction(self, db_engine, clean_tables):
         """get_requirement_id_for_rfp returns requirement from latest successful extraction run."""
-        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.requirements.repository import PostgresRequirementRepository
 
         factory = get_async_session_factory()
         async with factory() as session:
@@ -8228,7 +8228,7 @@ class TestPostgresExportDataRetrieval:
     async def export_setup(self, db_engine, clean_tables):
         """Create a complete export scenario with RFP, requirements, and drafts."""
         from app.modules.drafting.export import build_export_document
-        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.requirements.repository import PostgresRequirementRepository
 
         factory = get_async_session_factory()
         async with factory() as session:
@@ -8380,7 +8380,7 @@ class TestPostgresExportDataRetrieval:
     async def test_build_export_document_selects_correct_answers(self, db_engine, clean_tables, export_setup):
         """Export selects edited answers when present, generated when not, empty string when edited to empty."""
         from app.modules.drafting.export import build_export_document
-        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.requirements.repository import PostgresRequirementRepository
         from app.modules.drafting.repository import PostgresDraftingRepository
 
         req_repo = PostgresRequirementRepository()
@@ -8421,7 +8421,7 @@ class TestPostgresExportDataRetrieval:
     async def test_export_citations_resolved_from_evidence(self, db_engine, clean_tables, export_setup):
         """Citations include source details from evidence records."""
         from app.modules.drafting.export import build_export_document
-        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.requirements.repository import PostgresRequirementRepository
         from app.modules.drafting.repository import PostgresDraftingRepository
 
         req_repo = PostgresRequirementRepository()
@@ -8441,7 +8441,7 @@ class TestPostgresExportDataRetrieval:
     async def test_export_workspace_isolation(self, db_engine, clean_tables, export_setup):
         """Another workspace's records cannot leak into export."""
         from app.modules.drafting.export import build_export_document
-        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.requirements.repository import PostgresRequirementRepository
         from app.modules.drafting.repository import PostgresDraftingRepository
 
         factory = get_async_session_factory()
@@ -8495,7 +8495,7 @@ class TestPostgresExportDataRetrieval:
     async def test_export_excludes_trashed_rfp(self, db_engine, clean_tables):
         """Trashed RFP has no requirements in repository."""
         from app.modules.drafting.export import build_export_document
-        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.requirements.repository import PostgresRequirementRepository
         from app.modules.drafting.repository import PostgresDraftingRepository
 
         factory = get_async_session_factory()
@@ -8521,7 +8521,7 @@ class TestPostgresExportDataRetrieval:
     async def test_export_excludes_permanently_deleted_rfp(self, db_engine, clean_tables):
         """Permanently deleted RFP has no requirements in repository."""
         from app.modules.drafting.export import build_export_document
-        from app.modules.requirements.repository import PostgresRequirementRepository
+        from app.requirements.repository import PostgresRequirementRepository
         from app.modules.drafting.repository import PostgresDraftingRepository
 
         factory = get_async_session_factory()

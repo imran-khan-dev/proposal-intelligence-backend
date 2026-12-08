@@ -12,9 +12,9 @@ from sqlalchemy.orm import selectinload
 
 from app.core.workspace import resolve_workspace_id, workspace_id_str
 from app.core.database import get_async_session_factory
-from app.modules.documents.service import async_get_document_chunks
-from app.modules.requirements.repository import PostgresRequirementRepository
-from app.modules.requirements.schema import (
+from app.modules.documents.service import get_document_chunks as async_get_document_chunks
+from app.requirements.repository import PostgresRequirementRepository
+from app.requirements.schema import (
     ExtractResponse,
     ExtractionStatusResponse,
     RequirementDetailResponse,
@@ -22,7 +22,7 @@ from app.modules.requirements.schema import (
     RfpRequirementsListResponse,
     SourceReference,
 )
-from app.modules.requirements.service import (
+from app.requirements.service import (
     extract_from_chunks,
     get_requirement,
     get_requirement_for_rfp,

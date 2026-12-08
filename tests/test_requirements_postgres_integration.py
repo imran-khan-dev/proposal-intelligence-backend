@@ -30,9 +30,9 @@ from app.models.document import Document
 from app.models.extraction_run import ExtractionRun
 from app.models.requirement import Requirement
 from app.models.rfp import Rfp
-from app.modules.requirements.controller import extract_requirements_controller
-from app.modules.requirements.repository import PostgresRequirementRepository
-from app.modules.requirements.service import extract_from_pages
+from app.requirements.controller import extract_requirements_controller
+from app.requirements.repository import PostgresRequirementRepository
+from app.requirements.service import extract_from_pages
 
 pytestmark = pytest.mark.integration
 
@@ -400,10 +400,10 @@ class TestRfpAssociation:
 
         # Second extraction that fails (mock a failure)
         from unittest.mock import patch
-        from app.modules.requirements.extraction import extract_requirements
+        from app.requirements.extraction import extract_requirements
 
         with patch(
-            "app.modules.requirements.service.extract_requirements",
+            "app.requirements.service.extract_requirements",
             side_effect=RuntimeError("AI provider failed"),
         ):
             with pytest.raises(RuntimeError):
