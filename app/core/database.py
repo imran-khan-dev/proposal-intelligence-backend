@@ -49,21 +49,22 @@ class DatabaseConfig:
         """Use NullPool for testing environments."""
         return os.environ.get("DATABASE_USE_NULL_POOL", "false").lower() == "true"
 
-
+# Internal use variable
 _database_config = DatabaseConfig()
 _async_engine: Optional[AsyncEngine] = None
 _async_session_factory: Optional[async_sessionmaker[AsyncSession]] = None
 
 
+# step 1
 def get_database_config() -> DatabaseConfig:
     """Get the database configuration singleton."""
     return _database_config
 
-
+# step 2
 def create_async_engine_instance() -> AsyncEngine:
     """Create a new async engine instance."""
     config = get_database_config()
-    pool_class = NullPool if config.use_null_pool else None
+    pool_class = NullPool if config.use_null_pool else None 
 
     kwargs = {
         "url": config.url,
@@ -79,7 +80,7 @@ def create_async_engine_instance() -> AsyncEngine:
 
     return create_async_engine(**kwargs)
 
-
+# step 3
 def initialize_database() -> None:
     """Initialize the async engine and session factory."""
     global _async_engine, _async_session_factory
@@ -106,6 +107,7 @@ async def shutdown_database() -> None:
         _async_session_factory = None
 
 
+# step 4
 def get_async_session_factory() -> async_sessionmaker[AsyncSession]:
     """Get the async session factory."""
     if _async_session_factory is None:
@@ -114,7 +116,7 @@ def get_async_session_factory() -> async_sessionmaker[AsyncSession]:
         )
     return _async_session_factory
 
-
+# step 5: get db
 @asynccontextmanager
 async def get_async_session() -> AsyncGenerator[AsyncSession, None]:
     """Get an async database session."""
