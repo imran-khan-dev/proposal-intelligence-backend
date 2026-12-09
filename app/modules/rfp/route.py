@@ -3,7 +3,7 @@ from typing import Optional
 from fastapi import APIRouter, File, UploadFile
 
 from app.core.workspace import resolve_workspace_id
-from app.requirements.controller import (
+from app.modules.rfp.controller import (
     get_rfp_requirement_controller,
     list_rfps_requirements_controller,
 )
@@ -19,7 +19,6 @@ from app.modules.rfp.controller import (
     permanently_delete_rfp_controller,
     restore_rfp_controller,
     trash_rfp_controller,
-    upload_rfp_controller,
 )
 from app.modules.rfp.schema import (
     RFPAnalysis,
@@ -28,25 +27,9 @@ from app.modules.rfp.schema import (
     RfpResponse,
     RfpRestoreResponse,
     RfpTrashResponse,
-    RfpUploadResponse,
 )
 
 router = APIRouter(tags=["rfp"])
-
-# no
-@router.post("/", response_model=RfpUploadResponse)
-async def upload_rfp_route(
-    file: UploadFile = File(...),
-    workspace_id: Optional[str] = None,
-) -> RfpUploadResponse:
-    """Upload an RFP, creating a backing Document + Rfp row and ingesting chunks.
-
-    The workspace is resolved server-side; clients cannot select a workspace.
-    """
-    workspace_id = resolve_workspace_id()
-    return await upload_rfp_controller(file, workspace_id=workspace_id)
-
-
 @router.get("", response_model=RfpListResponse)
 async def list_rfps_route(
     workspace_id: Optional[str] = None,
@@ -80,6 +63,7 @@ async def list_rfp_requirements_route(
     return await list_rfps_requirements_controller(
         rfp_id, workspace_id=workspace_id
     )
+
 
 # Get a requirement
 @router.get(

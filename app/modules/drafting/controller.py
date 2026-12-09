@@ -48,9 +48,9 @@ from app.modules.drafting.retrieval import (
 )
 from app.modules.drafting.assessment import assess_requirement_compliance
 from app.modules.drafting.verification import verify_citations
-from app.modules.requirements.repository import PostgresRequirementRepository
-from app.modules.requirements.service import list_requirements
-from app.modules.rfp_analyze.service import async_get_rfp
+from app.requirements.repository import PostgresRequirementRepository
+from app.requirements.service import list_requirements
+from app.modules.rfp.service import get_rfp
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 from app.models.evaluation_run import EvaluationRun
@@ -209,7 +209,6 @@ async def start_drafting_controller(
     Execution is synchronous and bounded (no background jobs).
     """
     ws_uuid = _resolve_workspace_id(workspace_id)
-    ws_str = workspace_id_str(ws_uuid)
 
     # Get the extracted requirements for this document
     req_repo = PostgresRequirementRepository()
@@ -273,7 +272,7 @@ async def start_drafting_controller(
         # If no RFP association at all, proceed with legacy drafting (evaluation_run_id stays None)
 
     # Query all document_ids associated with RFP records in this workspace
-    # for defense-in-depth citation verification (M6.3)
+    # for defense-in-depth citation verification
     rfp_document_ids: set[uuid.UUID] = set()
     async with factory() as session:
         stmt_rfp_docs = select(Rfp.document_id).where(
@@ -838,7 +837,7 @@ async def export_rfp_controller(rfp_id: str, format: str) -> Response:
 
     # Fetch and validate RFP
     try:
-        rfp = await async_get_rfp(uuid.UUID(rfp_id), ws_uuid)
+        rfp = await get_rfp(uuid.UUID(rfp_id), ws_uuid)
     except Exception as exc:
         logger.exception("Failed to fetch RFP %s", rfp_id)
         raise HTTPException(status_code=500, detail=f"Failed to fetch RFP: {exc}") from exc

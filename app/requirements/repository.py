@@ -82,12 +82,6 @@ class RequirementRepository(ABC):
         """List requirements for the latest completed run of a document."""
         ...
 
-    @abstractmethod
-    async def get_requirement(
-        self, workspace_id: uuid.UUID, doc_id: str, requirement_key: str
-    ) -> Optional[RequirementRecord]:
-        """Return a single requirement by key within a workspace."""
-        ...
 
     @abstractmethod
     async def get_requirement_id(

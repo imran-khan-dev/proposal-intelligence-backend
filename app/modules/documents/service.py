@@ -20,13 +20,8 @@ from app.core.database import get_async_session_factory
 from app.models.document import Document
 from app.models.rfp import Rfp
 from app.rag.ingest import (
-    TextChunk,
-    async_ingest_document,
-    build_normalized_text,
-    chunk_pages,
-    extract_pdf_pages,
-    ingest_document,
-)
+    ingest_document
+    )
 from app.rag.hybrid_retrieval import invalidate_hybrid_cache
 from app.rag.store import VectorStore
 
@@ -61,30 +56,6 @@ def read_text_content(content: bytes) -> str:
     except UnicodeDecodeError:
         return content.decode("latin-1")
 
-
-def _extract_pdf_pages_from_bytes(content: bytes, filename: str) -> List[dict]:
-    """Extract pages from an in-memory PDF byte buffer.
-
-    Writes the bytes to a temporary file and delegates to
-    :func:`app.rag.ingest.extract_pdf_pages`.
-
-    Returns:
-        A list of page dicts (see :func:`extract_pdf_pages`).
-    """
-    import tempfile
-    import os
-
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
-        temp_path = temp_file.name
-        temp_file.write(content)
-
-    try:
-        return extract_pdf_pages(temp_path)
-    finally:
-        if os.path.exists(temp_path):
-            os.unlink(temp_path)
-
-
 async def ingest_document_from_text(
     text: str,
     doc_id: str,
@@ -100,7 +71,7 @@ async def ingest_document_from_text(
 ) -> int:
     """Validate and ingest document text into a vector store (async version).
 
-    Delegates to :func:`app.rag.ingest.async_ingest_document` without
+    Delegates to :func:`app.rag.ingest.ingest_document` without
     duplicating any chunking or embedding logic.
 
     Args:
@@ -126,7 +97,7 @@ async def ingest_document_from_text(
         ValueError: If the text is empty or embedding dimensions mismatch.
         RuntimeError: If embedding fails.
     """
-    return await async_ingest_document(
+    return await ingest_document(
         text=text,
         doc_id=doc_id,
         store=store,
@@ -140,7 +111,6 @@ async def ingest_document_from_text(
         source_type=source_type,
     )
 
-
 # ---------------------------------------------------------------------------
 # Document query operations (list / get / get-chunks)
 # ---------------------------------------------------------------------------
@@ -151,13 +121,11 @@ async def list_documents(
     """List ingested documents, optionally scoped to a workspace."""
     return await store.async_list_documents(workspace_id=workspace_id)
 
-
 async def get_document(
     store: VectorStore, doc_id: str, workspace_id: Optional[str] = None
 ) -> Optional[dict]:
     """Get metadata for a single document, optionally scoped to a workspace."""
     return await store.async_get_document(doc_id, workspace_id=workspace_id)
-
 
 async def get_document_chunks(
     store: VectorStore, doc_id: str, workspace_id: Optional[str] = None
@@ -171,7 +139,7 @@ async def get_document_chunks(
 # ---------------------------------------------------------------------------
 
 
-async def async_trash_document(
+async def trash_document(
     doc_id: str,
     workspace_id: uuid.UUID,
 ) -> Optional[dict]:
@@ -197,12 +165,14 @@ async def async_trash_document(
         period is not reset).
     """
     factory = get_async_session_factory()
+   
     async with factory() as session:
         stmt = select(Document).where(
             Document.workspace_id == workspace_id,
             Document.doc_id == doc_id,
         )
         result = await session.execute(stmt)
+        # scalar_one_or_none() = expect zero or one result.
         document = result.scalar_one_or_none()
 
         if document is None:
@@ -255,7 +225,7 @@ async def async_trash_document(
         }
 
 
-async def async_restore_document(
+async def restore_document(
     doc_id: str,
     workspace_id: uuid.UUID,
 ) -> Optional[dict]:
@@ -343,7 +313,7 @@ async def async_restore_document(
         }
 
 
-async def async_permanently_delete_document(
+async def permanently_delete_document(
     doc_id: str,
     workspace_id: uuid.UUID,
 ) -> Optional[dict]:

@@ -14,10 +14,10 @@ import pytest
 from app.rag.store import InMemoryVectorStore, VectorRecord
 from app.modules.documents.service import (
     SUPPORTED_EXTENSIONS,
-    async_get_document,
-    async_get_document_chunks,
-    async_ingest_document_from_text,
-    async_list_documents,
+    get_document,
+    get_document_chunks,
+    ingest_document_from_text,
+    list_documents,
     derive_doc_id,
     read_text_content,
 )
@@ -74,7 +74,7 @@ async def _ingest(
     source_filename="sample.txt",
 ):
     embedder = FakeEmbedder()
-    return await async_ingest_document_from_text(
+    return await ingest_document_from_text(
         text=text,
         doc_id=doc_id,
         store=store,
@@ -169,23 +169,23 @@ class TestDocumentQueriesInMemory:
         await _ingest(store, "ws-a doc", doc_id="doc-a", workspace_id="ws-a")
         await _ingest(store, "ws-b doc", doc_id="doc-b", workspace_id="ws-b")
 
-        docs_ws_a = await async_list_documents(store, workspace_id="ws-a")
+        docs_ws_a = await list_documents(store, workspace_id="ws-a")
         assert [d["doc_id"] for d in docs_ws_a] == ["doc-a"]
 
-        docs_all = await async_list_documents(store)
+        docs_all = await list_documents(store)
         assert {d["doc_id"] for d in docs_all} == {"doc-a", "doc-b"}
 
     @pytest.mark.asyncio
     async def test_get_document(self):
         store = InMemoryVectorStore()
         await _ingest(store, "document content here", doc_id="doc-x", source_filename="x.txt")
-        doc = await async_get_document(store, "doc-x")
+        doc = await get_document(store, "doc-x")
         assert doc is not None
         assert doc["doc_id"] == "doc-x"
         assert doc["source_filename"] == "x.txt"
         assert doc["chunk_count"] == 1
 
-        missing = await async_get_document(store, "does-not-exist")
+        missing = await get_document(store, "does-not-exist")
         assert missing is None
 
     @pytest.mark.asyncio
@@ -201,7 +201,7 @@ class TestDocumentQueriesInMemory:
             pages=pages,
             source_filename="y.pdf",
         )
-        chunks = await async_get_document_chunks(store, "doc-y")
+        chunks = await get_document_chunks(store, "doc-y")
         assert len(chunks) == 1
         c = chunks[0]
         assert c["doc_id"] == "doc-y"
@@ -218,10 +218,10 @@ class TestDocumentQueriesInMemory:
         await _ingest(store, "ws-a content", doc_id="shared", workspace_id="ws-a")
         await _ingest(store, "ws-b content", doc_id="shared", workspace_id="ws-b")
 
-        chunks_a = await async_get_document_chunks(store, "shared", workspace_id="ws-a")
+        chunks_a = await get_document_chunks(store, "shared", workspace_id="ws-a")
         assert len(chunks_a) == 1
         assert chunks_a[0]["workspace_id"] == "ws-a"
 
-        chunks_b = await async_get_document_chunks(store, "shared", workspace_id="ws-b")
+        chunks_b = await get_document_chunks(store, "shared", workspace_id="ws-b")
         assert len(chunks_b) == 1
         assert chunks_b[0]["workspace_id"] == "ws-b"

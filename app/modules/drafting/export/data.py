@@ -18,8 +18,8 @@ from app.modules.drafting.repository import (
     DraftingRepository,
     EvidenceRecordRecord,
 )
-from app.modules.requirements.repository import RequirementRepository
-from app.modules.requirements.schema import RequirementRecord
+from app.requirements.repository import RequirementRepository
+from app.requirements.schema import RequirementRecord
 
 
 class ExportError(Exception):
@@ -128,7 +128,7 @@ async def build_export_document(
 ) -> ExportDocument:
     """Build a normalized export document from persisted records.
 
-    ``rfp`` is the dict produced by ``rfp_analyze.service.async_get_rfp`` and
+    ``rfp`` is the dict produced by ``rfp_analyze.service.get_rfp`` and
     must already be validated for lifecycle (not trashed/permanently deleted).
     """
     rfp_id = rfp["rfp_id"]

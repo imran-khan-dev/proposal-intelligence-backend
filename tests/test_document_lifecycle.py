@@ -47,8 +47,8 @@ class TestDocumentLifecycleMapping:
             assert col.default is None
             assert col.server_default is None
 
-    def test_async_list_documents_predicate_resolves_to_mapped_attribute(self):
-        """async_list_documents() filters on Document.lifecycle_status; it must
+    def test_list_documents_predicate_resolves_to_mapped_attribute(self):
+        """list_documents() filters on Document.lifecycle_status; it must
         be a mapped attribute or it raises AttributeError at query-build time."""
         assert hasattr(Document, "lifecycle_status")
         # The referenced column must be part of the mapped columns.

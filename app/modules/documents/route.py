@@ -1,7 +1,5 @@
 """HTTP routes for document ingestion and queries."""
 
-from typing import Optional
-
 from fastapi import APIRouter, File, UploadFile
 
 from app.core.workspace import resolve_workspace_id

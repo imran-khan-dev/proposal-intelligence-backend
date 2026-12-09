@@ -30,7 +30,7 @@ from app.modules.drafting.semantic_verification import (
     verify_claims_semantically,
 )
 from app.modules.drafting.composition import compose_answer, CompositionResult, AnswerIntegrity
-from app.modules.requirements.schema import RequirementRecord
+from app.requirements.schema import RequirementRecord
 from app.rag.store import VectorStore
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore

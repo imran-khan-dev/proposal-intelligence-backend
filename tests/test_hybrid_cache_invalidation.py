@@ -23,13 +23,13 @@ from app.core.database import (
 from app.models.document import Document
 from app.models.rfp import Rfp
 from app.rag.hybrid_retrieval import HybridRetrievalService, get_or_create_hybrid_service, invalidate_hybrid_cache, _service_cache
-from app.rag.ingest import async_ingest_document
-from app.rag.hybrid_retrieval import async_retrieve
+from app.rag.ingest import ingest_document
+from app.rag.hybrid_retrieval import retrieve
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 from app.modules.documents.service import (
-    async_trash_document,
-    async_restore_document,
-    async_permanently_delete_document,
+    trash_document,
+    restore_document,
+    permanently_delete_document,
 )
 
 pytestmark = pytest.mark.integration
@@ -114,7 +114,7 @@ class FakeEmbedder(EmbeddingProvider):
 async def _add_doc(store: PostgreSQLVectorStore, doc_id: str, text: str, ws_uuid: uuid.UUID, source_type: str = "company_knowledge"):
     """Helper to ingest a document."""
     embedder = FakeEmbedder()
-    await async_ingest_document(
+    await ingest_document(
         text=text,
         doc_id=doc_id,
         store=store,
@@ -133,7 +133,7 @@ class TestHybridCacheInvalidation:
         embedder = FakeEmbedder()
 
         # Initial search - empty index
-        results = await async_retrieve(
+        results = await retrieve(
             query="policy",
             embedder=embedder,
             store=store_a,
@@ -147,7 +147,7 @@ class TestHybridCacheInvalidation:
         await _add_doc(store_a, "doc-1", "Company policy document about refunds", WS_A)
 
         # Search again - should find the new document without manual invalidation
-        results = await async_retrieve(
+        results = await retrieve(
             query="policy",
             embedder=embedder,
             store=store_a,
@@ -169,7 +169,7 @@ class TestHybridCacheInvalidation:
         await _add_doc(store_b, "doc-b", "Workspace B policy document", WS_B)
 
         # Search both - both should have results
-        results_a = await async_retrieve(
+        results_a = await retrieve(
             query="policy",
             embedder=embedder,
             store=store_a,
@@ -177,7 +177,7 @@ class TestHybridCacheInvalidation:
             source_type="company_knowledge",
             use_hybrid=True,
         )
-        results_b = await async_retrieve(
+        results_b = await retrieve(
             query="policy",
             embedder=embedder,
             store=store_b,
@@ -192,7 +192,7 @@ class TestHybridCacheInvalidation:
         await _add_doc(store_a, "doc-a-2", "Another policy for workspace A", WS_A)
 
         # Search again - workspace A should have 2 results, workspace B still 1
-        results_a = await async_retrieve(
+        results_a = await retrieve(
             query="policy",
             embedder=embedder,
             store=store_a,
@@ -200,7 +200,7 @@ class TestHybridCacheInvalidation:
             source_type="company_knowledge",
             use_hybrid=True,
         )
-        results_b = await async_retrieve(
+        results_b = await retrieve(
             query="policy",
             embedder=embedder,
             store=store_b,
@@ -222,7 +222,7 @@ class TestHybridCacheInvalidation:
         await _add_doc(store, "rfp-1", "RFP requirement for refunds", WS_A, source_type="rfp")
 
         # Search company_knowledge
-        results_ck = await async_retrieve(
+        results_ck = await retrieve(
             query="refunds",
             embedder=embedder,
             store=store,
@@ -231,7 +231,7 @@ class TestHybridCacheInvalidation:
             use_hybrid=True,
         )
         # Search RFP
-        results_rfp = await async_retrieve(
+        results_rfp = await retrieve(
             query="refunds",
             embedder=embedder,
             store=store,
@@ -248,7 +248,7 @@ class TestHybridCacheInvalidation:
         # Search for "exchanges" - should find the new company_knowledge doc
         # Hybrid search may return multiple results (BM25 + dense fusion), so verify
         # the new document is present rather than asserting exact count
-        results_ck = await async_retrieve(
+        results_ck = await retrieve(
             query="exchanges",
             embedder=embedder,
             store=store,
@@ -260,7 +260,7 @@ class TestHybridCacheInvalidation:
         assert any("exchanges" in r.record.text for r in results_ck)
 
         # RFP search for "refunds" should still return the RFP doc (cache not invalidated)
-        results_rfp = await async_retrieve(
+        results_rfp = await retrieve(
             query="refunds",
             embedder=embedder,
             store=store,
@@ -280,7 +280,7 @@ class TestHybridCacheInvalidation:
         await _add_doc(store, "doc-1", "Policy document about refunds", WS_A)
 
         # Search - should find it
-        results = await async_retrieve(
+        results = await retrieve(
             query="refunds",
             embedder=embedder,
             store=store,
@@ -291,7 +291,7 @@ class TestHybridCacheInvalidation:
         assert len(results) == 1
 
         # Ingest empty text for same doc_id (deletes the document)
-        count = await async_ingest_document(
+        count = await ingest_document(
             text="",
             doc_id="doc-1",
             store=store,
@@ -302,7 +302,7 @@ class TestHybridCacheInvalidation:
         assert count == 0
 
         # Search again - should find nothing
-        results = await async_retrieve(
+        results = await retrieve(
             query="refunds",
             embedder=embedder,
             store=store,
@@ -323,7 +323,7 @@ class TestHybridCacheInvalidation:
         await _add_doc(store, "comp-1", "Our platform supports SAML 2.0 SSO for enterprise", WS_A, source_type="company_knowledge")
 
         # Search company_knowledge - should only get company_knowledge result
-        results = await async_retrieve(
+        results = await retrieve(
             query="SAML",
             embedder=embedder,
             store=store,
@@ -336,7 +336,7 @@ class TestHybridCacheInvalidation:
         assert results[0].record.metadata.get("doc_id") == "comp-1"
 
         # Search without source_type filter - should get both
-        results = await async_retrieve(
+        results = await retrieve(
             query="SAML",
             embedder=embedder,
             store=store,
@@ -357,7 +357,7 @@ class TestHybridCacheInvalidation:
         await _add_doc(store, "doc-1", "Valid policy document", WS_A)
 
         # Search - works
-        results = await async_retrieve(
+        results = await retrieve(
             query="policy",
             embedder=embedder,
             store=store,
@@ -378,7 +378,7 @@ class TestHybridCacheInvalidation:
 
         # This should fail
         with pytest.raises(ValueError, match="dimension mismatch"):
-            await async_ingest_document(
+            await ingest_document(
                 text="Another policy",
                 doc_id="doc-2",
                 store=store,
@@ -388,7 +388,7 @@ class TestHybridCacheInvalidation:
             )
 
         # Original search should still work (cache not corrupted)
-        results = await async_retrieve(
+        results = await retrieve(
             query="policy",
             embedder=embedder,
             store=store,
@@ -473,7 +473,7 @@ class TestBm25RfpExclusion:
         await _add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge")
 
         # Search company_knowledge with hybrid (uses BM25)
-        results = await async_retrieve(
+        results = await retrieve(
             query="SAML",
             embedder=embedder,
             store=store,
@@ -506,7 +506,7 @@ class TestBm25RfpExclusion:
         await _add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge")
 
         # Search company_knowledge with hybrid
-        results = await async_retrieve(
+        results = await retrieve(
             query="SAML",
             embedder=embedder,
             store=store,
@@ -533,7 +533,7 @@ class TestBm25RfpExclusion:
         await _add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge")
 
         # Search company_knowledge with hybrid
-        results = await async_retrieve(
+        results = await retrieve(
             query="SAML",
             embedder=embedder,
             store=store,
@@ -566,7 +566,7 @@ class TestBm25RfpExclusion:
         await _add_doc(store, "comp-1", "Normal company knowledge", WS_A, source_type="company_knowledge")
 
         # Search company_knowledge with hybrid
-        results = await async_retrieve(
+        results = await retrieve(
             query="company",
             embedder=embedder,
             store=store,
@@ -595,7 +595,7 @@ class TestBm25RfpExclusion:
         await _add_doc(store_a, "comp-a", "Workspace A company knowledge", WS_A, source_type="company_knowledge")
 
         # Search workspace A with hybrid
-        results = await async_retrieve(
+        results = await retrieve(
             query="company",
             embedder=embedder,
             store=store_a,
@@ -667,7 +667,7 @@ class TestBm25LifecycleFilter:
         await _add_doc(store, "doc-2", "Another active policy", WS_A)
 
         # Search - should find both
-        results = await async_retrieve(
+        results = await retrieve(
             query="policy",
             embedder=embedder,
             store=store,
@@ -678,12 +678,12 @@ class TestBm25LifecycleFilter:
         assert len(results) == 2
 
         # Trash doc-1
-        trash_result = await async_trash_document("doc-1", WS_A)
+        trash_result = await trash_document("doc-1", WS_A)
         assert trash_result is not None
         assert trash_result["trashed"] is True
 
         # Search again - should only find doc-2 (trashed doc excluded via lifecycle filter)
-        results = await async_retrieve(
+        results = await retrieve(
             query="policy",
             embedder=embedder,
             store=store,
@@ -701,10 +701,10 @@ class TestBm25LifecycleFilter:
 
         # Add document and trash it
         await _add_doc(store, "doc-1", "Policy document about refunds", WS_A)
-        await async_trash_document("doc-1", WS_A)
+        await trash_document("doc-1", WS_A)
 
         # Search - should find nothing (trashed)
-        results = await async_retrieve(
+        results = await retrieve(
             query="refunds",
             embedder=embedder,
             store=store,
@@ -715,12 +715,12 @@ class TestBm25LifecycleFilter:
         assert len(results) == 0
 
         # Restore the document
-        restore_result = await async_restore_document("doc-1", WS_A)
+        restore_result = await restore_document("doc-1", WS_A)
         assert restore_result is not None
         assert restore_result["restored"] is True
 
         # Search again - should find the restored document
-        results = await async_retrieve(
+        results = await retrieve(
             query="refunds",
             embedder=embedder,
             store=store,
@@ -738,13 +738,13 @@ class TestBm25LifecycleFilter:
 
         # Add document, trash it, then permanently delete
         await _add_doc(store, "doc-1", "Policy document about refunds", WS_A)
-        await async_trash_document("doc-1", WS_A)
-        delete_result = await async_permanently_delete_document("doc-1", WS_A)
+        await trash_document("doc-1", WS_A)
+        delete_result = await permanently_delete_document("doc-1", WS_A)
         assert delete_result is not None
         assert delete_result["deleted"] is True
 
         # Search - should find nothing
-        results = await async_retrieve(
+        results = await retrieve(
             query="refunds",
             embedder=embedder,
             store=store,
@@ -787,7 +787,7 @@ class TestBm25LifecycleFilter:
         await _add_doc(store, "active-doc", "Active document about SAML", WS_A)
 
         # Use async hybrid search (async path)
-        results = await async_retrieve(
+        results = await retrieve(
             query="SAML",
             embedder=embedder,
             store=store,
@@ -834,7 +834,7 @@ class TestRerankerRfpExclusion:
 
         # Search with hybrid + reranking enabled
         # This tests that the reranker only receives the normal company_knowledge document
-        results = await async_retrieve(
+        results = await retrieve(
             query="SAML authentication",
             embedder=embedder,
             store=store,
@@ -870,7 +870,7 @@ class TestRerankerRfpExclusion:
         await _add_doc(store, "comp-1", "Company knowledge about SAML implementation", WS_A, source_type="company_knowledge")
 
         # Search with hybrid + reranking enabled
-        results = await async_retrieve(
+        results = await retrieve(
             query="SAML",
             embedder=embedder,
             store=store,

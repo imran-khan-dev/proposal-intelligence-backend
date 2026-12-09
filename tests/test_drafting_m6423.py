@@ -401,9 +401,9 @@ class TestRetrievalFailurePropagation:
         embedder = FakeEmbedder()
         req = _make_requirement()
 
-        # Mock async_retrieve where it's used in retrieval.py
-        with patch('app.modules.drafting.retrieval.async_retrieve') as mock_async_retrieve:
-            mock_async_retrieve.side_effect = RuntimeError("Async vector store connection failed")
+        # Mock retrieve where it's used in retrieval.py
+        with patch('app.modules.drafting.retrieval.retrieve') as mock_retrieve:
+            mock_retrieve.side_effect = RuntimeError("Async vector store connection failed")
             
             with pytest.raises(RuntimeError, match="Async vector store connection failed"):
                 await retrieve_evidence_for_requirement_async(
@@ -507,7 +507,7 @@ class TestDenseOnlyFallbackPath:
         # but the hybrid service returns None for non-PostgreSQL stores,
         # triggering dense-only fallback which uses store.search directly.
         # This test verifies the fallback path works and sets correct metadata.
-        # The actual RFP exclusion is enforced by PostgreSQLVectorStore.async_search.
+        # The actual RFP exclusion is enforced by PostgreSQLVectorStore.search.
         store = InMemoryVectorStore()
         store.add([
             VectorRecord(
@@ -1109,7 +1109,7 @@ class TestAsyncRerankerStatusMetadata:
         
         service = self._make_service_with_bm25(store, embedder, WorkingRerankerProvider())
         
-        results = await service.async_search_hybrid(
+        results = await service.search_hybrid(
             query="SAML",
             k=5,
             workspace_id=str(WS_A),
@@ -1157,7 +1157,7 @@ class TestAsyncRerankerStatusMetadata:
         
         service = self._make_service_with_bm25(store, embedder, reranker_provider=None)
         
-        results = await service.async_search_hybrid(
+        results = await service.search_hybrid(
             query="SAML",
             k=5,
             workspace_id=str(WS_A),
@@ -1211,7 +1211,7 @@ class TestAsyncRerankerStatusMetadata:
         
         service = self._make_service_with_bm25(store, embedder, FailingRerankerProvider())
         
-        results = await service.async_search_hybrid(
+        results = await service.search_hybrid(
             query="SAML",
             k=5,
             workspace_id=str(WS_A),
@@ -1265,7 +1265,7 @@ class TestAsyncRerankerStatusMetadata:
         
         service = self._make_service_with_bm25(store, embedder, EmptyRerankerProvider())
         
-        results = await service.async_search_hybrid(
+        results = await service.search_hybrid(
             query="SAML",
             k=5,
             workspace_id=str(WS_A),
@@ -1308,7 +1308,7 @@ class TestAsyncRerankerStatusMetadata:
             cache_bm25_index=False,
         )
         
-        results = await service.async_search_hybrid(
+        results = await service.search_hybrid(
             query="SAML",
             k=5,
             workspace_id=str(WS_A),
@@ -1489,7 +1489,7 @@ class TestRerankerPreservesRrfCandidates:
         
         service = self._make_service_with_bm25(store, embedder, FailingRerankerProvider())
         
-        results = await service.async_search_hybrid(
+        results = await service.search_hybrid(
             query="SAML",
             k=3,
             workspace_id=str(WS_A),
@@ -1534,7 +1534,7 @@ class TestRerankerPreservesRrfCandidates:
         
         service = self._make_service_with_bm25(store, embedder, EmptyRerankerProvider())
         
-        results = await service.async_search_hybrid(
+        results = await service.search_hybrid(
             query="SAML",
             k=3,
             workspace_id=str(WS_A),
@@ -1550,7 +1550,7 @@ class TestRerankerPreservesRrfCandidates:
 
 
 class TestRetrieveFallbackRerankerStatus:
-    """Tests for retrieve/async_retrieve fallback reranker_status."""
+    """Tests for retrieve/retrieve fallback reranker_status."""
 
     def test_retrieve_hybrid_failure_sets_status_failed(self):
         """retrieve() hybrid failure fallback sets reranker_status=failed."""
@@ -1589,9 +1589,9 @@ class TestRetrieveFallbackRerankerStatus:
         assert results[0].record.metadata.get("reranker_status") == "failed"
 
     @pytest.mark.asyncio
-    async def test_async_retrieve_hybrid_failure_sets_status_failed(self):
-        """async_retrieve() hybrid failure fallback sets reranker_status=failed."""
-        from app.rag.hybrid_retrieval import async_retrieve
+    async def test_retrieve_hybrid_failure_sets_status_failed(self):
+        """retrieve() hybrid failure fallback sets reranker_status=failed."""
+        from app.rag.hybrid_retrieval import retrieve
         from app.rag.store import InMemoryVectorStore
         
         store = InMemoryVectorStore()
@@ -1610,7 +1610,7 @@ class TestRetrieveFallbackRerankerStatus:
         
         embedder = _ControlledEmbedder({"SAML": [1.0, 0.0, 0.0, 0.0]})
         
-        results = await async_retrieve(
+        results = await retrieve(
             query="SAML",
             embedder=embedder,
             store=store,

@@ -461,7 +461,7 @@ def ingest_document(
     return len(records)
 
 
-async def async_ingest_document(
+async def ingest_document(
     text: str,
     doc_id: str,
     store: VectorStore,
@@ -582,7 +582,7 @@ async def async_ingest_document(
     await store.async_delete_by_metadata(delete_filter)
 
     # Step 6: Add new chunks
-    await store.async_add(records)
+    await store.add(records)
 
     # Invalidate hybrid retrieval cache for this workspace/source_type
     # so subsequent searches rebuild the BM25 index with fresh data.
