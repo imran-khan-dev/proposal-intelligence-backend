@@ -42,13 +42,10 @@ def test_litellm_rfp_overrides(monkeypatch):
     assert provider._max_tokens == 123
 
 
-def test_existing_providers_resolve(monkeypatch):
-    monkeypatch.setenv("AI_PROVIDER", "openai")
-    monkeypatch.setenv("OPENAI_API_KEY", "key")
-    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
-    from app.ai.openai import OpenAIProvider
-
-    assert isinstance(_create_ai_provider_from_env(""), OpenAIProvider)
+def test_litellm_provider_resolves(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "litellm")
+    monkeypatch.setenv("LITELLM_MODEL", "openai/gpt-4o-mini")
+    assert isinstance(_create_ai_provider_from_env(""), LiteLLMProvider)
 
 
 def test_embedding_factory_unaffected(monkeypatch):
