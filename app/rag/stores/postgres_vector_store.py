@@ -4,6 +4,7 @@ import uuid
 from typing import Any, List, Optional
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.orm import selectinload
 
 from app.core.database import get_async_session_factory, is_database_initialized
 from app.core.workspace import resolve_workspace_id
@@ -27,10 +28,18 @@ def _summarize_chunks(chunks: List[DocumentChunk]) -> List[dict]:
         if doc_id is None:
             continue
         if doc_id not in docs:
+            # Prefer Document relationship data if available
+            document = chunk.document
+            if document is not None:
+                source_filename = document.source_filename
+                title = document.title
+            else:
+                source_filename = metadata.get("source_filename")
+                title = metadata.get("title") or metadata.get("source_filename")
             docs[doc_id] = {
                 "doc_id": doc_id,
-                "source_filename": metadata.get("source_filename"),
-                "title": metadata.get("title") or metadata.get("source_filename"),
+                "source_filename": source_filename,
+                "title": title,
                 "chunk_count": 0,
                 "workspace_id": metadata.get("workspace_id"),
                 "pages": set(),
@@ -78,7 +87,7 @@ class PostgreSQLVectorStore(VectorStore):
         self._session_factory = get_async_session_factory()
 
     async def _get_or_create_document(
-        self, session, doc_id: str, source_type: str = "rfp"
+        self, session, doc_id: str, source_type: str = "rfp", source_filename: Optional[str] = None
     ) -> Document:
         """Get or create a document for the given doc_id within this workspace."""
         stmt = select(Document).where(
@@ -93,9 +102,13 @@ class PostgreSQLVectorStore(VectorStore):
                 workspace_id=self._workspace_id,
                 doc_id=doc_id,
                 source_type=source_type,
+                source_filename=source_filename,
             )
             session.add(document)
             await session.flush()
+        elif source_filename is not None and document.source_filename is None:
+            # Update source_filename if not already set
+            document.source_filename = source_filename
 
         return document
 
@@ -160,8 +173,9 @@ class PostgreSQLVectorStore(VectorStore):
                 # first chunk's metadata (defaults to ``"rfp"`` so RFP
                 # ingestion is never misclassified as company knowledge).
                 source_type = doc_records[0].metadata.get("source_type", "rfp")
+                source_filename = doc_records[0].metadata.get("source_filename")
                 document = await self._get_or_create_document(
-                    session, doc_id, source_type=source_type
+                    session, doc_id, source_type=source_type, source_filename=source_filename
                 )
 
                 # Delete existing chunks for this document
@@ -355,6 +369,7 @@ class PostgreSQLVectorStore(VectorStore):
             stmt = (
                 select(DocumentChunk)
                 .join(Document, DocumentChunk.document_id == Document.id)
+                .options(selectinload(DocumentChunk.document))
                 .where(
                     Document.workspace_id == target_workspace,
                     Document.lifecycle_status == "active",
@@ -382,6 +397,7 @@ class PostgreSQLVectorStore(VectorStore):
             stmt = (
                 select(DocumentChunk)
                 .join(Document, DocumentChunk.document_id == Document.id)
+                .options(selectinload(DocumentChunk.document))
                 .where(
                     Document.workspace_id == target_workspace,
                     Document.doc_id == doc_id,
@@ -417,6 +433,7 @@ class PostgreSQLVectorStore(VectorStore):
             stmt = (
                 select(DocumentChunk)
                 .join(Document, DocumentChunk.document_id == Document.id)
+                .options(selectinload(DocumentChunk.document))
                 .where(
                     Document.workspace_id == target_workspace,
                     Document.doc_id == doc_id,
@@ -446,7 +463,7 @@ class PostgreSQLVectorStore(VectorStore):
                 ),
                 "character_end": chunk.chunk_metadata.get("character_end"),
                 "section_path": chunk.chunk_metadata.get("section_path"),
-                "source_filename": chunk.chunk_metadata.get(
+                "source_filename": chunk.document.source_filename if chunk.document else chunk.chunk_metadata.get(
                     "source_filename"
                 ),
                 "workspace_id": chunk.chunk_metadata.get("workspace_id"),
