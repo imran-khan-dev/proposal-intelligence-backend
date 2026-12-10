@@ -401,7 +401,7 @@ class HybridRetrievalService:
         if self._bm25_searcher is None or self._bm25_index.total_docs == 0:
             logger.debug("No BM25 index available, falling back to dense-only search")
             query_embeddings = await self._embedder.async_embed([query]) if hasattr(self._embedder, "async_embed") else self._embedder.embed([query])
-            dense_results = await self._store.async_search(
+            dense_results = await self._store.search(
                 query_embedding=query_embeddings[0],
                 k=k,
                 source_type=source_type,
@@ -419,7 +419,7 @@ class HybridRetrievalService:
         # Run sync embed in thread pool to avoid blocking event loop
         import asyncio
         query_embeddings = await asyncio.to_thread(self._embedder.embed, [query])
-        dense_results = await self._store.async_search(
+        dense_results = await self._store.search(
             query_embedding=query_embeddings[0],
             k=dense_top_k,
             source_type=source_type,
@@ -848,12 +848,7 @@ async def retrieve(
 
     query_embedding = query_embeddings[0]
 
-    if hasattr(store, "async_search"):
-        dense_results = await store.async_search(query_embedding, k=top_k, source_type=source_type)
-    else:
-        import asyncio
-
-        dense_results = await asyncio.to_thread(store.search, query_embedding, top_k, source_type)
+    dense_results = await store.search(query_embedding, k=top_k, source_type=source_type)
     # Mark as not reranked (dense-only fallback after hybrid failure)
     for result in dense_results:
         result.record.metadata["reranked"] = False

@@ -18,7 +18,8 @@ whole document is treated as one segment and ``page_number`` is ``1``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional
+from io import BytesIO
+from typing import List, Optional, Union
 
 from pypdf import PdfReader
 
@@ -216,7 +217,7 @@ def chunk_pages(
     return chunks
 
 
-def extract_pdf_pages(file_path: str) -> List[dict]:
+def extract_pdf_pages(source: Union[str, "os.PathLike[str]", bytes, BytesIO]) -> List[dict]:
     """Extract text from a PDF file page by page with character offsets.
 
     Each returned dict describes one page:
@@ -242,8 +243,10 @@ def extract_pdf_pages(file_path: str) -> List[dict]:
     Raises:
         ValueError: If the PDF contains no pages or cannot be read.
     """
+    if isinstance(source, (bytes, bytearray)):
+        source = BytesIO(source)
     try:
-        reader = PdfReader(file_path)
+        reader = PdfReader(source)
     except Exception as exc:
         raise ValueError(f"Unable to read PDF: {exc}") from exc
 
@@ -321,6 +324,9 @@ def ingest_document(
     stable IDs and source-reference metadata. Re-ingesting the same
     ``doc_id`` replaces existing chunks for that document.
 
+    This is a synchronous wrapper that runs the async ingestion logic
+    using asyncio. For async contexts, use the async version directly.
+
     Args:
         text: Document text to ingest.
         doc_id: Unique identifier for the document.
@@ -347,13 +353,64 @@ def ingest_document(
         ValueError: If embedding count doesn't match chunk count.
         RuntimeError: If embedding fails (existing chunks preserved).
     """
+    import asyncio
+
+    async def _async_ingest():
+        return await _ingest_document_async(
+            text=text,
+            doc_id=doc_id,
+            store=store,
+            embedder=embedder,
+            chunk_size=chunk_size,
+            overlap=overlap,
+            metadata=metadata,
+            pages=pages,
+            source_filename=source_filename,
+            workspace_id=workspace_id,
+            source_type=source_type,
+        )
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop and loop.is_running():
+        # If we're already in an async context, we can't use asyncio.run()
+        # This should not happen in normal CLI usage but handle it gracefully
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            future = executor.submit(asyncio.run, _async_ingest())
+            return future.result()
+    else:
+        return asyncio.run(_async_ingest())
+
+
+async def _ingest_document_async(
+    text: str,
+    doc_id: str,
+    store: VectorStore,
+    embedder: EmbeddingProvider,
+    chunk_size: int = 800,
+    overlap: int = 100,
+    metadata: Optional[dict] = None,
+    pages: Optional[List[dict]] = None,
+    source_filename: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+    source_type: str = "rfp",
+) -> int:
+    """Internal async implementation of document ingestion.
+
+    This contains the shared logic used by both the sync and async versions.
+    """
     # Handle empty/whitespace text - remove existing chunks and return 0
     if not text or not text.strip():
         delete_filter = {"doc_id": doc_id}
         if workspace_id is not None:
             delete_filter["workspace_id"] = workspace_id
-        if store.count() > 0:
-            store.delete_by_metadata(delete_filter)
+        if await store.count() > 0:
+            await store.delete_by_metadata(delete_filter)
             # Invalidate hybrid retrieval cache for this workspace/source_type
             invalidate_hybrid_cache(workspace_id=workspace_id, source_type=source_type)
         return 0
@@ -382,8 +439,8 @@ def ingest_document(
         delete_filter = {"doc_id": doc_id}
         if workspace_id is not None:
             delete_filter["workspace_id"] = workspace_id
-        if store.count() > 0:
-            store.delete_by_metadata(delete_filter)
+        if await store.count() > 0:
+            await store.delete_by_metadata(delete_filter)
             # Invalidate hybrid retrieval cache for this workspace/source_type
             invalidate_hybrid_cache(workspace_id=workspace_id, source_type=source_type)
         return 0
@@ -449,15 +506,14 @@ def ingest_document(
     delete_filter = {"doc_id": doc_id}
     if workspace_id is not None:
         delete_filter["workspace_id"] = workspace_id
-    store.delete_by_metadata(delete_filter)
+    await store.delete_by_metadata(delete_filter)
 
     # Step 6: Add new chunks
-    store.add(records)
+    await store.add(records)
 
     # Invalidate hybrid retrieval cache for this workspace/source_type
     # so subsequent searches rebuild the BM25 index with fresh data.
     invalidate_hybrid_cache(workspace_id=workspace_id, source_type=source_type)
-
     return len(records)
 
 
@@ -476,73 +532,21 @@ async def ingest_document(
 ) -> int:
     """Ingest a document into the vector store (async version for FastAPI).
 
-    See :func:`ingest_document` for argument and behavior details.
+    See :func:`_ingest_document_async` for argument and behavior details.
     """
-    # Handle empty/whitespace text - remove existing chunks and return 0
-    if not text or not text.strip():
-        delete_filter = {"doc_id": doc_id}
-        if workspace_id is not None:
-            delete_filter["workspace_id"] = workspace_id
-        if await store.async_count() > 0:
-            await store.async_delete_by_metadata(delete_filter)
-            # Invalidate hybrid retrieval cache for this workspace/source_type
-            invalidate_hybrid_cache(workspace_id=workspace_id, source_type=source_type)
-        return 0
-
-    # Build page-aware chunks with absolute offsets when pages are provided.
-    if pages:
-        text_chunks = chunk_pages(
-            pages=pages,
-            chunk_size=chunk_size,
-            overlap=overlap,
-            base_metadata=metadata,
-        )
-    else:
-        text_chunks = chunk_text_with_offsets(
-            text=text,
-            chunk_size=chunk_size,
-            overlap=overlap,
-            page_number=1,
-            base_offset=0,
-            section_path=None,
-            metadata=metadata,
-        )
-
-    if not text_chunks:
-        delete_filter = {"doc_id": doc_id}
-        if workspace_id is not None:
-            delete_filter["workspace_id"] = workspace_id
-        if await store.async_count() > 0:
-            await store.async_delete_by_metadata(delete_filter)
-            # Invalidate hybrid retrieval cache for this workspace/source_type
-            invalidate_hybrid_cache(workspace_id=workspace_id, source_type=source_type)
-        return 0
-
-    chunk_texts = [chunk.text for chunk in text_chunks]
-
-    # Step 2: Generate embeddings (validate before deleting old data)
-    try:
-        embeddings = embedder.embed(chunk_texts)
-    except Exception as exc:
-        raise RuntimeError(f"Embedding failed: {exc}") from exc
-
-    # Step 3: Validate embedding count matches chunk count
-    if len(embeddings) != len(chunk_texts):
-        raise ValueError(
-            f"Embedding count mismatch: got {len(embeddings)} embeddings "
-            f"for {len(chunk_texts)} chunks"
-        )
-
-    # Step 3b: Validate embedding dimensions
-    if not embeddings:
-        raise ValueError("No embeddings generated")
-    new_dim = len(embeddings[0])
-    for i, emb in enumerate(embeddings[1:], 1):
-        if len(emb) != new_dim:
-            raise ValueError(
-                f"Inconsistent embedding dimensions: embedding 0 has {new_dim}, "
-                f"embedding {i} has {len(emb)}"
-            )
+    return await _ingest_document_async(
+        text=text,
+        doc_id=doc_id,
+        store=store,
+        embedder=embedder,
+        chunk_size=chunk_size,
+        overlap=overlap,
+        metadata=metadata,
+        pages=pages,
+        source_filename=source_filename,
+        workspace_id=workspace_id,
+        source_type=source_type,
+    )
     if store.dimension is not None and new_dim != store.dimension:
         raise ValueError(
             f"Embedding dimension mismatch: store has {store.dimension}, "
@@ -579,7 +583,7 @@ async def ingest_document(
     delete_filter = {"doc_id": doc_id}
     if workspace_id is not None:
         delete_filter["workspace_id"] = workspace_id
-    await store.async_delete_by_metadata(delete_filter)
+    await store.delete_by_metadata(delete_filter)
 
     # Step 6: Add new chunks
     await store.add(records)

@@ -18,6 +18,15 @@ TEST_WS_STR = str(TEST_WS)
 TEST_WS_B = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
 TEST_WS_B_STR = str(TEST_WS_B)
 
+
+def is_valid_uuid(val: str) -> bool:
+    """Check if a string is a valid UUID."""
+    try:
+        uuid.UUID(val)
+        return True
+    except ValueError:
+        return False
+
 from app.modules.documents.controller import (
     get_document_chunks_controller,
     get_document_controller,
@@ -58,12 +67,12 @@ class TestIngestDocumentController:
                 ingest_document_controller(file, workspace_id=TEST_WS_STR)
             )
 
-        assert resp.doc_id == "notes"
+        assert is_valid_uuid(resp.doc_id)
         assert resp.chunk_count == 3
         assert resp.workspace_id == TEST_WS_STR
         kwargs = ingest_mock.call_args.kwargs
         assert kwargs["text"] == "hello notes content"
-        assert kwargs["doc_id"] == "notes"
+        assert is_valid_uuid(kwargs["doc_id"])
         assert kwargs["source_filename"] == "notes.txt"
         assert kwargs["workspace_id"] == TEST_WS_STR
         assert kwargs["pages"] is None
@@ -82,9 +91,10 @@ class TestIngestDocumentController:
         ) as ingest_mock:
             resp = self._run(ingest_document_controller(file))
 
-        assert resp.doc_id == "policy"
+        assert is_valid_uuid(resp.doc_id)
         kwargs = ingest_mock.call_args.kwargs
         assert kwargs["text"] == "# Policy\n\nBe safe."
+        assert is_valid_uuid(kwargs["doc_id"])
         assert kwargs["pages"] is None
 
     def test_ingest_pdf_passes_pages_through(self):
@@ -111,7 +121,7 @@ class TestIngestDocumentController:
         ) as ingest_mock:
             resp = self._run(ingest_document_controller(file, workspace_id=TEST_WS_B_STR))
 
-        assert resp.doc_id == "r"
+        assert is_valid_uuid(resp.doc_id)
         assert resp.workspace_id == TEST_WS_B_STR
         kwargs = ingest_mock.call_args.kwargs
         assert kwargs["pages"] is not None
@@ -547,7 +557,7 @@ class TestIngestSourceTypeClassification:
                 ingest_document_controller(file, workspace_id=TEST_WS_STR)
             )
 
-        assert resp.doc_id == "policy"
+        assert is_valid_uuid(resp.doc_id)
         kwargs = ingest_mock.call_args.kwargs
         assert kwargs["source_type"] == "company_knowledge", (
             f"Expected source_type='company_knowledge', got {kwargs['source_type']}"
@@ -568,7 +578,7 @@ class TestIngestSourceTypeClassification:
         ) as ingest_mock:
             resp = self._run(ingest_document_controller(file))
 
-        assert resp.doc_id == "guide"
+        assert is_valid_uuid(resp.doc_id)
         kwargs = ingest_mock.call_args.kwargs
         assert kwargs["source_type"] == "company_knowledge"
 
@@ -594,7 +604,7 @@ class TestIngestSourceTypeClassification:
         ) as ingest_mock:
             resp = self._run(ingest_document_controller(file, workspace_id=TEST_WS_B_STR))
 
-        assert resp.doc_id == "manual"
+        assert is_valid_uuid(resp.doc_id)
         kwargs = ingest_mock.call_args.kwargs
         assert kwargs["source_type"] == "company_knowledge"
         assert kwargs["pages"] is not None

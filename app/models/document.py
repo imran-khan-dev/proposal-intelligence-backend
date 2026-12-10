@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 
-from sqlalchemy import DateTime, String, func
+from sqlalchemy import DateTime, String, func, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -36,6 +36,10 @@ class Document(Base):
         String(255),
         nullable=False,
     )
+    source_filename: Mapped[Optional[str]] = mapped_column(
+        String(500),
+        nullable=True,
+    )
     # Distinguishes document categories sharing the same workspace-scoped
     # vector store (e.g. ``"rfp"`` vs ``"company_knowledge"``).  Requirement
     # drafting only retrieves ``company_knowledge`` documents.
@@ -55,17 +59,6 @@ class Document(Base):
         server_default=func.now(),
         nullable=False,
     )
-    lifecycle_status: Mapped[str] = mapped_column(
-        String(32),
-        nullable=False,
-        default="active",
-        server_default="active",
-        index=True,
-    )
-    # Document lifecycle status. Defaults to ``"active"`` so newly ingested
-    # documents are immediately discoverable. Soft-delete timestamps record
-    # when a document was trashed, when its retention expires, and when it was
-    # permanently deleted.
     lifecycle_status: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
@@ -97,6 +90,11 @@ class Document(Base):
         "Rfp",
         back_populates="document",
         uselist=False,
+    )
+
+    # Constraints
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "doc_id", name="uq_documents_workspace_doc_id"),
     )
 
     def __repr__(self) -> str:
