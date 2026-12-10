@@ -13,15 +13,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, UniqueConstraint
 
 from app.ai.embeddings import EmbeddingProvider
 from app.core.database import get_async_session_factory
 from app.models.document import Document
 from app.models.rfp import Rfp
 from app.rag.ingest import (
-    ingest_document
+    extract_pdf_pages,
+    ingest_document,
     )
+
 from app.rag.hybrid_retrieval import invalidate_hybrid_cache
 from app.rag.store import VectorStore
 
@@ -30,19 +32,12 @@ SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md"}
 
 
 def derive_doc_id(filename: str | None) -> str:
-    """Derive a stable document ID from a filename.
+    """Generate a stable, unique document ID independent of filename.
 
-    Uses the filename stem (without extension). Falls back to ``"document"``
-    when the filename is missing, empty, or has no meaningful stem
-    (e.g. a bare extension like ``.txt``).
+    Returns a UUID string. The original filename is preserved separately
+    as ``source_filename`` and the display name as ``title``.
     """
-    if not filename:
-        return "document"
-    p = Path(filename)
-    stem = p.stem
-    if not stem or (stem == p.name and p.name.startswith(".")):
-        return "document"
-    return stem
+    return str(uuid.uuid4())
 
 
 def read_text_content(content: bytes) -> str:
@@ -55,6 +50,11 @@ def read_text_content(content: bytes) -> str:
         return content.decode("utf-8")
     except UnicodeDecodeError:
         return content.decode("latin-1")
+
+def _extract_pdf_pages_from_bytes(content: bytes, source_filename: str = "") -> List[dict]:
+    """Extract PDF pages from raw bytes, reusing ingest pipeline."""
+    return extract_pdf_pages(content)
+
 
 async def ingest_document_from_text(
     text: str,
@@ -119,19 +119,19 @@ async def list_documents(
     store: VectorStore, workspace_id: Optional[str] = None
 ) -> List[dict]:
     """List ingested documents, optionally scoped to a workspace."""
-    return await store.async_list_documents(workspace_id=workspace_id)
+    return await store.list_documents(workspace_id=workspace_id)
 
 async def get_document(
     store: VectorStore, doc_id: str, workspace_id: Optional[str] = None
 ) -> Optional[dict]:
     """Get metadata for a single document, optionally scoped to a workspace."""
-    return await store.async_get_document(doc_id, workspace_id=workspace_id)
+    return await store.get_document(doc_id, workspace_id=workspace_id)
 
 async def get_document_chunks(
     store: VectorStore, doc_id: str, workspace_id: Optional[str] = None
 ) -> List[dict]:
     """Get all chunks for a document with their source references."""
-    return await store.async_get_document_chunks(doc_id, workspace_id=workspace_id)
+    return await store.get_document_chunks(doc_id, workspace_id=workspace_id)
 
 
 # ---------------------------------------------------------------------------
