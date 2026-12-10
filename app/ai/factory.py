@@ -3,7 +3,7 @@ from typing import Optional
 
 from app.ai.google import GoogleProvider
 from app.ai.groq import GroqProvider, GROQ_BASE_URL
-from app.ai.kilo import KiloProvider
+from app.ai.litellm import LiteLLMProvider
 from app.ai.ollama import OllamaProvider
 from app.ai.openai import OpenAIProvider
 from app.ai.provider import AIProvider
@@ -280,9 +280,49 @@ def _create_ai_provider_from_env(prefix: str = "", timeout: Optional[float] = No
             max_tokens=max_tokens
         )
 
+    if provider_name == "litellm":
+        if prefix:
+            model = os.environ.get(f"{env_prefix}_LITELLM_MODEL")
+            if not model:
+                model = os.environ.get("LITELLM_MODEL")
+            api_key = os.environ.get(f"{env_prefix}_LITELLM_API_KEY")
+            if not api_key:
+                api_key = os.environ.get("LITELLM_API_KEY")
+            base_url = os.environ.get(f"{env_prefix}_LITELLM_BASE_URL")
+            if not base_url:
+                base_url = os.environ.get(f"{env_prefix}_LITELLM_API_BASE")
+            if not base_url:
+                base_url = os.environ.get("LITELLM_BASE_URL")
+            if not base_url:
+                base_url = os.environ.get("LITELLM_API_BASE")
+        else:
+            model = os.environ.get("LITELLM_MODEL")
+            api_key = os.environ.get("LITELLM_API_KEY")
+            base_url = os.environ.get("LITELLM_BASE_URL")
+            if not base_url:
+                base_url = os.environ.get("LITELLM_API_BASE")
+
+        if not model:
+            raise RuntimeError("LITELLM_MODEL environment variable is not set")
+
+        client_kwargs = {}
+        if effective_timeout is not None:
+            client_kwargs["timeout"] = effective_timeout
+        if effective_max_retries is not None:
+            client_kwargs["max_retries"] = effective_max_retries
+
+        return LiteLLMProvider(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            timeout=client_kwargs.get("timeout"),
+            max_retries=client_kwargs.get("max_retries"),
+            max_tokens=max_tokens,
+        )
+
     raise RuntimeError(
         f"Invalid AI_PROVIDER: '{provider_name}'. "
-        "Must be 'ollama', 'openai', 'kilo', 'google', or 'groq'."
+        "Must be 'ollama', 'openai', 'kilo', 'google', 'groq', or 'litellm'."
     )
 
 
