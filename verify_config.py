@@ -24,8 +24,10 @@ for var in vars_to_clear:
 # Set the environment variables for the test
 os.environ['AI_TIMEOUT'] = '30.5'
 os.environ['AI_MAX_RETRIES'] = '4'
-os.environ['RFP_AI_PROVIDER'] = 'ollama'
+os.environ['RFP_AI_PROVIDER'] = 'litellm'
 os.environ['RFP_AI_MAX_TOKENS'] = '100'
+os.environ['LITELLM_MODEL'] = 'openai/gpt-4o-mini'
+os.environ['LITELLM_API_KEY'] = 'test-key'
 os.environ['OLLAMA_MODEL'] = 'test-ollama'
 os.environ['OPENAI_API_KEY'] = 'test-openai-key'
 os.environ['OPENAI_MODEL'] = 'test-openai-model'
@@ -39,11 +41,7 @@ os.environ['GROQ_MODEL'] = 'test-groq-model'
 # Now import the factory module
 sys.path.insert(0, 'E:\\proposal-intelligence\\backend')
 from app.ai.factory import get_rfp_provider, get_provider
-from app.ai.ollama import OllamaProvider
-from app.ai.openai import OpenAIProvider
-from app.ai.kilo import KiloProvider
-from app.ai.google import GoogleProvider
-from app.ai.groq import GroqProvider
+from app.ai.litellm import LiteLLMProvider
 
 # Get the providers
 rfp_provider = get_rfp_provider()
@@ -51,7 +49,7 @@ default_provider = get_provider()  # This should use AI_PROVIDER, which is not s
 
 # Check the RFP provider (should be ollama)
 print('RFP provider type:', type(rfp_provider).__name__)
-assert isinstance(rfp_provider, OllamaProvider)
+assert isinstance(rfp_provider, LiteLLMProvider)
 print('RFP provider timeout:', rfp_provider._timeout)
 print('RFP provider max_retries:', rfp_provider._max_retries)
 print('RFP provider max_tokens:', rfp_provider._max_tokens)
@@ -61,7 +59,7 @@ assert rfp_provider._max_tokens == 100
 
 # Check the default provider (should be openai because AI_PROVIDER is not set, and the factory defaults to openai)
 print('Default provider type:', type(default_provider).__name__)
-assert isinstance(default_provider, OpenAIProvider)
+assert isinstance(default_provider, LiteLLMProvider)
 print('Default provider timeout:', default_provider._timeout)
 print('Default provider max_retries:', default_provider._max_retries)
 print('Default provider max_tokens:', default_provider._max_tokens)
