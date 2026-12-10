@@ -33,3 +33,4 @@ def health_check():
 
 # uvicorn main:app --reload
 #  python -m uvicorn main:app --reload
+# python -m pip install -r requirements.txt

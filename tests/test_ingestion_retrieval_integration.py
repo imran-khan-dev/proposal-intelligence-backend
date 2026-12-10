@@ -54,15 +54,15 @@ async def clean_tables(db_engine):
 
 @pytest.mark.asyncio
 async def test_ingestion_persists_retrievable_company_content(db_engine):
-    from app.rag.ingest import async_ingest_document
+    from app.rag.ingest import ingest_document
     from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
-    from app.rag.hybrid_retrieval import async_retrieve
+    from app.rag.hybrid_retrieval import retrieve
 
     store = PostgreSQLVectorStore(workspace_id=WS_A)
     embedder = FakeEmbedder()
     text = "Acme Corp provides secure cloud infrastructure and SOC2 compliance services."
     doc_id = "acme-knowledge"
-    count = await async_ingest_document(
+    count = await ingest_document(
         text=text,
         doc_id=doc_id,
         store=store,
@@ -73,7 +73,7 @@ async def test_ingestion_persists_retrievable_company_content(db_engine):
     )
     assert count > 0
 
-    results = await async_retrieve(
+    results = await retrieve(
         query="cloud infrastructure",
         embedder=embedder,
         store=store,
@@ -86,13 +86,13 @@ async def test_ingestion_persists_retrievable_company_content(db_engine):
 
 @pytest.mark.asyncio
 async def test_retrieved_results_preserve_source_metadata(db_engine):
-    from app.rag.ingest import async_ingest_document
+    from app.rag.ingest import ingest_document
     from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
-    from app.rag.hybrid_retrieval import async_retrieve
+    from app.rag.hybrid_retrieval import retrieve
 
     store = PostgreSQLVectorStore(workspace_id=WS_A)
     embedder = FakeEmbedder()
-    await async_ingest_document(
+    await ingest_document(
         text="Company knowledge about security controls.",
         doc_id="meta-doc",
         store=store,
@@ -102,7 +102,7 @@ async def test_retrieved_results_preserve_source_metadata(db_engine):
         source_filename="meta.txt",
     )
 
-    results = await async_retrieve(
+    results = await retrieve(
         query="security controls",
         embedder=embedder,
         store=store,
@@ -119,14 +119,14 @@ async def test_retrieved_results_preserve_source_metadata(db_engine):
 
 @pytest.mark.asyncio
 async def test_workspace_isolation(db_engine):
-    from app.rag.ingest import async_ingest_document
+    from app.rag.ingest import ingest_document
     from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
-    from app.rag.hybrid_retrieval import async_retrieve
+    from app.rag.hybrid_retrieval import retrieve
 
     store_a = PostgreSQLVectorStore(workspace_id=WS_A)
     store_b = PostgreSQLVectorStore(workspace_id=WS_B)
     embedder = FakeEmbedder()
-    await async_ingest_document(
+    await ingest_document(
         text="Workspace A secret knowledge.",
         doc_id="ws-a-doc",
         store=store_a,
@@ -135,14 +135,14 @@ async def test_workspace_isolation(db_engine):
         source_type="company_knowledge",
     )
 
-    res_a = await async_retrieve(
+    res_a = await retrieve(
         query="secret knowledge",
         embedder=embedder,
         store=store_a,
         top_k=5,
         source_type="company_knowledge",
     )
-    res_b = await async_retrieve(
+    res_b = await retrieve(
         query="secret knowledge",
         embedder=embedder,
         store=store_b,
@@ -155,13 +155,13 @@ async def test_workspace_isolation(db_engine):
 
 @pytest.mark.asyncio
 async def test_rfp_source_excluded(db_engine):
-    from app.rag.ingest import async_ingest_document
+    from app.rag.ingest import ingest_document
     from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
-    from app.rag.hybrid_retrieval import async_retrieve
+    from app.rag.hybrid_retrieval import retrieve
 
     store = PostgreSQLVectorStore(workspace_id=WS_A)
     embedder = FakeEmbedder()
-    await async_ingest_document(
+    await ingest_document(
         text="Company knowledge passage.",
         doc_id="company-doc",
         store=store,
@@ -169,7 +169,7 @@ async def test_rfp_source_excluded(db_engine):
         workspace_id=WS_A,
         source_type="company_knowledge",
     )
-    await async_ingest_document(
+    await ingest_document(
         text="RFP requirement passage.",
         doc_id="rfp-doc",
         store=store,
@@ -178,7 +178,7 @@ async def test_rfp_source_excluded(db_engine):
         source_type="rfp",
     )
 
-    results = await async_retrieve(
+    results = await retrieve(
         query="passage",
         embedder=embedder,
         store=store,
@@ -190,14 +190,14 @@ async def test_rfp_source_excluded(db_engine):
 
 @pytest.mark.asyncio
 async def test_trashed_document_excluded(db_engine):
-    from app.rag.ingest import async_ingest_document
+    from app.rag.ingest import ingest_document
     from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
-    from app.rag.hybrid_retrieval import async_retrieve
-    from app.modules.documents.service import async_trash_document
+    from app.rag.hybrid_retrieval import retrieve
+    from app.modules.documents.service import trash_document
 
     store = PostgreSQLVectorStore(workspace_id=WS_A)
     embedder = FakeEmbedder()
-    await async_ingest_document(
+    await ingest_document(
         text="Trashed company knowledge.",
         doc_id="trash-doc",
         store=store,
@@ -206,9 +206,9 @@ async def test_trashed_document_excluded(db_engine):
         source_type="company_knowledge",
     )
 
-    await async_trash_document("trash-doc", WS_A)
+    await trash_document("trash-doc", WS_A)
 
-    results = await async_retrieve(
+    results = await retrieve(
         query="trashed company",
         embedder=embedder,
         store=store,

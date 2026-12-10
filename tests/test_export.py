@@ -891,7 +891,7 @@ class TestExportController:
     @pytest.mark.asyncio
     async def test_rfp_not_found_returns_404(self):
         """Missing RFP returns 404."""
-        with patch("app.modules.drafting.controller.async_get_rfp", return_value=None):
+        with patch("app.modules.drafting.controller.get_rfp", return_value=None):
             with pytest.raises(HTTPException) as exc_info:
                 await export_rfp_controller(str(RFP_UUID), "docx")
             assert exc_info.value.status_code == 404
@@ -908,7 +908,7 @@ class TestExportController:
             "trashed_at": datetime.now(timezone.utc),
             "permanently_deleted_at": None,
         }
-        with patch("app.modules.drafting.controller.async_get_rfp", return_value=rfp_dict):
+        with patch("app.modules.drafting.controller.get_rfp", return_value=rfp_dict):
             with pytest.raises(HTTPException) as exc_info:
                 await export_rfp_controller(str(RFP_UUID), "docx")
             assert exc_info.value.status_code == 404
@@ -925,7 +925,7 @@ class TestExportController:
             "trashed_at": datetime.now(timezone.utc),
             "permanently_deleted_at": datetime.now(timezone.utc),
         }
-        with patch("app.modules.drafting.controller.async_get_rfp", return_value=rfp_dict):
+        with patch("app.modules.drafting.controller.get_rfp", return_value=rfp_dict):
             with pytest.raises(HTTPException) as exc_info:
                 await export_rfp_controller(str(RFP_UUID), "docx")
             assert exc_info.value.status_code == 404
@@ -960,7 +960,7 @@ class TestExportController:
             ],
         )
 
-        with patch("app.modules.drafting.controller.async_get_rfp", return_value=rfp_dict):
+        with patch("app.modules.drafting.controller.get_rfp", return_value=rfp_dict):
             with patch("app.modules.drafting.controller.build_export_document", return_value=export_doc):
                 with patch("app.modules.drafting.controller.render_export") as mock_render:
                     mock_render.return_value = (b"fake content", "application/pdf", "pdf")
@@ -1363,7 +1363,7 @@ class TestExportDoesNotMutate:
             ],
         )
 
-        with patch("app.modules.drafting.controller.async_get_rfp", return_value=rfp_dict):
+        with patch("app.modules.drafting.controller.get_rfp", return_value=rfp_dict):
             with patch("app.modules.drafting.controller.build_export_document", return_value=export_doc):
                 with patch("app.modules.drafting.controller.render_export") as mock_render:
                     mock_render.return_value = (b"fake content", "application/pdf", "pdf")
@@ -1391,7 +1391,7 @@ class TestNoLegacyFallback:
         """Export only works for first-class RFPs, not legacy document-only records."""
         # The export endpoint takes an RFP UUID, not a document ID
         # This is enforced by the route: /api/drafting/rfps/{rfp_id}/export
-        # If someone tries to use a document ID, the async_get_rfp will return None
+        # If someone tries to use a document ID, the get_rfp will return None
         # because no RFP row exists with that UUID
         pass  # This is a design constraint verified by the route structure
 
@@ -1404,8 +1404,8 @@ class TestCrossWorkspaceIsolation:
     @pytest.mark.asyncio
     async def test_rfp_not_found_in_wrong_workspace(self):
         """RFP in different workspace returns 404."""
-        # async_get_rfp is workspace-scoped and returns None if RFP not in workspace
-        # This is tested by the controller returning 404 when async_get_rfp returns None
+        # get_rfp is workspace-scoped and returns None if RFP not in workspace
+        # This is tested by the controller returning 404 when get_rfp returns None
         pass  # Covered by test_rfp_not_found_returns_404
 
 

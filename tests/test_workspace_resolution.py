@@ -241,7 +241,7 @@ class TestRouteIgnoresClientWorkspaceId:
                 "app.modules.documents.controller._resolve_store_and_embedder",
                 return_value=(MagicMock(), FakeEmbedder()),
             ), patch(
-                "app.modules.documents.controller.async_ingest_document_from_text",
+                "app.modules.documents.controller.ingest_document_from_text",
                 new=AsyncMock(return_value=1),
             ):
                 with TestClient(main.app) as client:

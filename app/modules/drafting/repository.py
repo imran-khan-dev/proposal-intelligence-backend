@@ -26,7 +26,7 @@ from app.modules.drafting.generation import EvidenceCitation, RequirementDraft, 
 from app.modules.drafting.retrieval import EvidencePassage
 from app.modules.drafting.schema import DraftGenerationRunRecord
 from app.modules.drafting.service import DraftingResult
-from app.modules.requirements.schema import RequirementRecord
+from app.requirements.schema import RequirementRecord
 
 
 class DraftingRepository(ABC):

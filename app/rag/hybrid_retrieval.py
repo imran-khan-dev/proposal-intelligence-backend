@@ -184,7 +184,7 @@ class HybridRetrievalService:
                 # This should not happen in normal FastAPI operation if callers use async methods
                 raise RuntimeError(
                     "BM25 index build requires async context. "
-                    "Use async_search_hybrid() instead."
+                    "Use search_hybrid() instead."
                 )
         except RuntimeError:
             raise
@@ -361,7 +361,7 @@ class HybridRetrievalService:
 
         return search_results
 
-    async def async_search_hybrid(
+    async def search_hybrid(
         self,
         query: str,
         k: int = 5,
@@ -788,7 +788,7 @@ def retrieve(
     return dense_results
 
 
-async def async_retrieve(
+async def retrieve(
     query: str,
     embedder: EmbeddingProvider,
     store: VectorStore,
@@ -821,7 +821,7 @@ async def async_retrieve(
         )
         if hybrid_service is not None:
             try:
-                return await hybrid_service.async_search_hybrid(
+                return await hybrid_service.search_hybrid(
                     query=query,
                     k=top_k,
                     workspace_id=workspace_id,

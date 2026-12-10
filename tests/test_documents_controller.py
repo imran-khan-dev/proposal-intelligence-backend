@@ -51,7 +51,7 @@ class TestIngestDocumentController:
             "app.modules.documents.controller._resolve_store_and_embedder",
             return_value=(store, embedder),
         ), patch(
-            "app.modules.documents.controller.async_ingest_document_from_text",
+            "app.modules.documents.controller.ingest_document_from_text",
             new=AsyncMock(return_value=3),
         ) as ingest_mock:
             resp = self._run(
@@ -77,7 +77,7 @@ class TestIngestDocumentController:
             "app.modules.documents.controller._resolve_store_and_embedder",
             return_value=(store, embedder),
         ), patch(
-            "app.modules.documents.controller.async_ingest_document_from_text",
+            "app.modules.documents.controller.ingest_document_from_text",
             new=AsyncMock(return_value=2),
         ) as ingest_mock:
             resp = self._run(ingest_document_controller(file))
@@ -106,7 +106,7 @@ class TestIngestDocumentController:
             "app.modules.documents.controller._resolve_store_and_embedder",
             side_effect=fake_resolve,
         ), patch(
-            "app.modules.documents.controller.async_ingest_document_from_text",
+            "app.modules.documents.controller.ingest_document_from_text",
             new=AsyncMock(return_value=2),
         ) as ingest_mock:
             resp = self._run(ingest_document_controller(file, workspace_id=TEST_WS_B_STR))
@@ -169,7 +169,7 @@ class TestListDocumentsController:
         with patch(
             "app.modules.documents.controller.get_vector_store", return_value=store
         ), patch(
-            "app.modules.documents.controller.async_list_documents",
+            "app.modules.documents.controller.list_documents",
             new=AsyncMock(return_value=expected),
         ):
             resp = asyncio.run(list_documents_controller(workspace_id=TEST_WS_STR))
@@ -185,7 +185,7 @@ class TestGetDocumentController:
         with patch(
             "app.modules.documents.controller.get_vector_store", return_value=store
         ), patch(
-            "app.modules.documents.controller.async_get_document",
+            "app.modules.documents.controller.get_document",
             new=AsyncMock(return_value=expected),
         ):
             doc = asyncio.run(get_document_controller("doc-a", workspace_id=TEST_WS_STR))
@@ -196,7 +196,7 @@ class TestGetDocumentController:
         with patch(
             "app.modules.documents.controller.get_vector_store", return_value=store
         ), patch(
-            "app.modules.documents.controller.async_get_document",
+            "app.modules.documents.controller.get_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -225,7 +225,7 @@ class TestGetDocumentChunksController:
         with patch(
             "app.modules.documents.controller.get_vector_store", return_value=store
         ), patch(
-            "app.modules.documents.controller.async_get_document_chunks",
+            "app.modules.documents.controller.get_document_chunks",
             new=AsyncMock(return_value=expected),
         ):
             resp = asyncio.run(get_document_chunks_controller("doc-a"))
@@ -248,7 +248,7 @@ class TestTrashDocumentController:
             "workspace_id": TEST_WS_STR,
         }
         with patch(
-            "app.modules.documents.controller.async_trash_document",
+            "app.modules.documents.controller.trash_document",
             new=AsyncMock(return_value=expected),
         ):
             resp = self._run(
@@ -262,7 +262,7 @@ class TestTrashDocumentController:
 
     def test_trash_not_found(self):
         with patch(
-            "app.modules.documents.controller.async_trash_document",
+            "app.modules.documents.controller.trash_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -274,7 +274,7 @@ class TestTrashDocumentController:
         # to return None (ineligible). The endpoint returns 404 without
         # exposing *why* the document was rejected.
         with patch(
-            "app.modules.documents.controller.async_trash_document",
+            "app.modules.documents.controller.trash_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -288,7 +288,7 @@ class TestTrashDocumentController:
     def test_trash_cross_workspace(self):
         # Service returns None for wrong workspace (ineligible), same as not found.
         with patch(
-            "app.modules.documents.controller.async_trash_document",
+            "app.modules.documents.controller.trash_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -305,7 +305,7 @@ class TestTrashDocumentController:
             "workspace_id": TEST_WS_STR,
         }
         with patch(
-            "app.modules.documents.controller.async_trash_document",
+            "app.modules.documents.controller.trash_document",
             new=AsyncMock(return_value=expected),
         ):
             resp = self._run(
@@ -318,7 +318,7 @@ class TestTrashDocumentController:
 
     def test_trash_service_error(self):
         with patch(
-            "app.modules.documents.controller.async_trash_document",
+            "app.modules.documents.controller.trash_document",
             new=AsyncMock(side_effect=RuntimeError("db down")),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -341,7 +341,7 @@ class TestRestoreDocumentController:
             "workspace_id": TEST_WS_STR,
         }
         with patch(
-            "app.modules.documents.controller.async_restore_document",
+            "app.modules.documents.controller.restore_document",
             new=AsyncMock(return_value=expected),
         ):
             resp = self._run(
@@ -364,7 +364,7 @@ class TestRestoreDocumentController:
             "workspace_id": TEST_WS_STR,
         }
         with patch(
-            "app.modules.documents.controller.async_restore_document",
+            "app.modules.documents.controller.restore_document",
             new=AsyncMock(return_value=expected),
         ):
             resp = self._run(
@@ -377,7 +377,7 @@ class TestRestoreDocumentController:
 
     def test_restore_not_found(self):
         with patch(
-            "app.modules.documents.controller.async_restore_document",
+            "app.modules.documents.controller.restore_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -388,7 +388,7 @@ class TestRestoreDocumentController:
 
     def test_restore_cross_workspace(self):
         with patch(
-            "app.modules.documents.controller.async_restore_document",
+            "app.modules.documents.controller.restore_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -401,7 +401,7 @@ class TestRestoreDocumentController:
 
     def test_restore_rfp_backed_company_document(self):
         with patch(
-            "app.modules.documents.controller.async_restore_document",
+            "app.modules.documents.controller.restore_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -417,7 +417,7 @@ class TestRestoreDocumentController:
 
     def test_restore_permanently_deleted_document(self):
         with patch(
-            "app.modules.documents.controller.async_restore_document",
+            "app.modules.documents.controller.restore_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -430,7 +430,7 @@ class TestRestoreDocumentController:
 
     def test_restore_service_error(self):
         with patch(
-            "app.modules.documents.controller.async_restore_document",
+            "app.modules.documents.controller.restore_document",
             new=AsyncMock(side_effect=RuntimeError("db down")),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -451,7 +451,7 @@ class TestPermanentlyDeleteDocumentController:
             "workspace_id": TEST_WS_STR,
         }
         with patch(
-            "app.modules.documents.controller.async_permanently_delete_document",
+            "app.modules.documents.controller.permanently_delete_document",
             new=AsyncMock(return_value=expected),
         ):
             resp = self._run(
@@ -466,7 +466,7 @@ class TestPermanentlyDeleteDocumentController:
 
     def test_permanent_delete_not_found(self):
         with patch(
-            "app.modules.documents.controller.async_permanently_delete_document",
+            "app.modules.documents.controller.permanently_delete_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -479,7 +479,7 @@ class TestPermanentlyDeleteDocumentController:
 
     def test_permanent_delete_cross_workspace(self):
         with patch(
-            "app.modules.documents.controller.async_permanently_delete_document",
+            "app.modules.documents.controller.permanently_delete_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -492,7 +492,7 @@ class TestPermanentlyDeleteDocumentController:
 
     def test_permanent_delete_rfp_backed_document(self):
         with patch(
-            "app.modules.documents.controller.async_permanently_delete_document",
+            "app.modules.documents.controller.permanently_delete_document",
             new=AsyncMock(return_value=None),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -507,7 +507,7 @@ class TestPermanentlyDeleteDocumentController:
 
     def test_permanent_delete_service_error(self):
         with patch(
-            "app.modules.documents.controller.async_permanently_delete_document",
+            "app.modules.documents.controller.permanently_delete_document",
             new=AsyncMock(side_effect=RuntimeError("db down")),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -540,7 +540,7 @@ class TestIngestSourceTypeClassification:
             "app.modules.documents.controller._resolve_store_and_embedder",
             return_value=(store, embedder),
         ), patch(
-            "app.modules.documents.controller.async_ingest_document_from_text",
+            "app.modules.documents.controller.ingest_document_from_text",
             new=AsyncMock(return_value=3),
         ) as ingest_mock:
             resp = self._run(
@@ -563,7 +563,7 @@ class TestIngestSourceTypeClassification:
             "app.modules.documents.controller._resolve_store_and_embedder",
             return_value=(store, embedder),
         ), patch(
-            "app.modules.documents.controller.async_ingest_document_from_text",
+            "app.modules.documents.controller.ingest_document_from_text",
             new=AsyncMock(return_value=2),
         ) as ingest_mock:
             resp = self._run(ingest_document_controller(file))
@@ -589,7 +589,7 @@ class TestIngestSourceTypeClassification:
             "app.modules.documents.controller._resolve_store_and_embedder",
             return_value=(store, embedder),
         ), patch(
-            "app.modules.documents.controller.async_ingest_document_from_text",
+            "app.modules.documents.controller.ingest_document_from_text",
             new=AsyncMock(return_value=2),
         ) as ingest_mock:
             resp = self._run(ingest_document_controller(file, workspace_id=TEST_WS_B_STR))

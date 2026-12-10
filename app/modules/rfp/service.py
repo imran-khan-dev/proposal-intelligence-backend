@@ -1,5 +1,4 @@
 import logging
-import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
@@ -8,28 +7,21 @@ from pypdf import PdfReader
 from sqlalchemy import select, text
 
 from app.ai.factory import get_rfp_provider
-from app.ai.embeddings import EmbeddingProvider
 from app.core.database import get_async_session_factory
-from app.core.workspace import workspace_id_str
 from app.models.document import Document
 from app.models.evaluation_run import EvaluationRun
 from app.models.extraction_run import ExtractionRun
-from app.models.requirement import Requirement
 from app.models.rfp import Rfp
-from app.modules.documents.service import (
-    async_get_document_chunks,
-    async_ingest_document_from_text,
-    derive_doc_id,
-)
 from app.requirements.repository import PostgresRequirementRepository
 from app.requirements.service import extract_from_chunks
-from app.rag.hybrid_retrieval import invalidate_hybrid_cache
-from app.rag.store import VectorRecord, VectorStore
-from app.rag.store_factory import get_vector_store
-from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
-from app.modules.rfp.schema import RFPAnalysis
 from app.rag.ingest import build_normalized_text
+from app.modules.rfp.schema import RFPAnalysis
 from app.requirements.parsing import reconstruct_pages_from_chunks
+from app.requirements.repository import RequirementRepository
+from app.requirements.schema import (
+    RequirementRecord,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -86,159 +78,12 @@ def analyze_text(rfp_text: str) -> RFPAnalysis:
         response_model=RFPAnalysis,
     )
 
-def analyze_rfp(file_path: str) -> RFPAnalysis:
-    """Extract text from a PDF and analyze it with the configured AI provider."""
-    pdf_text = extract_pdf_text(file_path)
-
-    return analyze_text(pdf_text)
-
 
 # ---------------------------------------------------------------------------
-# RFP resource management (upload / list / get)
+# RFP resource management (list / get)
 # ---------------------------------------------------------------------------
 
-async def async_upload_rfp(
-    file_content: bytes,
-    filename: str,
-    workspace_id: uuid.UUID,
-) -> dict:
-    """Upload an RFP, creating a backing Document + Rfp row and ingesting chunks.
-
-    The Document is created with ``source_type="rfp"`` so RFP content is never
-    treated as company evidence.  The Rfp row is the first-class lifecycle
-    owner; the Document is subordinate.
-
-    The Document and Rfp rows are created in a single database transaction.
-    Chunks are ingested into the vector store after the rows are flushed.
-    If ingestion fails, the database transaction is rolled back and any
-    partially written vector-store chunks are cleaned up, avoiding orphaned
-    records.
-
-    Args:
-        file_content: Raw PDF file bytes.
-        filename: Original filename, used to derive the document ID.
-        workspace_id: Workspace UUID the RFP belongs to.
-
-    Returns:
-        A dict with rfp_id, doc_id, status, processing_status, chunk_count,
-        and workspace_id.
-
-    Raises:
-        ValueError: If the PDF has no pages or no extractable text.
-        RuntimeError: If embedding or vector-store ingestion fails.
-    """
-    doc_id = derive_doc_id(filename)
-    ws_str = workspace_id_str(workspace_id)
-
-    # --- Extract pages from PDF ---
-    import tempfile
-
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
-        tmp_path = tmp_file.name
-        tmp_file.write(file_content)
-
-    try:
-        from app.rag.ingest import build_normalized_text, extract_pdf_pages
-
-        pages = extract_pdf_pages(tmp_path)
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-
-    text = build_normalized_text(pages)
-    if not text or not text.strip():
-        raise ValueError("No extractable text found in PDF")
-
-    factory = get_async_session_factory()
-    async with factory() as session:
-        # --- Create Document row (subordinate, source_type="rfp") ---
-        document = Document(
-            workspace_id=workspace_id,
-            doc_id=doc_id,
-            source_type="rfp",
-        )
-        session.add(document)
-        await session.flush()
-        await session.refresh(document)
-
-        # --- Create Rfp row (lifecycle owner) ---
-        rfp = Rfp(
-            workspace_id=workspace_id,
-            document_id=document.id,
-            title=None,
-            issuing_organization=None,
-            status="uploaded",
-            processing_status="pending",
-            analysis_metadata={},
-        )
-        session.add(rfp)
-        await session.flush()
-        await session.refresh(rfp)
-
-        # --- Ingest chunks into the vector store ---
-        store = get_vector_store()
-        if isinstance(store, PostgreSQLVectorStore):
-            store = PostgreSQLVectorStore(workspace_id=workspace_id)
-
-        from app.ai.embedding_factory import get_embedding_provider
-
-        embedder = get_embedding_provider()
-
-        try:
-            chunk_count = await async_ingest_document_from_text(
-                text=text,
-                doc_id=doc_id,
-                store=store,
-                embedder=embedder,
-                pages=pages,
-                source_filename=filename,
-                workspace_id=ws_str,
-                source_type="rfp",
-            )
-        except Exception:
-            # Ingestion failed: rollback DB to avoid orphaned Document/Rfp,
-            # and clean up any vector-store chunks that may have been added.
-            await session.rollback()
-            try:
-                await store.async_delete_by_metadata(
-                    {"doc_id": doc_id, "workspace_id": ws_str}
-                )
-            except Exception:
-                pass
-            raise
-
-        try:
-            await session.commit()
-        except Exception as commit_exc:
-            # Vector-store chunks were written but the database transaction
-            # failed to commit. Roll back the (already-failed) transaction and
-            # attempt best-effort cleanup of the vector-store chunks so they
-            # don't become orphans without a backing Document/Rfp row.
-            await session.rollback()
-            try:
-                await store.async_delete_by_metadata(
-                    {"doc_id": doc_id, "workspace_id": ws_str}
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to clean up vector-store chunks for doc_id=%s workspace_id=%s "
-                    "after database commit failure",
-                    doc_id,
-                    ws_str,
-                )
-            raise
-
-    return {
-        "rfp_id": str(rfp.id),
-        "doc_id": doc_id,
-        "status": rfp.status,
-        "processing_status": rfp.processing_status,
-        "chunk_count": chunk_count,
-        "workspace_id": ws_str,
-    }
-
-
-async def async_list_rfps(workspace_id: uuid.UUID) -> List[dict]:
+async def list_rfps(workspace_id: uuid.UUID) -> List[dict]:
     """List non-trashed, non-permanently-deleted RFPs for a workspace.
 
     Only RFPs with ``status != "trashed"`` and ``permanently_deleted_at IS NULL``
@@ -278,7 +123,7 @@ async def async_list_rfps(workspace_id: uuid.UUID) -> List[dict]:
     ]
 
 
-async def async_get_rfp(
+async def get_rfp(
     rfp_id: uuid.UUID,
     workspace_id: uuid.UUID,
 ) -> Optional[dict]:
@@ -290,6 +135,7 @@ async def async_get_rfp(
     from sqlalchemy.orm import selectinload
 
     factory = get_async_session_factory()
+    
     async with factory() as session:
         stmt = (
             select(Rfp)
@@ -324,7 +170,7 @@ async def async_get_rfp(
 # ---------------------------------------------------------------------------
 
 
-async def async_trash_rfp(
+async def trash_rfp(
     rfp_id: uuid.UUID,
     workspace_id: uuid.UUID,
 ) -> Optional[dict]:
@@ -424,7 +270,7 @@ async def async_trash_rfp(
         }
 
 
-async def async_restore_rfp(
+async def restore_rfp(
     rfp_id: uuid.UUID,
     workspace_id: uuid.UUID,
 ) -> Optional[dict]:
@@ -531,7 +377,7 @@ async def async_restore_rfp(
 # ---------------------------------------------------------------------------
 
 
-async def async_permanently_delete_rfp(
+async def permanently_delete_rfp(
     rfp_id: uuid.UUID,
     workspace_id: uuid.UUID,
 ) -> Optional[dict]:
@@ -669,8 +515,13 @@ async def async_permanently_delete_rfp(
 # RFP-scoped analysis
 # ---------------------------------------------------------------------------
 
+def analyze_rfp(file_path: str) -> RFPAnalysis:
+    """Extract text from a PDF and analyze it with the configured AI provider."""
+    pdf_text = extract_pdf_text(file_path)
 
-async def async_analyze_rfp_by_id(
+    return analyze_text(pdf_text)
+
+async def analyze_rfp_by_id(
     rfp_id: uuid.UUID,
     workspace_id: uuid.UUID,
 ) -> Optional[RFPAnalysis]:
@@ -936,6 +787,23 @@ async def async_analyze_rfp_by_id(
     return analysis
 
 
+async def list_requirements_for_rfp(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    repo: RequirementRepository,
+) -> List[RequirementRecord]:
+    """Return requirements associated with an RFP in a workspace."""
+    return await repo.list_requirements_for_rfp(workspace_id, rfp_id)
+
+async def get_requirement_for_rfp(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    requirement_key: str,
+    repo: RequirementRepository,
+) -> Optional[RequirementRecord]:
+    """Return a single requirement for an RFP, or ``None``."""
+    return await repo.get_requirement_for_rfp(workspace_id, rfp_id, requirement_key)
+
 async def _finalize_failed_run(
     repo: PostgresRequirementRepository,
     attempt_id: uuid.UUID,
@@ -953,7 +821,6 @@ async def _finalize_failed_run(
         await repo.fail_run(str(attempt_id), errors)
     except Exception:  # noqa: BLE001
         pass
-
 
 async def _set_rfp_status(
     attempt_id: uuid.UUID,
@@ -980,7 +847,6 @@ async def _set_rfp_status(
         rfp_db.analysis_metadata = metadata
         rfp_db.current_attempt_id = None
         await session.commit()
-
 
 async def _finalize_successful_run(
     repo: PostgresRequirementRepository,

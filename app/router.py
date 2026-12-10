@@ -2,7 +2,6 @@
 from fastapi import APIRouter
 
 from app.modules.documents.route import router as DocumentsRoutes
-from app.requirements.route import router as RequirementsRoutes
 from app.modules.rfp.route import router as RfpAnalyzeRoutes
 from app.modules.drafting.route import router as DraftingRoutes
 
@@ -17,14 +16,6 @@ module_routes = [
     {
         "path": "/rfp",
         "route": RfpAnalyzeRoutes,
-    },
-    {
-        "path": "/rfps",
-        "route": RfpAnalyzeRoutes,
-    },
-    {
-        "path": "/requirements",
-        "route": RequirementsRoutes,
     },
     {
         "path": "/drafting",

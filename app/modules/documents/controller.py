@@ -23,9 +23,9 @@ from app.modules.documents.service import (
     get_document_chunks,
     ingest_document_from_text,
     list_documents,
-    async_permanently_delete_document,
-    async_restore_document,
-    async_trash_document,
+    permanently_delete_document,
+    restore_document,
+    trash_document,
     derive_doc_id,
     read_text_content,
 )
@@ -287,7 +287,7 @@ async def trash_document_controller(
     ws_uuid = _resolve_workspace_id(workspace_id)
 
     try:
-        result = await async_trash_document(doc_id, ws_uuid)
+        result = await trash_document(doc_id, ws_uuid)
     except Exception as exc:
         logger.exception("Unexpected error trashing document")
         raise HTTPException(
@@ -321,7 +321,7 @@ async def restore_document_controller(
     ws_uuid = _resolve_workspace_id(workspace_id)
 
     try:
-        result = await async_restore_document(doc_id, ws_uuid)
+        result = await restore_document(doc_id, ws_uuid)
     except Exception as exc:
         logger.exception("Unexpected error restoring document")
         raise HTTPException(
@@ -356,7 +356,7 @@ async def permanently_delete_document_controller(
     ws_uuid = _resolve_workspace_id(workspace_id)
 
     try:
-        result = await async_permanently_delete_document(doc_id, ws_uuid)
+        result = await permanently_delete_document(doc_id, ws_uuid)
     except Exception as exc:
         logger.exception("Unexpected error permanently deleting document")
         raise HTTPException(

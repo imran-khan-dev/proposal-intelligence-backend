@@ -27,12 +27,12 @@ class VectorStore(ABC):
     """Abstract base class for vector stores."""
 
     @abstractmethod
-    async def async_add(self, records: List[VectorRecord]) -> None:
+    async def add(self, records: List[VectorRecord]) -> None:
         """Asynchronously add records to the store."""
         ...
 
     @abstractmethod
-    async def async_search(
+    async def search(
         self, query_embedding: List[float], k: int = 5,
         source_type: Optional[str] = None,
     ) -> List[SearchResult]:
@@ -40,17 +40,17 @@ class VectorStore(ABC):
         ...
 
     @abstractmethod
-    async def async_delete_by_metadata(self, metadata_filter: dict[str, Any]) -> int:
+    async def delete_by_metadata(self, metadata_filter: dict[str, Any]) -> int:
         """Asynchronously delete records matching a metadata filter."""
         ...
 
     @abstractmethod
-    async def async_clear(self) -> None:
+    async def clear(self) -> None:
         """Asynchronously remove all records from the store."""
         ...
 
     @abstractmethod
-    async def async_count(self) -> int:
+    async def count(self) -> int:
         """Asynchronously return the number of records in the store."""
         ...
 

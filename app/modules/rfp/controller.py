@@ -1,3 +1,4 @@
+import logging
 import os
 import tempfile
 import uuid
@@ -5,7 +6,11 @@ from typing import Optional
 
 from fastapi import HTTPException, UploadFile
 
-from app.core.workspace import resolve_workspace_id, workspace_id_str
+from app.core.database import get_async_session_factory
+from app.core.workspace import resolve_workspace_id
+from app.models.rfp import Rfp
+from sqlalchemy import select
+
 from app.modules.rfp.schema import (
     RFPAnalysis,
     RfpListResponse,
@@ -13,19 +18,30 @@ from app.modules.rfp.schema import (
     RfpResponse,
     RfpRestoreResponse,
     RfpTrashResponse,
-    RfpUploadResponse,
 )
 from app.modules.rfp.service import (
     AnalysisConflictError,
-    async_get_rfp,
-    async_list_rfps,
-    async_permanently_delete_rfp,
-    async_restore_rfp,
-    async_trash_rfp,
-    async_upload_rfp,
     analyze_rfp,
-    async_analyze_rfp_by_id,
+    analyze_rfp_by_id,
+    get_rfp,
+    list_rfps,
+    permanently_delete_rfp,
+    restore_rfp,
+    trash_rfp,
 )
+from app.requirements.repository import PostgresRequirementRepository
+from app.requirements.schema import (
+    RequirementDetailResponse,
+    RfpRequirementsListResponse,
+    SourceReference,
+)
+from app.modules.rfp.service import (
+    get_requirement_for_rfp,
+    list_requirements_for_rfp,
+)
+
+logger = logging.getLogger(__name__)
+
 
 ALLOWED_CONTENT_TYPES = {"application/pdf"}
 
@@ -40,6 +56,11 @@ def _resolve_workspace_id(workspace_id: Optional[str] = None) -> uuid.UUID:
         except (ValueError, AttributeError):
             return resolve_workspace_id()
     return resolve_workspace_id()
+
+
+# ---------------------------------------------------------------------------
+# RFP analysis controllers
+# ---------------------------------------------------------------------------
 
 
 async def analyze_rfp_controller(file: UploadFile) -> RFPAnalysis:
@@ -109,7 +130,7 @@ async def analyze_rfp_by_id_controller(
         ) from None
 
     try:
-        result = await async_analyze_rfp_by_id(rfp_uuid, ws_uuid)
+        result = await analyze_rfp_by_id(rfp_uuid, ws_uuid)
     except AnalysisConflictError as exc:
         raise HTTPException(
             status_code=409,
@@ -139,71 +160,9 @@ async def analyze_rfp_by_id_controller(
     return result
 
 
-async def upload_rfp_controller(
-    file: UploadFile, workspace_id: Optional[str] = None
-) -> RfpUploadResponse:
-    """Upload an RFP, creating a backing Document + Rfp row and ingesting chunks.
-
-    The workspace is resolved server-side; clients cannot select a workspace.
-    """
-    ws_uuid = _resolve_workspace_id(workspace_id)
-    ws_str = workspace_id_str(ws_uuid)
-
-    # --- Validate file type ---
-    if file.content_type not in ALLOWED_CONTENT_TYPES:
-        await file.close()
-        raise HTTPException(
-            status_code=415,
-            detail=(
-                "Unsupported file type. "
-                f"Expected PDF, got {file.content_type}."
-            ),
-        )
-
-    # --- Read file content ---
-    try:
-        content = await file.read()
-    except Exception as exc:
-        await file.close()
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to read uploaded file: {exc}",
-        ) from exc
-    finally:
-        await file.close()
-
-    # --- Upload via service layer ---
-    try:
-        result = await async_upload_rfp(
-            file_content=content,
-            filename=file.filename or "",
-            workspace_id=ws_uuid,
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=str(exc),
-        ) from exc
-    except RuntimeError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=str(exc),
-        ) from exc
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(
-            status_code=500,
-            detail=f"RFP upload failed: {exc}",
-        ) from exc
-
-    return RfpUploadResponse(
-        rfp_id=result["rfp_id"],
-        doc_id=result["doc_id"],
-        status=result["status"],
-        processing_status=result["processing_status"],
-        chunk_count=result["chunk_count"],
-        workspace_id=result["workspace_id"],
-    )
-
+# ---------------------------------------------------------------------------
+# RFP resource controllers (list / get)
+# ---------------------------------------------------------------------------
 
 async def list_rfps_controller(
     workspace_id: Optional[str] = None,
@@ -212,7 +171,7 @@ async def list_rfps_controller(
     ws_uuid = _resolve_workspace_id(workspace_id)
 
     try:
-        rfps = await async_list_rfps(ws_uuid)
+        rfps = await list_rfps(ws_uuid)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=500,
@@ -237,7 +196,6 @@ async def list_rfps_controller(
         ]
     )
 
-
 async def get_rfp_controller(
     rfp_id: str, workspace_id: Optional[str] = None
 ) -> RfpResponse:
@@ -253,7 +211,7 @@ async def get_rfp_controller(
         ) from None
 
     try:
-        result = await async_get_rfp(rfp_uuid, ws_uuid)
+        result = await get_rfp(rfp_uuid, ws_uuid)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=500,
@@ -280,6 +238,10 @@ async def get_rfp_controller(
     )
 
 
+# ---------------------------------------------------------------------------
+# RFP lifecycle controllers (trash / restore / permanent delete)
+# ---------------------------------------------------------------------------
+
 async def trash_rfp_controller(
     rfp_id: str, workspace_id: Optional[str] = None
 ) -> RfpTrashResponse:
@@ -300,7 +262,7 @@ async def trash_rfp_controller(
         ) from None
 
     try:
-        result = await async_trash_rfp(rfp_uuid, ws_uuid)
+        result = await trash_rfp(rfp_uuid, ws_uuid)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=500,
@@ -324,7 +286,6 @@ async def trash_rfp_controller(
         workspace_id=result["workspace_id"],
     )
 
-
 async def restore_rfp_controller(
     rfp_id: str, workspace_id: Optional[str] = None
 ) -> RfpRestoreResponse:
@@ -345,7 +306,7 @@ async def restore_rfp_controller(
         ) from None
 
     try:
-        result = await async_restore_rfp(rfp_uuid, ws_uuid)
+        result = await restore_rfp(rfp_uuid, ws_uuid)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=500,
@@ -370,7 +331,6 @@ async def restore_rfp_controller(
         workspace_id=result["workspace_id"],
     )
 
-
 async def permanently_delete_rfp_controller(
     rfp_id: str, workspace_id: Optional[str] = None
 ) -> RfpPermanentDeleteResponse:
@@ -391,7 +351,7 @@ async def permanently_delete_rfp_controller(
         ) from None
 
     try:
-        result = await async_permanently_delete_rfp(rfp_uuid, ws_uuid)
+        result = await permanently_delete_rfp(rfp_uuid, ws_uuid)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=500,
@@ -410,3 +370,56 @@ async def permanently_delete_rfp_controller(
         deleted=result["deleted"],
         workspace_id=result["workspace_id"],
     )
+
+
+# ---------------------------------------------------------------------------
+# RFP requirements controllers
+# ---------------------------------------------------------------------------
+
+
+async def _validate_rfp_access(rfp_id: str, workspace_id):
+    try:
+        rfp_uuid = uuid.UUID(rfp_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=404, detail=f"RFP '{rfp_id}' not found") from None
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = select(Rfp).where(Rfp.id == rfp_uuid, Rfp.workspace_id == workspace_id)
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+    if rfp is None:
+        raise HTTPException(status_code=404, detail=f"RFP '{rfp_id}' not found")
+    if rfp.status == "trashed" or rfp.permanently_deleted_at is not None:
+        raise HTTPException(status_code=404, detail=f"RFP '{rfp_id}' not found")
+    return rfp_uuid
+
+async def list_rfps_requirements_controller(rfp_id: str, workspace_id: Optional[str] = None):
+    ws_uuid = _resolve_workspace_id(workspace_id)
+    await _validate_rfp_access(rfp_id, ws_uuid)
+    repo = PostgresRequirementRepository()
+    try:
+        requirements = await list_requirements_for_rfp(uuid.UUID(rfp_id), ws_uuid, repo)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Failed to list requirements for RFP %s", rfp_id)
+        raise HTTPException(status_code=500, detail=f"Failed to list requirements: {exc}") from exc
+    return RfpRequirementsListResponse(rfp_id=rfp_id, requirements=requirements)
+
+async def get_rfp_requirement_controller(rfp_id: str, requirement_key: str, workspace_id: Optional[str] = None):
+    ws_uuid = _resolve_workspace_id(workspace_id)
+    await _validate_rfp_access(rfp_id, ws_uuid)
+    repo = PostgresRequirementRepository()
+    try:
+        record = await get_requirement_for_rfp(uuid.UUID(rfp_id), ws_uuid, requirement_key, repo)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Failed to get requirement %s for RFP %s", requirement_key, rfp_id)
+        raise HTTPException(status_code=500, detail=f"Failed to get requirement: {exc}") from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"Requirement '{requirement_key}' not found for RFP '{rfp_id}'")
+    source = SourceReference(
+        doc_id=record.doc_id,
+        source_filename=None,
+        page_number=record.page_number,
+        character_start=record.character_start,
+        character_end=record.character_end,
+    )
+    return RequirementDetailResponse(requirement=record, source=source)

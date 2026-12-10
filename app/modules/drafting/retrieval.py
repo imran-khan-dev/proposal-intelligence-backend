@@ -14,7 +14,7 @@ from typing import List, Optional
 from app.ai.embeddings import EmbeddingProvider
 from app.ai.embedding_factory import get_embedding_provider
 from app.core.workspace import resolve_workspace_id
-from app.rag.hybrid_retrieval import retrieve, async_retrieve
+from app.rag.hybrid_retrieval import retrieve, retrieve
 from app.rag.store import SearchResult, VectorStore
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
@@ -227,7 +227,7 @@ async def retrieve_evidence_for_requirement_async(
     try:
         # Retrieve using the async hybrid retrieval pipeline.
         # The source-type filter guarantees only company knowledge is searched.
-        results = await async_retrieve(
+        results = await retrieve(
             query=query,
             embedder=embedder,
             store=store,

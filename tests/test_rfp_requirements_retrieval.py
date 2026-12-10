@@ -21,10 +21,12 @@ from fastapi import HTTPException
 
 from fixtures import rfp_fixtures as fx
 from app.requirements.controller import (
-    get_rfp_requirement_controller,
-    list_rfps_requirements_controller,
     list_requirements_controller,
     extract_requirements_controller,
+)
+from app.modules.rfp.controller import (
+    get_rfp_requirement_controller,
+    list_rfps_requirements_controller,
 )
 from app.requirements.repository import InMemoryRequirementRepository
 from app.requirements.schema import (
@@ -102,14 +104,14 @@ def _patch_validation(raise_404: bool = False, rfp_id: uuid.UUID = RFP_1):
         return rfp_id
 
     return patch(
-        "app.requirements.controller._validate_rfp_access",
+        "app.modules.rfp.controller._validate_rfp_access",
         new=_validate,
     )
 
 
 def _patch_common(repo):
     return patch(
-        "app.requirements.controller.PostgresRequirementRepository",
+        "app.modules.rfp.controller.PostgresRequirementRepository",
         return_value=repo,
     )
 
@@ -274,10 +276,10 @@ class TestExistingEndpointsUnchanged:
             for p in pages
         ]
         with patch(
-            "app.requirements.controller.PostgresRequirementRepository",
+            "app.modules.rfp.controller.PostgresRequirementRepository",
             return_value=repo,
         ), patch(
-            "app.requirements.controller.async_get_document_chunks",
+            "app.requirements.controller.get_document_chunks",
             new=AsyncMock(return_value=chunks),
         ), patch(
             "app.requirements.controller._scoped_store",

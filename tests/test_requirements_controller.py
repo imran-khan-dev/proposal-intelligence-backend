@@ -53,7 +53,7 @@ def _patch_common(repo, chunks):
             return_value=repo,
         ),
         patch(
-            "app.requirements.controller.async_get_document_chunks",
+            "app.requirements.controller.get_document_chunks",
             new=AsyncMock(return_value=chunks),
         ),
         patch(

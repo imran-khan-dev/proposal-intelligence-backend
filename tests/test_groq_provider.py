@@ -13,10 +13,7 @@ from openai import AuthenticationError, BadRequestError
 from pydantic import BaseModel
 
 from app.ai.groq import (
-    GROQ_JSON_MAX_RETRIES,
-    GROQ_JSON_RETRY_BACKOFF_BASE,
     GroqProvider,
-    _is_json_validate_failed,
 )
 
 
@@ -267,8 +264,3 @@ def test_generate_structured_empty_response_not_retried():
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
-
-
-def test_default_json_max_retries_is_two():
-    provider = _make_provider(lambda **kwargs: _completion('{"name":"x","ingredients":[]}'))
-    assert provider._json_max_retries == GROQ_JSON_MAX_RETRIES

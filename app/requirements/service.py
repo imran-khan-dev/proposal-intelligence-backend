@@ -152,16 +152,6 @@ async def list_requirements(
     return await repo.list_requirements(workspace_id, doc_id)
 
 
-async def get_requirement(
-    doc_id: str,
-    requirement_key: str,
-    workspace_id: uuid.UUID,
-    repo: RequirementRepository,
-) -> Optional[RequirementRecord]:
-    """Return a single requirement by key, or ``None``."""
-    return await repo.get_requirement(workspace_id, doc_id, requirement_key)
-
-
 async def get_status(
     doc_id: str,
     workspace_id: uuid.UUID,

@@ -130,7 +130,7 @@ class PostgreSQLVectorStore(VectorStore):
 
     # --- Async methods (primary implementation) ---
 
-    async def async_add(self, records: List[VectorRecord]) -> None:
+    async def add(self, records: List[VectorRecord]) -> None:
         """Add records to the store asynchronously."""
         if not records:
             return
@@ -186,7 +186,7 @@ class PostgreSQLVectorStore(VectorStore):
 
             await session.commit()
 
-    async def async_search(
+    async def search(
         self, query_embedding: List[float], k: int = 5,
         source_type: Optional[str] = None,
     ) -> List[SearchResult]:
@@ -249,7 +249,7 @@ class PostgreSQLVectorStore(VectorStore):
 
             return search_results
 
-    async def async_delete_by_metadata(self, metadata_filter: dict[str, Any]) -> int:
+    async def delete_by_metadata(self, metadata_filter: dict[str, Any]) -> int:
         """Delete records matching a metadata filter asynchronously.
 
         Deletions are scoped to this store's workspace.
@@ -302,7 +302,7 @@ class PostgreSQLVectorStore(VectorStore):
                 await session.commit()
                 return deleted
 
-    async def async_clear(self) -> None:
+    async def clear(self) -> None:
         """Remove all records for the current workspace asynchronously."""
         async with self._session_factory() as session:
             # Delete all chunks for workspace's documents
@@ -323,7 +323,7 @@ class PostgreSQLVectorStore(VectorStore):
 
             await session.commit()
 
-    async def async_count(self) -> int:
+    async def count(self) -> int:
         """Return the number of records for the current workspace asynchronously."""
         async with self._session_factory() as session:
             stmt = select(func.count(DocumentChunk.id)).where(
@@ -338,7 +338,7 @@ class PostgreSQLVectorStore(VectorStore):
 
     # --- Document query operations (list / get / get-chunks) ---
 
-    async def async_list_documents(
+    async def list_documents(
         self, workspace_id: Optional[str] = None
     ) -> List[dict]:
         """List ingested documents in this workspace."""
@@ -367,7 +367,7 @@ class PostgreSQLVectorStore(VectorStore):
 
         return _summarize_chunks(chunks)
 
-    async def async_get_document(
+    async def get_document(
         self, doc_id: str, workspace_id: Optional[str] = None
     ) -> Optional[dict]:
         """Get metadata for a single document within this workspace."""
@@ -402,7 +402,7 @@ class PostgreSQLVectorStore(VectorStore):
                 return summary
         return None
 
-    async def async_get_document_chunks(
+    async def get_document_chunks(
         self, doc_id: str, workspace_id: Optional[str] = None
     ) -> List[dict]:
         """Get all chunks for a document with their source references."""
