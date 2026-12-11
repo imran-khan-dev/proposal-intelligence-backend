@@ -22,6 +22,7 @@ from app.modules.rfp.controller import (
 )
 from app.modules.rfp.schema import (
     RFPAnalysis,
+    RfpAnalyzeResponse,
     RfpListResponse,
     RfpPermanentDeleteResponse,
     RfpResponse,
@@ -81,11 +82,11 @@ async def get_rfp_requirement_route(
         rfp_id, requirement_key, workspace_id=workspace_id
     )
 
-@router.post("/analyze", response_model=RFPAnalysis)
+@router.post("/analyze", response_model=RfpAnalyzeResponse)
 async def analyze_rfp_route(
     file: UploadFile = File(...),
-) -> RFPAnalysis:
-    """Analyze an uploaded RFP PDF and return structured results."""
+) -> RfpAnalyzeResponse:
+    """Analyze an uploaded RFP PDF, persist it, and return structured results with RFP ID."""
     return await analyze_rfp_controller(file)
 
 

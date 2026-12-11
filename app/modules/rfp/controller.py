@@ -18,10 +18,12 @@ from app.modules.rfp.schema import (
     RfpResponse,
     RfpRestoreResponse,
     RfpTrashResponse,
+    RfpAnalyzeResponse,
 )
 from app.modules.rfp.service import (
     AnalysisConflictError,
     analyze_rfp,
+    analyze_rfp_async,
     analyze_rfp_by_id,
     get_rfp,
     list_rfps,
@@ -63,8 +65,8 @@ def _resolve_workspace_id(workspace_id: Optional[str] = None) -> uuid.UUID:
 # ---------------------------------------------------------------------------
 
 
-async def analyze_rfp_controller(file: UploadFile) -> RFPAnalysis:
-    """Validate the upload and coordinate RFP analysis."""
+async def analyze_rfp_controller(file: UploadFile) -> RfpAnalyzeResponse:
+    """Validate the upload, persist the RFP, and coordinate RFP analysis."""
 
     if file.content_type not in ALLOWED_CONTENT_TYPES:
         await file.close()
@@ -99,7 +101,25 @@ async def analyze_rfp_controller(file: UploadFile) -> RFPAnalysis:
             ) from exc
 
         try:
-            return analyze_rfp(temp_path)
+            # Resolve workspace
+            ws_uuid = _resolve_workspace_id()
+            
+            # Call the async service function that persists everything
+            analysis, rfp_id, doc_id = await analyze_rfp_async(
+                file_path=temp_path,
+                workspace_id=ws_uuid,
+                source_filename=file.filename or "rfp.pdf",
+            )
+
+            # Return the new response model with rfp_id
+            return RfpAnalyzeResponse(
+                rfp_id=str(rfp_id),
+                doc_id=doc_id,
+                analysis=analysis,
+                status="uploaded",
+                processing_status="completed",
+                workspace_id=str(ws_uuid),
+            )
         except Exception as exc:
             print("error", exc)
             from app.ai.error_handling import handle_ai_exception

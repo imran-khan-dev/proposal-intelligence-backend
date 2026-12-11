@@ -7,14 +7,24 @@ from pypdf import PdfReader
 from sqlalchemy import select, text
 
 from app.ai.factory import get_rfp_provider
+from app.ai.embedding_factory import get_embedding_provider
+from app.ai.embeddings import EmbeddingProvider
 from app.core.database import get_async_session_factory
+from app.core.workspace import resolve_workspace_id
 from app.models.document import Document
 from app.models.evaluation_run import EvaluationRun
 from app.models.extraction_run import ExtractionRun
 from app.models.rfp import Rfp
+from app.rag.hybrid_retrieval import invalidate_hybrid_cache
+from app.rag.ingest import (
+    build_normalized_text,
+    chunk_pages,
+    extract_pdf_pages,
+)
+from app.rag.store_factory import get_vector_store
+from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 from app.requirements.repository import PostgresRequirementRepository
 from app.requirements.service import extract_from_chunks
-from app.rag.ingest import build_normalized_text
 from app.modules.rfp.schema import RFPAnalysis
 from app.requirements.parsing import reconstruct_pages_from_chunks
 from app.requirements.repository import RequirementRepository
@@ -77,6 +87,285 @@ def analyze_text(rfp_text: str) -> RFPAnalysis:
         user_text=user_content,
         response_model=RFPAnalysis,
     )
+
+
+# ---------------------------------------------------------------------------
+# RFP Analyze with Persistence (upload + analyze)
+# ---------------------------------------------------------------------------
+
+async def analyze_rfp_async(
+    file_path: str,
+    workspace_id: uuid.UUID,
+    source_filename: str,
+) -> tuple[RFPAnalysis, uuid.UUID]:
+    """Upload, persist, and analyze an RFP document.
+
+    This function:
+    1. Creates a Document record with source_type="rfp"
+    2. Creates an Rfp record linked to the Document
+    3. Ingests the document into the vector store (chunks + embeddings)
+    4. Runs AI analysis
+    5. Extracts and persists requirements
+    6. Updates RFP processing_status and analysis_metadata
+
+    If analysis fails after initial persistence, the Document and Rfp records
+    are retained with processing_status="failed" so the user can retry without
+    re-uploading.
+
+    Args:
+        file_path: Path to the uploaded PDF file.
+        workspace_id: Workspace UUID.
+        source_filename: Original filename of the uploaded PDF.
+
+    Returns:
+        Tuple of (RFPAnalysis, rfp_id).
+
+    Raises:
+        ValueError: If PDF has no extractable text.
+        RuntimeError: If AI provider or embedding fails.
+    """
+    # Generate unique doc_id for this upload
+    doc_id = str(uuid.uuid4())
+    rfp_id = uuid.uuid4()
+
+    # Extract pages from PDF first (needed for both ingestion and analysis)
+    pages = extract_pdf_pages(file_path)
+    if not pages:
+        raise ValueError("PDF contains no pages")
+
+    # Build normalized text for AI analysis
+    text = build_normalized_text(pages)
+    if not text or not text.strip():
+        raise ValueError("No extractable text found in PDF")
+
+    factory = get_async_session_factory()
+
+    # --- Step 1: Create Document and Rfp records ---
+    async with factory() as session:
+        document = Document(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            source_type="rfp",
+            source_filename=source_filename,
+            title=source_filename,  # Use filename as initial title
+        )
+        session.add(document)
+        await session.flush()
+
+        rfp = Rfp(
+            id=rfp_id,
+            workspace_id=workspace_id,
+            title=source_filename,
+            document_id=document.id,
+            status="uploaded",
+            processing_status="pending",
+            analysis_metadata={},
+        )
+        session.add(rfp)
+        await session.commit()
+        await session.refresh(document)
+        await session.refresh(rfp)
+
+    doc_db_id = document.id
+
+    # --- Step 2: Ingest document into vector store ---
+    try:
+        # Get workspace-scoped vector store and embedder
+        store = get_vector_store()
+        if isinstance(store, PostgreSQLVectorStore):
+            store = PostgreSQLVectorStore(workspace_id=workspace_id)
+        embedder = get_embedding_provider()
+
+        # Convert pages to chunk dicts for ingestion
+        # We'll use the existing ingest_document function which handles chunking + embedding
+        from app.rag.ingest import _ingest_document_async
+
+        await _ingest_document_async(
+            text=text,
+            doc_id=doc_id,
+            store=store,
+            embedder=embedder,
+            pages=pages,
+            source_filename=source_filename,
+            workspace_id=str(workspace_id),
+            source_type="rfp",
+        )
+    except Exception as exc:
+        # Ingestion failed - mark RFP as failed and re-raise
+        await _set_rfp_failed(rfp_id, workspace_id, f"INGESTION_FAILED: {exc}")
+        raise RuntimeError(f"Document ingestion failed: {exc}") from exc
+
+    # --- Step 3: Run AI analysis ---
+    try:
+        analysis = analyze_text(text)
+    except Exception as exc:
+        # AI analysis failed - mark RFP as failed but keep Document/Rfp records
+        await _set_rfp_failed(rfp_id, workspace_id, f"ANALYSIS_FAILED: {exc}")
+        raise RuntimeError(f"AI analysis failed: {exc}") from exc
+
+    # --- Step 4: Extract and persist requirements ---
+    try:
+        repo = PostgresRequirementRepository()
+
+        # Get chunks from the vector store for requirement extraction
+        from app.models.document_chunk import DocumentChunk
+        from app.models.document import Document as DocumentModel
+
+        async with factory() as session:
+            stmt = (
+                select(DocumentChunk)
+                .join(DocumentModel, DocumentChunk.document_id == DocumentModel.id)
+                .where(
+                    DocumentModel.workspace_id == workspace_id,
+                    DocumentModel.doc_id == doc_id,
+                    DocumentModel.id == doc_db_id,
+                )
+                .order_by(DocumentChunk.chunk_index)
+            )
+            result = await session.execute(stmt)
+            chunks = result.scalars().all()
+
+        if not chunks:
+            await _set_rfp_failed(rfp_id, workspace_id, "NO_CHUNKS_FOUND")
+            raise ValueError("No chunks found after ingestion")
+
+        # Convert chunks to format expected by extract_from_chunks
+        chunk_dicts = [
+            {
+                "chunk_id": str(chunk.id),
+                "doc_id": doc_id,
+                "chunk_index": chunk.chunk_index,
+                "text": chunk.text,
+                "page_number": chunk.chunk_metadata.get("page_number", 1),
+                "character_start": chunk.chunk_metadata.get("character_start"),
+                "character_end": chunk.chunk_metadata.get("character_end"),
+                "source_filename": chunk.chunk_metadata.get("source_filename"),
+            }
+            for chunk in chunks
+        ]
+
+        # Create an ExtractionRun for this analysis attempt
+        attempt_id = uuid.uuid4()
+        initiated_at = datetime.now(timezone.utc)
+
+        async with factory() as session:
+            run = ExtractionRun(
+                id=attempt_id,
+                workspace_id=workspace_id,
+                rfp_id=rfp_id,
+                document_id=doc_db_id,
+                doc_id=doc_id,
+                status="running",
+                requirement_count=0,
+                errors=[],
+                initiated_at=initiated_at,
+            )
+            session.add(run)
+            # Update RFP with current attempt
+            stmt = select(Rfp).where(Rfp.id == rfp_id)
+            result = await session.execute(stmt)
+            rfp_db = result.scalar_one_or_none()
+            if rfp_db:
+                rfp_db.current_attempt_id = attempt_id
+                rfp_db.processing_status = "analyzing"
+            await session.commit()
+
+        # Extract requirements using the existing pipeline
+        await extract_from_chunks(
+            doc_id=doc_id,
+            chunks=chunk_dicts,
+            workspace_id=workspace_id,
+            repo=repo,
+            filename=source_filename,
+            document_id=doc_db_id,
+            rfp_id=rfp_id,
+            run_id=str(attempt_id),
+        )
+
+        # --- Step 5: Mark success and update RFP ---
+        await _finalize_rfp_success(
+            repo=repo,
+            attempt_id=attempt_id,
+            initiated_at=initiated_at,
+            requirement_count=len(analysis.requirements),
+            rfp_id=rfp_id,
+            workspace_id=workspace_id,
+            analysis=analysis,
+        )
+
+    except Exception as exc:
+        # Requirement extraction failed - mark RFP as failed
+        await _set_rfp_failed(rfp_id, workspace_id, f"EXTRACTION_FAILED: {exc}")
+        raise RuntimeError(f"Requirement extraction failed: {exc}") from exc
+
+    return analysis, rfp_id, doc_id
+
+
+async def _set_rfp_failed(
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    error_code: str,
+) -> None:
+    """Mark RFP as failed with error metadata."""
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = select(Rfp).where(Rfp.id == rfp_id)
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+        if rfp:
+            rfp.processing_status = "failed"
+            rfp.analysis_metadata = {
+                "error_code": error_code,
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            rfp.current_attempt_id = None
+            await session.commit()
+
+
+async def _finalize_rfp_success(
+    repo: PostgresRequirementRepository,
+    attempt_id: uuid.UUID,
+    initiated_at: datetime,
+    requirement_count: int,
+    rfp_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    analysis: RFPAnalysis,
+) -> None:
+    """Mark extraction run as completed and RFP as analyzed."""
+    try:
+        await repo.complete_run(str(attempt_id), requirement_count)
+    except Exception:
+        pass
+
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = select(Rfp).where(Rfp.id == rfp_id).with_for_update()
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+        if rfp and rfp.current_attempt_id == attempt_id:
+            rfp.processing_status = "completed"
+            rfp.analysis_metadata = {
+                "title": analysis.title,
+                "client": analysis.client,
+                "deadline": analysis.deadline,
+                "budget": analysis.budget,
+                "requirement_count": len(analysis.requirements),
+                "deliverable_count": len(analysis.deliverables),
+                "evaluation_criteria_count": len(analysis.evaluation_criteria),
+                "submission_requirement_count": len(analysis.submission_requirements),
+                "analyzed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            rfp.current_attempt_id = None
+            # Update title and issuing_organization from analysis if available
+            if analysis.title:
+                rfp.title = analysis.title
+            if analysis.client:
+                rfp.issuing_organization = analysis.client
+            # Also update the backing Document's title
+            if rfp.document:
+                if analysis.title:
+                    rfp.document.title = analysis.title
+            await session.commit()
 
 
 # ---------------------------------------------------------------------------

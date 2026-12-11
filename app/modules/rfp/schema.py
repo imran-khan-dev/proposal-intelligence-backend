@@ -15,6 +15,19 @@ class RFPAnalysis(BaseModel):
     submission_requirements: list[str] = []
 
 
+class RfpAnalyzeResponse(BaseModel):
+    """Response body for POST /api/rfp/analyze."""
+
+    rfp_id: str = Field(..., description="RFP identifier")
+    doc_id: str = Field(..., description="Backing document ID")
+    analysis: RFPAnalysis = Field(..., description="Structured RFP analysis")
+    status: str = Field(..., description="RFP lifecycle status")
+    processing_status: str = Field(..., description="Analysis pipeline status")
+    workspace_id: Optional[str] = Field(
+        None, description="Workspace the RFP belongs to"
+    )
+
+
 class RfpResponse(BaseModel):
     """Response body for RFP detail retrieval."""
 
