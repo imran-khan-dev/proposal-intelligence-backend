@@ -24,7 +24,10 @@ from app.models.drafting import (
 )
 from app.modules.drafting.generation import EvidenceCitation, RequirementDraft, UncertaintyLevel
 from app.modules.drafting.retrieval import EvidencePassage
-from app.modules.drafting.schema import DraftGenerationRunRecord
+from app.modules.drafting.schema import (
+    DraftGenerationRunRecord,
+    EvidenceRetrievalRunRecord,
+)
 from app.modules.drafting.service import DraftingResult
 from app.requirements.schema import RequirementRecord
 
@@ -152,19 +155,6 @@ class DraftingRepository(ABC):
 from pydantic import BaseModel, Field
 from typing import List, Optional
 from datetime import datetime
-
-
-class EvidenceRetrievalRunRecord(BaseModel):
-    run_id: uuid.UUID
-    workspace_id: uuid.UUID
-    requirement_id: uuid.UUID
-    query_text: str
-    status: str
-    evidence_count: int
-    errors: List[str] = Field(default_factory=list)
-    created_at: datetime
-    updated_at: datetime
-    evaluation_run_id: Optional[uuid.UUID] = None
 
 
 class EvidenceRecordRecord(BaseModel):

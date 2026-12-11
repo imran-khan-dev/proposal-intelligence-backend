@@ -188,6 +188,18 @@ class EvidenceRetrievalRunRecord(BaseModel):
     evaluation_run_id: Optional[UUID] = Field(None, description="Parent evaluation run ID")
 
 
+def apply_legacy_integrity_fallback(record: DraftGenerationRunRecord) -> DraftGenerationRunRecord:
+    """Return a copy of the record with LEGACY_UNVERIFIED fallback for None integrity.
+
+    Preserves all non-null integrity values exactly. Legacy draft records with
+    NULL integrity in the database are represented as legacy_unverified in the
+    API response, both at the requirement level and in the nested draft_run.
+    """
+    if record.integrity is None:
+        return record.model_copy(update={"integrity": LEGACY_UNVERIFIED})
+    return record
+
+
 class EvidenceRecordResponse(BaseModel):
     """A persisted evidence record."""
 

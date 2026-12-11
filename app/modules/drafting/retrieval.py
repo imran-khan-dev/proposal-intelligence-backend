@@ -13,8 +13,7 @@ from typing import List, Optional
 
 from app.ai.embeddings import EmbeddingProvider
 from app.ai.embedding_factory import get_embedding_provider
-from app.core.workspace import resolve_workspace_id
-from app.rag.hybrid_retrieval import retrieve, retrieve
+from app.rag.hybrid_retrieval import retrieve
 from app.rag.store import SearchResult, VectorStore
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
@@ -113,7 +112,7 @@ def _search_result_to_passage(
     )
 
 
-def retrieve_evidence_for_requirement(
+async def retrieve_evidence_for_requirement(
     requirement_text: str,
     workspace_id: uuid.UUID,
     embedder: EmbeddingProvider,
@@ -162,7 +161,7 @@ def retrieve_evidence_for_requirement(
         # Retrieve using the existing retrieval pipeline. The source-type
         # filter guarantees only company knowledge is searched, independent of
         # document ID naming, so RFP source passages can never be returned.
-        results = retrieve(
+        results = await retrieve(
             query=query,
             embedder=embedder,
             store=store,

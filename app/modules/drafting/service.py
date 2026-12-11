@@ -112,7 +112,7 @@ async def draft_for_requirement(
     )
 
     # Retrieve evidence
-    passages = retrieve_evidence_for_requirement(
+    passages = await retrieve_evidence_for_requirement(
         requirement_text=requirement.text,
         workspace_id=workspace_id,
         embedder=embedder,
