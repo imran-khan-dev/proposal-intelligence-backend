@@ -8,17 +8,13 @@ from sqlalchemy import select, text
 
 from app.ai.factory import get_rfp_provider
 from app.ai.embedding_factory import get_embedding_provider
-from app.ai.embeddings import EmbeddingProvider
 from app.core.database import get_async_session_factory
-from app.core.workspace import resolve_workspace_id
 from app.models.document import Document
 from app.models.evaluation_run import EvaluationRun
 from app.models.extraction_run import ExtractionRun
 from app.models.rfp import Rfp
-from app.rag.hybrid_retrieval import invalidate_hybrid_cache
 from app.rag.ingest import (
     build_normalized_text,
-    chunk_pages,
     extract_pdf_pages,
 )
 from app.rag.store_factory import get_vector_store
