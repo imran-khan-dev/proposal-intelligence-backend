@@ -20,7 +20,6 @@ class Rfp(Base):
     __tablename__ = "rfps"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
     title: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     issuing_organization: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     document_id: Mapped[Optional[uuid.UUID]] = mapped_column(

@@ -62,12 +62,10 @@ class VectorStore(ABC):
 
 
 def _document_summaries_from_records(
-    records: List[VectorRecord], workspace_id: Optional[str] = None
-) -> List[dict]:
+    records: List[VectorRecord]) -> List[dict]:
     """Aggregate VectorRecords into per-document summaries.
 
-    Groups records by ``doc_id`` and optionally filters by workspace id stored
-    in chunk metadata.
+    Groups records by ``doc_id``.
     """
     from collections import OrderedDict
 
@@ -76,8 +74,6 @@ def _document_summaries_from_records(
         doc_id = record.metadata.get("doc_id")
         if doc_id is None:
             continue
-        if workspace_id is not None and record.metadata.get("workspace_id") != workspace_id:
-            continue
         if doc_id not in docs:
             docs[doc_id] = {
                 "doc_id": doc_id,
@@ -85,7 +81,6 @@ def _document_summaries_from_records(
                 "title": record.metadata.get("title")
                 or record.metadata.get("source_filename"),
                 "chunk_count": 0,
-                "workspace_id": record.metadata.get("workspace_id"),
                 "pages": set(),
             }
         entry = docs[doc_id]
@@ -102,16 +97,10 @@ def _document_summaries_from_records(
 
 
 def _chunk_records_to_dicts(
-    records: List[VectorRecord], workspace_id: Optional[str] = None
-) -> List[dict]:
-    """Convert VectorRecords to source-reference chunk dicts.
-
-    Optionally filters by workspace id stored in chunk metadata.
-    """
+    records: List[VectorRecord]) -> List[dict]:
+    """Convert VectorRecords to source-reference chunk dicts."""
     result: List[dict] = []
     for record in records:
-        if workspace_id is not None and record.metadata.get("workspace_id") != workspace_id:
-            continue
         result.append(
             {
                 "chunk_id": record.id,
@@ -124,7 +113,6 @@ def _chunk_records_to_dicts(
                 "character_end": record.metadata.get("character_end"),
                 "section_path": record.metadata.get("section_path"),
                 "source_filename": record.metadata.get("source_filename"),
-                "workspace_id": record.metadata.get("workspace_id"),
                 "metadata": record.metadata,
             }
         )

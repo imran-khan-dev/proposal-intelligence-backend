@@ -31,13 +31,16 @@ from app.modules.drafting.service import draft_for_requirement
 from app.modules.drafting.verification import (
     REASON_EVIDENCE_ID_NOT_FOUND,
     REASON_VERIFIED,
-    REASON_WRONG_WORKSPACE,
     CitationVerificationResult,
 )
+from app.modules.drafting.semantic_verification import (
+    SemanticSupportStatus,
+    SemanticVerificationModel,
+)
 from app.requirements.schema import RequirementRecord
-from app.rag.store import InMemoryVectorStore, VectorRecord
+from app.rag.store import VectorRecord
+from tests.fakes import InMemoryVectorStore
 
-WS_A = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
 
 
 def _passage(chunk_id="chunk_1", text="Our platform supports SAML 2.0 single sign-on."):
@@ -53,8 +56,7 @@ def _passage(chunk_id="chunk_1", text="Our platform supports SAML 2.0 single sig
         character_start=0,
         character_end=len(text),
         section_path="2.1",
-        metadata={"doc_id": "comp_doc", "source_type": "company_knowledge",
-                  "workspace_id": str(WS_A)},
+            metadata={"doc_id": "comp_doc", "source_type": "company_knowledge"},
     )
 
 
@@ -62,7 +64,6 @@ def _verified(evidence_id="chunk_1"):
     return CitationVerificationResult(
         evidence_id=evidence_id, excerpt="SAML 2.0 single sign-on",
         verified=True, reason=REASON_VERIFIED, source_doc_id="comp_doc",
-        workspace_id=str(WS_A),
     )
 
 
@@ -181,15 +182,6 @@ class TestAssessmentStatuses:
         assert result.status == ComplianceStatus.NEEDS_REVIEW
         assert provider.calls == 0
 
-    def test_wrong_workspace_citation_cannot_support_compliance(self):
-        provider = _AssessmentProvider("compliant")
-        draft = _draft(
-            citations=[EvidenceCitation("chunk_1", "SAML 2.0 single sign-on", 0.9)],
-            verifications=[_failed("chunk_1", REASON_WRONG_WORKSPACE)],
-        )
-        result = assess_requirement_compliance(draft, provider)
-        assert result.status == ComplianceStatus.NEEDS_REVIEW
-        assert provider.calls == 0
 
     def test_invalid_status_defaults_needs_review(self):
         provider = _AssessmentProvider("maybe")
@@ -286,7 +278,7 @@ class TestAssessmentPersistence:
         draft.compliance_rationale = "Verified evidence meets the requirement."
 
         repo = InMemoryDraftingRepository()
-        run = await repo.create_draft_run(WS_A, uuid.uuid4(), None)
+        run = await repo.create_draft_run(uuid.uuid4(), None)
         # Older/unassessed record is readable (NULL compliance).
         assert run.compliance_status is None
 
@@ -312,6 +304,11 @@ class _CombinedProvider(AIProvider):
             return DraftResponseModel(**self._draft)
         if response_model is ComplianceAssessmentModel:
             return ComplianceAssessmentModel(**self._assessment)
+        if response_model is SemanticVerificationModel:
+            return SemanticVerificationModel(
+                status=SemanticSupportStatus.SUPPORTED.value,
+                explanation="Claim is fully supported by the evidence."
+            )
         raise ValueError(response_model)
 
     def chat_with_tools(self, messages, tools):
@@ -361,7 +358,6 @@ class TestServiceAssessment:
                     "doc_id": "comp_doc",
                     "chunk_index": 0,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             )
@@ -374,6 +370,13 @@ class TestServiceAssessment:
                     {"evidence_id": "chunk_1",
                      "excerpt": "SAML 2.0 single sign-on", "score": 0.9}
                 ],
+                "claims": [
+                    {
+                        "claim_text": "We support SAML 2.0 single sign-on.",
+                        "claim_type": "capability",
+                        "evidence_ids": ["chunk_1"]
+                    }
+                ],
                 "evidence_found": True,
                 "uncertainty": "supported",
                 "uncertainty_notes": [],
@@ -383,7 +386,6 @@ class TestServiceAssessment:
 
         result = await draft_for_requirement(
             requirement=_make_requirement(),
-            workspace_id=WS_A,
             embedder=embedder,
             store=store,
             provider=provider,

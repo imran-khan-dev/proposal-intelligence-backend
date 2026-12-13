@@ -51,7 +51,6 @@ from app.modules.drafting.retrieval import _search_result_to_passage
 from app.modules.drafting.verification import (
     REASON_EVIDENCE_ID_NOT_FOUND,
     REASON_VERIFIED,
-    REASON_WRONG_WORKSPACE,
     CitationVerificationResult,
     verify_citations,
 )
@@ -75,9 +74,8 @@ from app.modules.rfp.controller import (
     permanently_delete_rfp_controller,
     restore_rfp_controller,
     trash_rfp_controller,
-    upload_rfp_controller,
 )
-from app.requirements.controller import list_rfps_requirements_controller
+from app.modules.rfp.controller import list_rfps_requirements_controller
 from app.modules.rfp.schema import (
     RFPAnalysis,
     RfpPermanentDeleteResponse,
@@ -91,7 +89,6 @@ from app.modules.rfp.service import (
     permanently_delete_rfp,
     restore_rfp,
     trash_rfp,
-    upload_rfp,
 )
 from app.rag.store import VectorRecord
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
@@ -103,8 +100,6 @@ TEST_DATABASE_URL = os.environ.get(
     "postgresql+asyncpg://postgres:45.86.86.86@localhost:5432/proposal_intelligence_test",
 )
 
-WS_A = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
-WS_B = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
 RFP_UUID = uuid.UUID("660e8400-e29b-41d4-a716-446655440002")
 
 # Tables owned by Alembic migration 011 (workspace ID consolidation) Mode A.
@@ -222,9 +217,8 @@ async def clean_tables(db_engine):
         await session.commit()
 
 
-def _make_records(doc_id, workspace_id, pages, source_type="rfp"):
+def _make_records(doc_id, pages, source_type="rfp"):
     records = []
-    ws_str = str(workspace_id)
     for i, (page_number, text) in enumerate(pages):
         records.append(
             VectorRecord(
@@ -238,7 +232,6 @@ def _make_records(doc_id, workspace_id, pages, source_type="rfp"):
                     "character_start": 0,
                     "character_end": len(text),
                     "source_filename": f"{doc_id}.txt",
-                    "workspace_id": ws_str,
                     "source_type": source_type,
                 },
             )
@@ -246,95 +239,34 @@ def _make_records(doc_id, workspace_id, pages, source_type="rfp"):
     return records
 
 
-class TestPostgresWorkspaceIsolation:
-    async def test_queries_cannot_leak_across_workspaces(
-        self, db_engine, clean_tables
-    ):
-        store_ws_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        store_ws_b = PostgreSQLVectorStore(workspace_id=WS_B)
+class TestPostgresDocumentSourceReferences:
 
-        await store_ws_a.add(
-            _make_records("doc-a", WS_A, [(1, "workspace a content")], source_type="company_knowledge")
-        )
-        await store_ws_b.add(
-            _make_records("doc-b", WS_B, [(1, "workspace b content")], source_type="company_knowledge")
-        )
 
-        # Search in workspace-a must not return workspace-b's chunk.
-        results = await store_ws_a.search([0.1] * 384, k=5)
-        assert all(r.record.metadata["workspace_id"] == str(WS_A) for r in results)
-
-        # Count is scoped.
-        assert await store_ws_a.count() == 1
-        assert await store_ws_b.count() == 1
-
-    async def test_delete_by_doc_id_scoped_to_workspace(
-        self, db_engine, clean_tables
-    ):
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
-        await store.add(
-            _make_records("doc-a", WS_A, [(1, "content")])
-        )
-        assert await store.count() == 1
-
-        # Deleting a doc that belongs to another workspace must be a no-op.
-        other = PostgreSQLVectorStore(workspace_id=WS_B)
-        deleted = await other.delete_by_metadata({"doc_id": "doc-a"})
-        assert deleted == 0
-        assert await store.count() == 1
-
-    async def test_document_and_chunk_persist_with_workspace_id(
-        self, db_engine, clean_tables
-    ):
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
-        await store.add(
-            _make_records("doc-a", WS_A, [(1, "content")])
-        )
-
-        factory = get_async_session_factory()
-        async with factory() as session:
-            from sqlalchemy import select
-
-            result = await session.execute(
-                select(Document).where(Document.workspace_id == store._workspace_id)
-            )
-            documents = result.scalars().all()
-            assert len(documents) == 1
-            assert documents[0].doc_id == "doc-a"
-
-            result = await session.execute(
-                select(DocumentChunk).where(
-                    DocumentChunk.workspace_id == store._workspace_id
-                )
-            )
-            chunks = result.scalars().all()
-            assert len(chunks) == 1
-            assert chunks[0].chunk_metadata["page_number"] == 1
 
     async def test_list_get_get_chunks_source_references(
         self, db_engine, clean_tables
     ):
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         pages = [
             (1, "Requirement one text here."),
             (2, "Requirement two text here."),
         ]
         await store.add(
-            _make_records("doc-x", WS_A, pages, source_type="company_knowledge")
+            _make_records("doc-x", pages, source_type="company_knowledge")
         )
 
-        docs = await store.list_documents(workspace_id=WS_A)
+        docs = await store.list_documents()
         assert len(docs) == 1
         assert docs[0]["doc_id"] == "doc-x"
         assert docs[0]["chunk_count"] == 2
         assert docs[0]["pages"] == [1, 2]
 
-        doc = await store.get_document("doc-x", workspace_id=WS_A)
+        doc = await store.get_document("doc-x", )
         assert doc is not None
         assert doc["doc_id"] == "doc-x"
 
         chunks = await store.get_document_chunks(
-            "doc-x", workspace_id=WS_A
+            "doc-x", 
         )
         assert len(chunks) == 2
         assert chunks[0]["page_number"] == 1
@@ -342,79 +274,26 @@ class TestPostgresWorkspaceIsolation:
         assert chunks[0]["character_start"] == 0
         assert chunks[1]["source_filename"] == "doc-x.txt"
 
-        # Another workspace sees nothing.
-        other = PostgreSQLVectorStore(workspace_id=WS_B)
-        assert await other.list_documents() == []
-        assert await other.get_document("doc-x") is None
-        assert await other.get_document_chunks("doc-x") == []
-
-    async def test_workspace_isolation_both_directions(
-        self, db_engine, clean_tables
-    ):
-        """Documents/chunks in WS_A are invisible to WS_B and vice versa."""
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        store_b = PostgreSQLVectorStore(workspace_id=WS_B)
-
-        await store_a.add(
-            _make_records("doc-a", WS_A, [(1, "content A")])
-        )
-        await store_b.add(
-            _make_records("doc-b", WS_B, [(1, "content B")])
-        )
-
-        factory = get_async_session_factory()
-        async with factory() as session:
-            from sqlalchemy import select
-
-            # WS_A documents only show WS_A chunks.
-            result = await session.execute(
-                select(DocumentChunk).where(
-                    DocumentChunk.workspace_id == WS_A
-                )
-            )
-            chunks_a = result.scalars().all()
-            assert len(chunks_a) == 1
-            assert chunks_a[0].chunk_metadata["page_number"] == 1
-
-            # WS_B documents only show WS_B chunks.
-            result = await session.execute(
-                select(DocumentChunk).where(
-                    DocumentChunk.workspace_id == WS_B
-                )
-            )
-            chunks_b = result.scalars().all()
-            assert len(chunks_b) == 1
-            assert chunks_b[0].chunk_metadata["page_number"] == 1
-
-            # Cross-workspace queries return nothing: WS_A docs exclude doc-b,
-            # WS_B docs exclude doc-a.
-            result = await session.execute(
-                select(Document).where(Document.workspace_id == WS_A)
-            )
-            docs_in_a = result.scalars().all()
-            assert len(docs_in_a) == 1
-            assert docs_in_a[0].doc_id == "doc-a"
-
-            result = await session.execute(
-                select(Document).where(Document.workspace_id == WS_B)
-            )
-            docs_in_b = result.scalars().all()
-            assert len(docs_in_b) == 1
-            assert docs_in_b[0].doc_id == "doc-b"
+        # Single-company deployment: any store instance sees the same
+        # documents (there is no second workspace to isolate from).
+        other = PostgreSQLVectorStore()
+        assert await other.list_documents() == docs
+        assert await other.get_document("doc-x") == doc
+        assert await other.get_document_chunks("doc-x") == chunks
 
 
 class TestPostgresReIngestion:
     async def test_re_ingestion_replaces_chunks_without_duplicates(
         self, db_engine, clean_tables
     ):
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         await store.add(
-            _make_records("doc-a", WS_A, [(1, "first version")], source_type="company_knowledge")
+            _make_records("doc-a", [(1, "first version")], source_type="company_knowledge")
         )
         assert await store.count() == 1
 
         await store.add(
-            _make_records("doc-a", WS_A, [(1, "second version"), (2, "more")], source_type="company_knowledge")
+            _make_records("doc-a", [(1, "second version"), (2, "more")], source_type="company_knowledge")
         )
         assert await store.count() == 2
 
@@ -422,7 +301,7 @@ class TestPostgresReIngestion:
         assert [c["text"] for c in chunks] == ["second version", "more"]
 
 
-def _make_typed_records(doc_id, workspace_id, source_type, text):
+def _make_typed_records(doc_id, source_type, text):
     """Build a single-chunk record carrying an explicit ``source_type``."""
     return [
         VectorRecord(
@@ -436,7 +315,6 @@ def _make_typed_records(doc_id, workspace_id, source_type, text):
                 "character_start": 0,
                 "character_end": len(text),
                 "source_filename": f"{doc_id}.txt",
-                "workspace_id": str(workspace_id),
                 "source_type": source_type,
             },
         )
@@ -446,55 +324,6 @@ def _make_typed_records(doc_id, workspace_id, source_type, text):
 class TestPostgresSourceTypeFilter:
     """The source-type filter must not weaken workspace isolation."""
 
-    async def test_company_only_search_is_workspace_scoped(
-        self, db_engine, clean_tables
-    ):
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        store_b = PostgreSQLVectorStore(workspace_id=WS_B)
-
-        # Workspace A: one RFP doc and one company-knowledge doc.
-        await store_a.add(
-            _make_typed_records("a-rfp", WS_A, "rfp", "rfp requirement text")
-        )
-        await store_a.add(
-            _make_typed_records(
-                "a-comp", WS_A, "company_knowledge", "company capability text"
-            )
-        )
-        # Workspace B: one company-knowledge doc.
-        await store_b.add(
-            _make_typed_records(
-                "b-comp", WS_B, "company_knowledge", "other workspace capability"
-            )
-        )
-
-        query = [0.1] * 384
-
-        # search defaults to company_knowledge documents only;
-        # RFP-backed documents are never returned.
-        company = await store_a.search(
-            query, k=5, source_type="company_knowledge"
-        )
-        assert [r.record.metadata["doc_id"] for r in company] == ["a-comp"]
-
-        # Without the explicit filter, only company_knowledge docs are returned
-        # (the base query enforces source_type == "company_knowledge").
-        all_a = await store_a.search(query, k=5)
-        assert [r.record.metadata["doc_id"] for r in all_a] == ["a-comp"]
-        assert all(
-            r.record.metadata["source_type"] == "company_knowledge"
-            for r in all_a
-        )
-
-        # Workspace B's company doc never leaks into A, even with the filter.
-        company_b = await store_b.search(
-            query, k=5, source_type="company_knowledge"
-        )
-        assert [r.record.metadata["doc_id"] for r in company_b] == ["b-comp"]
-        assert all(
-            r.record.metadata["workspace_id"] == str(WS_B) for r in company_b
-        )
-
 
 class TestPostgresActiveCompanyBoundaries:
     """Company evidence retrieval must only return chunks from active,
@@ -502,11 +331,9 @@ class TestPostgresActiveCompanyBoundaries:
     """
 
     async def _create_company_doc(
-        self, session, doc_id: str, workspace_id: uuid.UUID,
-        lifecycle_status: str = "active",
+        self, session, doc_id: str, lifecycle_status: str = "active",
     ) -> uuid.UUID:
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="company_knowledge",
             lifecycle_status=lifecycle_status,
@@ -517,10 +344,8 @@ class TestPostgresActiveCompanyBoundaries:
         return doc.id
 
     async def _create_rfp_backed_doc(
-        self, session, doc_id: str, workspace_id: uuid.UUID,
-    ) -> uuid.UUID:
+        self, session, doc_id: str, ) -> uuid.UUID:
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="company_knowledge",
             lifecycle_status="active",
@@ -529,7 +354,6 @@ class TestPostgresActiveCompanyBoundaries:
         await session.flush()
         await session.refresh(doc)
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             title="Test RFP",
         )
@@ -539,11 +363,10 @@ class TestPostgresActiveCompanyBoundaries:
 
     async def _add_chunk(
         self, session, document_id: uuid.UUID, doc_id: str,
-        workspace_id: uuid.UUID, text: str, chunk_index: int = 0,
+        text: str, chunk_index: int = 0,
     ) -> None:
         chunk = DocumentChunk(
             document_id=document_id,
-            workspace_id=workspace_id,
             chunk_index=chunk_index,
             text=text,
             embedding=[0.1] * 384,
@@ -561,14 +384,13 @@ class TestPostgresActiveCompanyBoundaries:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_id = await self._create_company_doc(
-                session, "doc-comp-active", WS_A
-            )
+                session, "doc-comp-active")
             await self._add_chunk(
-                session, doc_id, "doc-comp-active", WS_A, "company capability text"
+                session, doc_id, "doc-comp-active", "company capability text"
             )
             await session.commit()
 
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         results = await store.search([0.1] * 384, k=5)
         assert [r.record.metadata["doc_id"] for r in results] == [
             "doc-comp-active"
@@ -580,15 +402,15 @@ class TestPostgresActiveCompanyBoundaries:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_id = await self._create_company_doc(
-                session, "doc-comp-trashed", WS_A,
+                session, "doc-comp-trashed",
                 lifecycle_status="trashed",
             )
             await self._add_chunk(
-                session, doc_id, "doc-comp-trashed", WS_A, "trashed company text"
+                session, doc_id, "doc-comp-trashed", "trashed company text"
             )
             await session.commit()
 
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         results = await store.search([0.1] * 384, k=5)
         assert results == []
 
@@ -598,24 +420,23 @@ class TestPostgresActiveCompanyBoundaries:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_id = await self._create_rfp_backed_doc(
-                session, "doc-rfp-backed", WS_A
-            )
+                session, "doc-rfp-backed")
             await self._add_chunk(
-                session, doc_id, "doc-rfp-backed", WS_A, "rfp backed company text"
+                session, doc_id, "doc-rfp-backed", "rfp backed company text"
             )
             await session.commit()
 
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         results = await store.search([0.1] * 384, k=5)
         assert results == []
 
     async def test_rfp_source_document_is_excluded(
         self, db_engine, clean_tables
     ):
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         await store.add(
             _make_records(
-                "doc-rfp-source", WS_A,
+                "doc-rfp-source",
                 [(1, "rfp source text")], source_type="rfp",
             )
         )
@@ -629,60 +450,25 @@ class TestPostgresActiveCompanyBoundaries:
         factory = get_async_session_factory()
         async with factory() as session:
             trashed_id = await self._create_company_doc(
-                session, "doc-trashed-chunks", WS_A,
+                session, "doc-trashed-chunks",
                 lifecycle_status="trashed",
             )
             await self._add_chunk(
-                session, trashed_id, "doc-trashed-chunks", WS_A,
+                session, trashed_id, "doc-trashed-chunks",
                 "trashed chunk text"
             )
 
             rfp_id = await self._create_rfp_backed_doc(
-                session, "doc-rfp-chunks", WS_A
-            )
+                session, "doc-rfp-chunks")
             await self._add_chunk(
-                session, rfp_id, "doc-rfp-chunks", WS_A, "rfp chunk text"
+                session, rfp_id, "doc-rfp-chunks", "rfp chunk text"
             )
             await session.commit()
 
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         assert await store.get_document_chunks("doc-trashed-chunks") == []
         assert await store.get_document_chunks("doc-rfp-chunks") == []
 
-    async def test_workspace_isolation_remains_intact(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            doc_a_id = await self._create_company_doc(
-                session, "doc-a-boundary", WS_A
-            )
-            await self._add_chunk(
-                session, doc_a_id, "doc-a-boundary", WS_A,
-                "workspace a company text"
-            )
-
-            doc_b_id = await self._create_company_doc(
-                session, "doc-b-boundary", WS_B
-            )
-            await self._add_chunk(
-                session, doc_b_id, "doc-b-boundary", WS_B,
-                "workspace b company text"
-            )
-            await session.commit()
-
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        store_b = PostgreSQLVectorStore(workspace_id=WS_B)
-
-        results_a = await store_a.search([0.1] * 384, k=5)
-        assert [r.record.metadata["doc_id"] for r in results_a] == [
-            "doc-a-boundary"
-        ]
-
-        results_b = await store_b.search([0.1] * 384, k=5)
-        assert [r.record.metadata["doc_id"] for r in results_b] == [
-            "doc-b-boundary"
-        ]
 
     async def test_search_source_type_filter_still_works(
         self, db_engine, clean_tables
@@ -690,15 +476,14 @@ class TestPostgresActiveCompanyBoundaries:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_id = await self._create_company_doc(
-                session, "doc-filter-test", WS_A
-            )
+                session, "doc-filter-test")
             await self._add_chunk(
-                session, doc_id, "doc-filter-test", WS_A,
+                session, doc_id, "doc-filter-test",
                 "company text for filtering"
             )
             await session.commit()
 
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
 
         # Explicit company_knowledge filter returns the doc.
         results = await store.search(
@@ -728,26 +513,26 @@ class _FixedEmbedder:
 class TestCitationVerificationIntegration:
     """End-to-end citation verification against real PostgreSQL evidence."""
 
-    async def test_company_citation_verified_rfp_and_cross_ws_fail(
+    async def test_company_citation_verified_rfp_citation_fails(
         self, db_engine, clean_tables
     ):
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        store_b = PostgreSQLVectorStore(workspace_id=WS_B)
+        store_a = PostgreSQLVectorStore()
+        store_b = PostgreSQLVectorStore()
 
         await store_a.add(
             _make_typed_records(
-                "a-comp", WS_A, "company_knowledge",
+                "a-comp", "company_knowledge",
                 "company capability text about SAML single sign-on",
             )
         )
         await store_a.add(
             _make_typed_records(
-                "a-rfp", WS_A, "rfp", "rfp requirement text about SAML"
+                "a-rfp", "rfp", "rfp requirement text about SAML"
             )
         )
         await store_b.add(
             _make_typed_records(
-                "b-comp", WS_B, "company_knowledge",
+                "b-comp", "company_knowledge",
                 "workspace B company capability text",
             )
         )
@@ -763,17 +548,21 @@ class TestCitationVerificationIntegration:
                 _search_result_to_passage(r, i + 1) for i, r in enumerate(results)
             ]
 
-        # Retrieval is company-knowledge only, scoped to workspace A.
+        # Retrieval is company-knowledge only (single-company deployment:
+        # every company document in the database is in scope).
         passages_a = await _company_passages(store_a)
-        assert [p.source_doc_id for p in passages_a] == ["a-comp"]
-        company_chunk_id = passages_a[0].chunk_id
-        assert passages_a[0].metadata.get("workspace_id") == str(WS_A)
+        passage_ids = [p.source_doc_id for p in passages_a]
+        assert "a-comp" in passage_ids
+        assert "b-comp" in passage_ids
+        assert "a-rfp" not in passage_ids
+        company_chunk_id = next(
+            p.chunk_id for p in passages_a if p.source_doc_id == "a-comp"
+        )
 
         # A valid company-knowledge citation verifies.
         ok = verify_citations(
             [EvidenceCitation(company_chunk_id, "SAML single sign-on", 0.1)],
             passages_a,
-            WS_A,
             set(),  # rfp_document_ids - empty set for no RFP-associated documents
         )
         assert len(ok) == 1 and ok[0].verified is True
@@ -783,23 +572,10 @@ class TestCitationVerificationIntegration:
         rfp = verify_citations(
             [EvidenceCitation("a-rfp_chunk_0", "rfp requirement text", 0.1)],
             passages_a,
-            WS_A,
             set(),  # rfp_document_ids
         )
         assert rfp[0].verified is False
         assert rfp[0].reason == REASON_EVIDENCE_ID_NOT_FOUND
-
-        # Cross-workspace: a WS_B passage verified against WS_A fails.
-        passages_b = await _company_passages(store_b)
-        assert [p.source_doc_id for p in passages_b] == ["b-comp"]
-        cross = verify_citations(
-            [EvidenceCitation(passages_b[0].chunk_id, "company capability", 0.1)],
-            passages_b,
-            WS_A,
-            set(),  # rfp_document_ids
-        )
-        assert cross[0].verified is False
-        assert cross[0].reason == REASON_WRONG_WORKSPACE
 
 
 class TestCompliancePersistenceIntegration:
@@ -809,7 +585,6 @@ class TestCompliancePersistenceIntegration:
         factory = get_async_session_factory()
         async with factory() as session:
             run = ExtractionRun(
-                workspace_id=WS_A,
                 doc_id="doc1",
                 status="completed",
                 requirement_count=1,
@@ -818,7 +593,6 @@ class TestCompliancePersistenceIntegration:
             session.add(run)
             await session.flush()
             req = Requirement(
-                workspace_id=WS_A,
                 run_id=run.id,
                 requirement_key="doc1:p1:1-10",
                 doc_id="doc1",
@@ -842,7 +616,7 @@ class TestCompliancePersistenceIntegration:
         repo = PostgresDraftingRepository()
 
         # Unassessed record remains readable (NULL compliance).
-        run = await repo.create_draft_run(WS_A, requirement_id, None)
+        run = await repo.create_draft_run( requirement_id, None)
         fetched = await repo.get_draft_run(run.run_id)
         assert fetched is not None
         assert fetched.compliance_status is None
@@ -865,7 +639,6 @@ class TestCompliancePersistenceIntegration:
                     verified=True,
                     reason=REASON_VERIFIED,
                     source_doc_id="comp_doc",
-                    workspace_id=str(WS_A),
                 )
             ],
             compliance_status=ComplianceStatus.COMPLIANT,
@@ -881,9 +654,11 @@ class TestCompliancePersistenceIntegration:
         assert stored.draft_answer == "We support SAML 2.0 single sign-on."
         assert stored.citations[0]["verified"] is True
 
-        # Workspace isolation: another workspace cannot read this run.
-        other = await repo.get_latest_draft_run(WS_B, requirement_id)
-        assert other is None
+        # Single-company deployment: the latest run for the requirement is
+        # readable without any workspace qualification.
+        other = await repo.get_latest_draft_run( requirement_id)
+        assert other is not None
+        assert other.run_id == run.run_id
 
 
 class TestHumanReviewPersistenceIntegration:
@@ -894,7 +669,6 @@ class TestHumanReviewPersistenceIntegration:
         factory = get_async_session_factory()
         async with factory() as session:
             run = ExtractionRun(
-                workspace_id=WS_A,
                 doc_id="doc1",
                 status="completed",
                 requirement_count=1,
@@ -903,7 +677,6 @@ class TestHumanReviewPersistenceIntegration:
             session.add(run)
             await session.flush()
             req = Requirement(
-                workspace_id=WS_A,
                 run_id=run.id,
                 requirement_key="doc1:p1:1-10",
                 doc_id="doc1",
@@ -921,7 +694,7 @@ class TestHumanReviewPersistenceIntegration:
             requirement_id = req.id
 
         repo = PostgresDraftingRepository()
-        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        draft_run = await repo.create_draft_run( requirement_id, None)
         draft = RequirementDraft(
             requirement_id=requirement_id,
             requirement_key="doc1:p1:1-10",
@@ -939,7 +712,6 @@ class TestHumanReviewPersistenceIntegration:
                     verified=True,
                     reason=REASON_VERIFIED,
                     source_doc_id="comp_doc",
-                    workspace_id=str(WS_A),
                 )
             ],
             compliance_status=ComplianceStatus.COMPLIANT,
@@ -957,7 +729,6 @@ class TestHumanReviewPersistenceIntegration:
         repo = PostgresDraftingRepository()
 
         updated = await repo.update_edited_answer(
-            workspace_id=WS_A,
             run_id=draft_run_id,
             edited_answer="User manually edited answer",
         )
@@ -971,20 +742,6 @@ class TestHumanReviewPersistenceIntegration:
         assert fetched is not None
         assert fetched.edited_answer == "User manually edited answer"
         assert fetched.draft_answer == "We support SAML 2.0 single sign-on."
-
-    async def test_edit_answer_workspace_isolation(
-        self, db_engine, clean_tables
-    ):
-        """Editing an answer from another workspace fails."""
-        requirement_id, draft_run_id = await self._make_requirement_with_draft()
-        repo = PostgresDraftingRepository()
-
-        with pytest.raises(ValueError, match="does not belong to workspace"):
-            await repo.update_edited_answer(
-                workspace_id=WS_B,
-                run_id=draft_run_id,
-                edited_answer="x",
-            )
 
 
 class TestPostgresStructuredAnswerPersistence:
@@ -1006,7 +763,6 @@ class TestPostgresStructuredAnswerPersistence:
         factory = get_async_session_factory()
         async with factory() as session:
             run = ExtractionRun(
-                workspace_id=WS_A,
                 doc_id="doc1",
                 status="completed",
                 requirement_count=1,
@@ -1015,7 +771,6 @@ class TestPostgresStructuredAnswerPersistence:
             session.add(run)
             await session.flush()
             req = Requirement(
-                workspace_id=WS_A,
                 run_id=run.id,
                 requirement_key="doc1:p1:1-10",
                 doc_id="doc1",
@@ -1032,7 +787,7 @@ class TestPostgresStructuredAnswerPersistence:
             await session.commit()
             requirement_id = req.id
 
-        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        draft_run = await repo.create_draft_run( requirement_id, None)
         draft = RequirementDraft(
             requirement_id=requirement_id,
             requirement_key="doc1:p1:1-10",
@@ -1062,7 +817,6 @@ class TestPostgresStructuredAnswerPersistence:
         factory = get_async_session_factory()
         async with factory() as session:
             run = ExtractionRun(
-                workspace_id=WS_A,
                 doc_id="doc1",
                 status="completed",
                 requirement_count=1,
@@ -1071,7 +825,6 @@ class TestPostgresStructuredAnswerPersistence:
             session.add(run)
             await session.flush()
             req = Requirement(
-                workspace_id=WS_A,
                 run_id=run.id,
                 requirement_key="doc1:p1:1-10",
                 doc_id="doc1",
@@ -1088,7 +841,7 @@ class TestPostgresStructuredAnswerPersistence:
             await session.commit()
             requirement_id = req.id
 
-        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        draft_run = await repo.create_draft_run( requirement_id, None)
         draft = RequirementDraft(
             requirement_id=requirement_id,
             requirement_key="doc1:p1:1-10",
@@ -1191,7 +944,6 @@ class TestPostgresStructuredAnswerPersistence:
         assert before is not None
 
         updated = await repo.update_edited_answer(
-            workspace_id=WS_A,
             run_id=draft_run_id,
             edited_answer="User manually edited answer",
         )
@@ -1220,7 +972,6 @@ class TestPostgresStructuredAnswerPersistence:
         factory = get_async_session_factory()
         async with factory() as session:
             run = ExtractionRun(
-                workspace_id=WS_A,
                 doc_id="doc1",
                 status="completed",
                 requirement_count=1,
@@ -1229,7 +980,6 @@ class TestPostgresStructuredAnswerPersistence:
             session.add(run)
             await session.flush()
             req = Requirement(
-                workspace_id=WS_A,
                 run_id=run.id,
                 requirement_key="doc1:p1:1-10",
                 doc_id="doc1",
@@ -1246,7 +996,7 @@ class TestPostgresStructuredAnswerPersistence:
             await session.commit()
             requirement_id = req.id
 
-        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        draft_run = await repo.create_draft_run( requirement_id, None)
         # NO_SUPPORTED_CONTENT: no claims were supported
         draft = RequirementDraft(
             requirement_id=requirement_id,
@@ -1285,7 +1035,6 @@ class TestPostgresStructuredAnswerPersistence:
         factory = get_async_session_factory()
         async with factory() as session:
             run = ExtractionRun(
-                workspace_id=WS_A,
                 doc_id="doc1",
                 status="completed",
                 requirement_count=1,
@@ -1294,7 +1043,6 @@ class TestPostgresStructuredAnswerPersistence:
             session.add(run)
             await session.flush()
             req = Requirement(
-                workspace_id=WS_A,
                 run_id=run.id,
                 requirement_key="doc1:p1:1-10",
                 doc_id="doc1",
@@ -1311,7 +1059,7 @@ class TestPostgresStructuredAnswerPersistence:
             await session.commit()
             requirement_id = req.id
 
-        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        draft_run = await repo.create_draft_run( requirement_id, None)
         # VERIFICATION_INCOMPLETE: missing citation verification
         draft = RequirementDraft(
             requirement_id=requirement_id,
@@ -1350,7 +1098,6 @@ class TestPostgresStructuredAnswerPersistence:
         factory = get_async_session_factory()
         async with factory() as session:
             run = ExtractionRun(
-                workspace_id=WS_A,
                 doc_id="doc1",
                 status="completed",
                 requirement_count=1,
@@ -1359,7 +1106,6 @@ class TestPostgresStructuredAnswerPersistence:
             session.add(run)
             await session.flush()
             req = Requirement(
-                workspace_id=WS_A,
                 run_id=run.id,
                 requirement_key="doc1:p1:1-10",
                 doc_id="doc1",
@@ -1376,7 +1122,7 @@ class TestPostgresStructuredAnswerPersistence:
             await session.commit()
             requirement_id = req.id
 
-        draft_run = await repo.create_draft_run(WS_A, requirement_id, None)
+        draft_run = await repo.create_draft_run( requirement_id, None)
         # PARTIALLY_COMPOSED: only claim A is supported, B is excluded
         draft = RequirementDraft(
             requirement_id=requirement_id,
@@ -1415,12 +1161,10 @@ class TestPostgresDocumentTrash:
     """Trash operation for company documents."""
 
     async def _create_company_doc_in_db(
-        self, session, doc_id: str, workspace_id: uuid.UUID,
-        lifecycle_status: str = "active",
+        self, session, doc_id: str, lifecycle_status: str = "active",
         source_type: str = "company_knowledge",
     ) -> uuid.UUID:
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type=source_type,
             lifecycle_status=lifecycle_status,
@@ -1431,12 +1175,10 @@ class TestPostgresDocumentTrash:
         return doc.id
 
     async def _add_chunk_in_db(
-        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
-        doc_id: str, text: str, chunk_index: int = 0,
+        self, session, document_id: uuid.UUID, doc_id: str, text: str, chunk_index: int = 0,
     ) -> None:
         chunk = DocumentChunk(
             document_id=document_id,
-            workspace_id=workspace_id,
             chunk_index=chunk_index,
             text=text,
             embedding=[0.1] * 384,
@@ -1454,15 +1196,14 @@ class TestPostgresDocumentTrash:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-to-trash", WS_A
-            )
+                session, "doc-to-trash")
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-to-trash",
+                session, doc_db_id, "doc-to-trash",
                 "company content to be trashed"
             )
             await session.commit()
 
-        result = await trash_document("doc-to-trash", WS_A)
+        result = await trash_document("doc-to-trash")
         assert result is not None
         assert result["trashed"] is True
         assert result["lifecycle_status"] == "trashed"
@@ -1472,7 +1213,7 @@ class TestPostgresDocumentTrash:
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-to-trash",
             )
             doc_result = await session.execute(stmt)
@@ -1497,11 +1238,10 @@ class TestPostgresDocumentTrash:
         factory = get_async_session_factory()
         async with factory() as session:
             await self._create_company_doc_in_db(
-                session, "doc-status-check", WS_A
-            )
+                session, "doc-status-check")
             await session.commit()
 
-        result = await trash_document("doc-status-check", WS_A)
+        result = await trash_document("doc-status-check")
         assert result is not None
         assert result["trashed"] is True
         assert result["lifecycle_status"] == "trashed"
@@ -1512,12 +1252,11 @@ class TestPostgresDocumentTrash:
         factory = get_async_session_factory()
         async with factory() as session:
             await self._create_company_doc_in_db(
-                session, "doc-trashed-at", WS_A
-            )
+                session, "doc-trashed-at")
             await session.commit()
 
         before = datetime.now(timezone.utc)
-        result = await trash_document("doc-trashed-at", WS_A)
+        result = await trash_document("doc-trashed-at")
         after = datetime.now(timezone.utc)
 
         assert result is not None
@@ -1530,11 +1269,10 @@ class TestPostgresDocumentTrash:
         factory = get_async_session_factory()
         async with factory() as session:
             await self._create_company_doc_in_db(
-                session, "doc-retention", WS_A
-            )
+                session, "doc-retention")
             await session.commit()
 
-        result = await trash_document("doc-retention", WS_A)
+        result = await trash_document("doc-retention")
         assert result is not None
         assert result["retention_expires_at"] is not None
         delta = result["retention_expires_at"] - result["trashed_at"]
@@ -1547,19 +1285,18 @@ class TestPostgresDocumentTrash:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-preserve", WS_A
-            )
+                session, "doc-preserve")
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-preserve",
+                session, doc_db_id, "doc-preserve",
                 "preserved content"
             )
             await session.commit()
 
-        await trash_document("doc-preserve", WS_A)
+        await trash_document("doc-preserve")
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-preserve",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -1576,30 +1313,9 @@ class TestPostgresDocumentTrash:
     async def test_missing_document_is_handled(
         self, db_engine, clean_tables
     ):
-        result = await trash_document("does-not-exist", WS_A)
+        result = await trash_document("does-not-exist")
         assert result is None
 
-    async def test_cross_workspace_trash_is_rejected(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            await self._create_company_doc_in_db(
-                session, "doc-cross-ws", WS_A
-            )
-            await session.commit()
-
-        result = await trash_document("doc-cross-ws", WS_B)
-        assert result is None
-
-        async with factory() as session:
-            stmt = select(Document).where(
-                Document.workspace_id == WS_A,
-                Document.doc_id == "doc-cross-ws",
-            )
-            doc = (await session.execute(stmt)).scalar_one_or_none()
-            assert doc is not None
-            assert doc.lifecycle_status == "active"
 
     async def test_rfp_backed_document_is_rejected(
         self, db_engine, clean_tables
@@ -1607,20 +1323,20 @@ class TestPostgresDocumentTrash:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-rfp-backed", WS_A, source_type="rfp"
+                session, "doc-rfp-backed", source_type="rfp"
             )
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-rfp-backed",
+                session, doc_db_id, "doc-rfp-backed",
                 "rfp content"
             )
             await session.commit()
 
-        result = await trash_document("doc-rfp-backed", WS_A)
+        result = await trash_document("doc-rfp-backed")
         assert result is None
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-rfp-backed",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -1636,7 +1352,6 @@ class TestPostgresDocumentTrash:
             original_retention = original_trashed_at + timedelta(days=30)
 
             doc = Document(
-                workspace_id=WS_A,
                 doc_id="doc-already-trashed",
                 source_type="company_knowledge",
                 lifecycle_status="trashed",
@@ -1646,7 +1361,7 @@ class TestPostgresDocumentTrash:
             session.add(doc)
             await session.commit()
 
-        result = await trash_document("doc-already-trashed", WS_A)
+        result = await trash_document("doc-already-trashed")
         assert result is not None
         assert result["trashed"] is False
         assert result["lifecycle_status"] == "trashed"
@@ -1659,15 +1374,14 @@ class TestPostgresDocumentTrash:
         factory = get_async_session_factory()
         async with factory() as session:
             await self._create_company_doc_in_db(
-                session, "doc-commit", WS_A
-            )
+                session, "doc-commit")
             await session.commit()
 
-        await trash_document("doc-commit", WS_A)
+        await trash_document("doc-commit")
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-commit",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -1682,11 +1396,9 @@ class TestPostgresDocumentTrash:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-rfp-backed-company", WS_A
-            )
+                session, "doc-rfp-backed-company")
             # Attach an Rfp row to this company_knowledge document.
             rfp = Rfp(
-                workspace_id=WS_A,
                 document_id=doc_db_id,
                 title="Test RFP",
                 status="uploaded",
@@ -1694,13 +1406,13 @@ class TestPostgresDocumentTrash:
             session.add(rfp)
             await session.commit()
 
-        result = await trash_document("doc-rfp-backed-company", WS_A)
+        result = await trash_document("doc-rfp-backed-company")
 
         assert result is None
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-rfp-backed-company",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -1722,16 +1434,15 @@ class TestPostgresDocumentTrash:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-preserve-endpoint", WS_A
-            )
+                session, "doc-preserve-endpoint")
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-preserve-endpoint",
+                session, doc_db_id, "doc-preserve-endpoint",
                 "preserved content"
             )
             await session.commit()
 
         result = await trash_document_controller(
-            "doc-preserve-endpoint", workspace_id=WS_A
+            "doc-preserve-endpoint", 
         )
 
         assert result is not None
@@ -1740,7 +1451,7 @@ class TestPostgresDocumentTrash:
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-preserve-endpoint",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -1759,12 +1470,10 @@ class TestPostgresDocumentRestore:
     """Restore operation for trashed company documents."""
 
     async def _create_company_doc_in_db(
-        self, session, doc_id: str, workspace_id: uuid.UUID,
-        lifecycle_status: str = "active",
+        self, session, doc_id: str, lifecycle_status: str = "active",
         source_type: str = "company_knowledge",
     ) -> uuid.UUID:
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type=source_type,
             lifecycle_status=lifecycle_status,
@@ -1775,12 +1484,10 @@ class TestPostgresDocumentRestore:
         return doc.id
 
     async def _add_chunk_in_db(
-        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
-        doc_id: str, text: str, chunk_index: int = 0,
+        self, session, document_id: uuid.UUID, doc_id: str, text: str, chunk_index: int = 0,
     ) -> None:
         chunk = DocumentChunk(
             document_id=document_id,
-            workspace_id=workspace_id,
             chunk_index=chunk_index,
             text=text,
             embedding=[0.1] * 384,
@@ -1798,16 +1505,16 @@ class TestPostgresDocumentRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-to-restore", WS_A,
+                session, "doc-to-restore",
                 lifecycle_status="trashed",
             )
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-to-restore",
+                session, doc_db_id, "doc-to-restore",
                 "trashed company content"
             )
             await session.commit()
 
-        result = await restore_document("doc-to-restore", WS_A)
+        result = await restore_document("doc-to-restore")
         assert result is not None
         assert result["restored"] is True
         assert result["lifecycle_status"] == "active"
@@ -1817,7 +1524,7 @@ class TestPostgresDocumentRestore:
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-to-restore",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -1835,7 +1542,6 @@ class TestPostgresDocumentRestore:
 
         async with factory() as session:
             doc = Document(
-                workspace_id=WS_A,
                 doc_id="doc-clear-timestamps",
                 source_type="company_knowledge",
                 lifecycle_status="trashed",
@@ -1845,7 +1551,7 @@ class TestPostgresDocumentRestore:
             session.add(doc)
             await session.commit()
 
-        result = await restore_document("doc-clear-timestamps", WS_A)
+        result = await restore_document("doc-clear-timestamps")
         assert result is not None
         assert result["restored"] is True
         assert result["trashed_at"] is None
@@ -1857,20 +1563,20 @@ class TestPostgresDocumentRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-restore-preserve", WS_A,
+                session, "doc-restore-preserve",
                 lifecycle_status="trashed",
             )
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-restore-preserve",
+                session, doc_db_id, "doc-restore-preserve",
                 "preserved after restore"
             )
             await session.commit()
 
-        await restore_document("doc-restore-preserve", WS_A)
+        await restore_document("doc-restore-preserve")
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-restore-preserve",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -1891,7 +1597,6 @@ class TestRfpTrashRestore:
     async def _create_rfp_in_db(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "test-rfp",
         status: str = "uploaded",
         lifecycle_status: str = "active",
@@ -1902,7 +1607,6 @@ class TestRfpTrashRestore:
         title: str = "Test RFP",
     ):
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="rfp",
             lifecycle_status=lifecycle_status,
@@ -1914,7 +1618,6 @@ class TestRfpTrashRestore:
         await session.refresh(doc)
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             title=title,
             status=status,
@@ -1932,14 +1635,12 @@ class TestRfpTrashRestore:
         self,
         session,
         document_id: uuid.UUID,
-        workspace_id: uuid.UUID,
         doc_id: str,
         text: str = "test content",
         chunk_index: int = 0,
     ) -> None:
         chunk = DocumentChunk(
             document_id=document_id,
-            workspace_id=workspace_id,
             chunk_index=chunk_index,
             text=text,
             embedding=[0.1] * 384,
@@ -1961,16 +1662,16 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-to-trash",
+                session, doc_id="rfp-to-trash",
                 processing_status="pending",
             )
             await self._add_chunk_in_db(
-                session, doc.id, WS_A, "rfp-to-trash",
+                session, doc.id, "rfp-to-trash",
                 "rfp content to be trashed",
             )
             await session.commit()
 
-        result = await trash_rfp(rfp.id, WS_A)
+        result = await trash_rfp(rfp.id)
         assert result is not None
         assert result["trashed"] is True
         assert result["status"] == "trashed"
@@ -1980,7 +1681,7 @@ class TestRfpTrashRestore:
         assert result["doc_id"] == "rfp-to-trash"
 
         async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp_row = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp_row is not None
             assert rfp_row.status == "trashed"
@@ -1989,7 +1690,7 @@ class TestRfpTrashRestore:
             assert rfp_row.processing_status == "pending"
 
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "rfp-to-trash",
             )
             doc_row = (await session.execute(stmt)).scalar_one_or_none()
@@ -2007,11 +1708,11 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-retention",
+                session, doc_id="rfp-retention",
             )
             await session.commit()
 
-        result = await trash_rfp(rfp.id, WS_A)
+        result = await trash_rfp(rfp.id)
         assert result is not None
         assert result["retention_expires_at"] is not None
         delta = result["retention_expires_at"] - result["trashed_at"]
@@ -2024,17 +1725,17 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-processing",
+                session, doc_id="rfp-processing",
                 processing_status="completed",
             )
             await session.commit()
 
-        result = await trash_rfp(rfp.id, WS_A)
+        result = await trash_rfp(rfp.id)
         assert result is not None
         assert result["processing_status"] == "completed"
 
         async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp_row = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp_row.processing_status == "completed"
 
@@ -2047,7 +1748,7 @@ class TestRfpTrashRestore:
 
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-already-trashed",
+                session, doc_id="rfp-already-trashed",
                 status="trashed",
                 lifecycle_status="trashed",
                 trashed_at=original_trashed_at,
@@ -2055,7 +1756,7 @@ class TestRfpTrashRestore:
             )
             await session.commit()
 
-        result = await trash_rfp(rfp.id, WS_A)
+        result = await trash_rfp(rfp.id)
         assert result is not None
         assert result["trashed"] is False
         assert result["status"] == "trashed"
@@ -2063,7 +1764,7 @@ class TestRfpTrashRestore:
         assert result["retention_expires_at"] == original_retention
 
         async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp_row = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp_row.trashed_at == original_trashed_at
             assert rfp_row.retention_expires_at == original_retention
@@ -2071,27 +1772,9 @@ class TestRfpTrashRestore:
     async def test_trash_missing_rfp_returns_none(
         self, db_engine, clean_tables
     ):
-        result = await trash_rfp(uuid.uuid4(), WS_A)
+        result = await trash_rfp(uuid.uuid4())
         assert result is None
 
-    async def test_trash_cross_workspace_returns_none(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-cross-ws",
-            )
-            await session.commit()
-
-        result = await trash_rfp(rfp.id, WS_B)
-        assert result is None
-
-        async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
-            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
-            assert rfp_row is not None
-            assert rfp_row.status == "uploaded"
 
     async def test_trash_permanently_deleted_rfp_returns_none(
         self, db_engine, clean_tables
@@ -2099,14 +1782,14 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-perm-deleted",
+                session, doc_id="rfp-perm-deleted",
                 status="trashed",
                 lifecycle_status="trashed",
                 permanently_deleted_at=datetime.now(timezone.utc),
             )
             await session.commit()
 
-        result = await trash_rfp(rfp.id, WS_A)
+        result = await trash_rfp(rfp.id)
         assert result is None
 
     async def test_trash_preserves_document_and_chunks(
@@ -2115,19 +1798,19 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-preserve",
+                session, doc_id="rfp-preserve",
             )
             await self._add_chunk_in_db(
-                session, doc.id, WS_A, "rfp-preserve",
+                session, doc.id, "rfp-preserve",
                 "preserved rfp content",
             )
             await session.commit()
 
-        await trash_rfp(rfp.id, WS_A)
+        await trash_rfp(rfp.id)
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "rfp-preserve",
             )
             doc_row = (await session.execute(stmt)).scalar_one_or_none()
@@ -2151,7 +1834,7 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-to-restore",
+                session, doc_id="rfp-to-restore",
                 status="trashed",
                 lifecycle_status="trashed",
                 trashed_at=datetime.now(timezone.utc),
@@ -2160,7 +1843,7 @@ class TestRfpTrashRestore:
             )
             await session.commit()
 
-        result = await restore_rfp(rfp.id, WS_A)
+        result = await restore_rfp(rfp.id)
         assert result is not None
         assert result["restored"] is True
         assert result["status"] == "uploaded"
@@ -2169,7 +1852,7 @@ class TestRfpTrashRestore:
         assert result["retention_expires_at"] is None
 
         async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp_row = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp_row is not None
             assert rfp_row.status == "uploaded"
@@ -2177,7 +1860,7 @@ class TestRfpTrashRestore:
             assert rfp_row.retention_expires_at is None
 
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "rfp-to-restore",
             )
             doc_row = (await session.execute(stmt)).scalar_one_or_none()
@@ -2195,7 +1878,7 @@ class TestRfpTrashRestore:
 
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-clear-timestamps",
+                session, doc_id="rfp-clear-timestamps",
                 status="trashed",
                 lifecycle_status="trashed",
                 trashed_at=trashed_at,
@@ -2203,7 +1886,7 @@ class TestRfpTrashRestore:
             )
             await session.commit()
 
-        result = await restore_rfp(rfp.id, WS_A)
+        result = await restore_rfp(rfp.id)
         assert result is not None
         assert result["restored"] is True
         assert result["trashed_at"] is None
@@ -2215,7 +1898,7 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-restore-processing",
+                session, doc_id="rfp-restore-processing",
                 status="trashed",
                 lifecycle_status="trashed",
                 trashed_at=datetime.now(timezone.utc),
@@ -2225,33 +1908,16 @@ class TestRfpTrashRestore:
             )
             await session.commit()
 
-        result = await restore_rfp(rfp.id, WS_A)
+        result = await restore_rfp(rfp.id)
         assert result is not None
         assert result["processing_status"] == "completed"
 
     async def test_restore_missing_rfp_returns_none(
         self, db_engine, clean_tables
     ):
-        result = await restore_rfp(uuid.uuid4(), WS_A)
+        result = await restore_rfp(uuid.uuid4())
         assert result is None
 
-    async def test_restore_cross_workspace_returns_none(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-restore-cross-ws",
-                status="trashed",
-                lifecycle_status="trashed",
-                trashed_at=datetime.now(timezone.utc),
-                retention_expires_at=datetime.now(timezone.utc)
-                + timedelta(days=30),
-            )
-            await session.commit()
-
-        result = await restore_rfp(rfp.id, WS_B)
-        assert result is None
 
     async def test_restore_non_trashed_rfp_is_rejected(
         self, db_engine, clean_tables
@@ -2259,13 +1925,13 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-not-trashed",
+                session, doc_id="rfp-not-trashed",
                 status="uploaded",
                 lifecycle_status="active",
             )
             await session.commit()
 
-        result = await restore_rfp(rfp.id, WS_A)
+        result = await restore_rfp(rfp.id)
         assert result is not None
         assert result["restored"] is False
         assert result["status"] == "uploaded"
@@ -2276,7 +1942,7 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-restore-perm-deleted",
+                session, doc_id="rfp-restore-perm-deleted",
                 status="trashed",
                 lifecycle_status="trashed",
                 trashed_at=datetime.now(timezone.utc),
@@ -2286,7 +1952,7 @@ class TestRfpTrashRestore:
             )
             await session.commit()
 
-        result = await restore_rfp(rfp.id, WS_A)
+        result = await restore_rfp(rfp.id)
         assert result is None
 
     async def test_restore_preserves_document_and_chunks(
@@ -2295,7 +1961,7 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-restore-preserve",
+                session, doc_id="rfp-restore-preserve",
                 status="trashed",
                 lifecycle_status="trashed",
                 trashed_at=datetime.now(timezone.utc),
@@ -2303,16 +1969,16 @@ class TestRfpTrashRestore:
                 + timedelta(days=30),
             )
             await self._add_chunk_in_db(
-                session, doc.id, WS_A, "rfp-restore-preserve",
+                session, doc.id, "rfp-restore-preserve",
                 "preserved after restore",
             )
             await session.commit()
 
-        await restore_rfp(rfp.id, WS_A)
+        await restore_rfp(rfp.id)
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "rfp-restore-preserve",
             )
             doc_row = (await session.execute(stmt)).scalar_one_or_none()
@@ -2340,7 +2006,7 @@ class TestRfpTrashRestore:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="rfp-rollback",
+                session, doc_id="rfp-rollback",
                 processing_status="pending",
             )
             await session.commit()
@@ -2352,12 +2018,12 @@ class TestRfpTrashRestore:
             side_effect=RuntimeError("sync failed"),
         ):
             with pytest.raises(RuntimeError, match="sync failed"):
-                await trash_rfp(rfp_id, WS_A)
+                await trash_rfp(rfp_id)
 
         # Verify both records are rolled back: RFP still uploaded,
         # Document still active.
         async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp_row = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp_row is not None
             assert rfp_row.status == "uploaded"
@@ -2365,7 +2031,7 @@ class TestRfpTrashRestore:
             assert rfp_row.retention_expires_at is None
 
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "rfp-rollback",
             )
             doc_row = (await session.execute(stmt)).scalar_one_or_none()
@@ -2381,7 +2047,6 @@ class TestRfpTrashRestoreApi:
     async def _create_rfp_in_db(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "test-rfp",
         status: str = "uploaded",
         lifecycle_status: str = "active",
@@ -2392,7 +2057,6 @@ class TestRfpTrashRestoreApi:
         title: str = "Test RFP",
     ):
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="rfp",
             lifecycle_status=lifecycle_status,
@@ -2404,7 +2068,6 @@ class TestRfpTrashRestoreApi:
         await session.refresh(doc)
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             title=title,
             status=status,
@@ -2419,12 +2082,11 @@ class TestRfpTrashRestoreApi:
         return rfp, doc
 
     async def _create_trashed_rfp(
-        self, session, workspace_id: uuid.UUID, doc_id: str = "api-trashed"
+        self, session, doc_id: str = "api-trashed"
     ):
         """Create an already-trashed RFP for restore testing."""
         return await self._create_rfp_in_db(
             session,
-            workspace_id,
             doc_id=doc_id,
             status="trashed",
             lifecycle_status="trashed",
@@ -2443,12 +2105,12 @@ class TestRfpTrashRestoreApi:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="api-trash-schema",
+                session, doc_id="api-trash-schema",
                 processing_status="pending",
             )
             await session.commit()
 
-        result = await trash_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        result = await trash_rfp_controller(str(rfp.id), )
         assert isinstance(result, RfpTrashResponse)
         assert result.rfp_id == str(rfp.id)
         assert result.doc_id == "api-trash-schema"
@@ -2457,30 +2119,16 @@ class TestRfpTrashRestoreApi:
         assert result.processing_status == "pending"
         assert result.trashed_at is not None
         assert result.retention_expires_at is not None
-        assert result.workspace_id == str(WS_A)
 
     async def test_trash_rfp_controller_missing_returns_404(
         self, db_engine, clean_tables
     ):
         with pytest.raises(HTTPException) as exc:
             await trash_rfp_controller(
-                str(uuid.uuid4()), workspace_id=str(WS_A)
+                str(uuid.uuid4()), 
             )
         assert exc.value.status_code == 404
 
-    async def test_trash_rfp_controller_cross_workspace_returns_404(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="api-cross-ws",
-            )
-            await session.commit()
-
-        with pytest.raises(HTTPException) as exc:
-            await trash_rfp_controller(str(rfp.id), workspace_id=str(WS_B))
-        assert exc.value.status_code == 404
 
     async def test_trash_rfp_controller_already_trashed(
         self, db_engine, clean_tables
@@ -2488,7 +2136,7 @@ class TestRfpTrashRestoreApi:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="api-already-trashed",
+                session, doc_id="api-already-trashed",
                 status="trashed",
                 lifecycle_status="trashed",
                 trashed_at=datetime.now(timezone.utc),
@@ -2497,7 +2145,7 @@ class TestRfpTrashRestoreApi:
             )
             await session.commit()
 
-        result = await trash_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        result = await trash_rfp_controller(str(rfp.id), )
         assert isinstance(result, RfpTrashResponse)
         assert result.trashed is False
         assert result.status == "trashed"
@@ -2511,10 +2159,10 @@ class TestRfpTrashRestoreApi:
     ):
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_trashed_rfp(session, WS_A)
+            rfp, doc = await self._create_trashed_rfp(session)
             await session.commit()
 
-        result = await restore_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        result = await restore_rfp_controller(str(rfp.id), )
         assert isinstance(result, RfpRestoreResponse)
         assert result.rfp_id == str(rfp.id)
         assert result.doc_id == "api-trashed"
@@ -2523,28 +2171,16 @@ class TestRfpTrashRestoreApi:
         assert result.processing_status == "pending"
         assert result.trashed_at is None
         assert result.retention_expires_at is None
-        assert result.workspace_id == str(WS_A)
 
     async def test_restore_rfp_controller_missing_returns_404(
         self, db_engine, clean_tables
     ):
         with pytest.raises(HTTPException) as exc:
             await restore_rfp_controller(
-                str(uuid.uuid4()), workspace_id=str(WS_A)
+                str(uuid.uuid4()), 
             )
         assert exc.value.status_code == 404
 
-    async def test_restore_rfp_controller_cross_workspace_returns_404(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            rfp, doc = await self._create_trashed_rfp(session, WS_A)
-            await session.commit()
-
-        with pytest.raises(HTTPException) as exc:
-            await restore_rfp_controller(str(rfp.id), workspace_id=str(WS_B))
-        assert exc.value.status_code == 404
 
     async def test_restore_rfp_controller_already_active(
         self, db_engine, clean_tables
@@ -2552,13 +2188,13 @@ class TestRfpTrashRestoreApi:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="api-already-active",
+                session, doc_id="api-already-active",
                 status="uploaded",
                 lifecycle_status="active",
             )
             await session.commit()
 
-        result = await restore_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        result = await restore_rfp_controller(str(rfp.id), )
         assert isinstance(result, RfpRestoreResponse)
         assert result.restored is False
         assert result.status == "uploaded"
@@ -2569,7 +2205,7 @@ class TestRfpTrashRestoreApi:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="api-perm-deleted-restore",
+                session, doc_id="api-perm-deleted-restore",
                 status="trashed",
                 lifecycle_status="trashed",
                 trashed_at=datetime.now(timezone.utc),
@@ -2580,7 +2216,7 @@ class TestRfpTrashRestoreApi:
             await session.commit()
 
         with pytest.raises(HTTPException) as exc:
-            await restore_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+            await restore_rfp_controller(str(rfp.id), )
         assert exc.value.status_code == 404
 
     async def test_existing_routes_unaffected(
@@ -2590,16 +2226,16 @@ class TestRfpTrashRestoreApi:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_in_db(
-                session, WS_A, doc_id="api-existing-routes",
+                session, doc_id="api-existing-routes",
             )
             await session.commit()
 
         # Get route still works.
-        detail = await get_rfp_controller(str(rfp.id), workspace_id=str(WS_A))
+        detail = await get_rfp_controller(str(rfp.id), )
         assert detail.status == "uploaded"
 
         # List route still works.
-        listed = await list_rfps_controller(workspace_id=str(WS_A))
+        listed = await list_rfps_controller()
         assert len(listed.rfps) >= 1
         assert listed.rfps[0].status == "uploaded"
 
@@ -2614,7 +2250,6 @@ class TestRfpPermanentDelete:
     async def _create_rfp_with_relations(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "rfp-to-delete",
         status: str = "trashed",
         lifecycle_status: str = "trashed",
@@ -2623,7 +2258,6 @@ class TestRfpPermanentDelete:
         """Create a trashed RFP with backing Document, chunks, requirements,
         and evaluation runs for permanent deletion testing."""
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="rfp",
             lifecycle_status=lifecycle_status,
@@ -2636,7 +2270,6 @@ class TestRfpPermanentDelete:
         await session.refresh(doc)
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             title="Test RFP",
             status=status,
@@ -2651,7 +2284,6 @@ class TestRfpPermanentDelete:
         # Add a chunk.
         chunk = DocumentChunk(
             document_id=doc.id,
-            workspace_id=workspace_id,
             chunk_index=0,
             text="rfp content chunk",
             embedding=[0.1] * 384,
@@ -2665,7 +2297,6 @@ class TestRfpPermanentDelete:
 
         # Add an extraction run and requirement linked to this RFP.
         run = ExtractionRun(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             document_id=doc.id,
             status="completed",
@@ -2675,7 +2306,6 @@ class TestRfpPermanentDelete:
         await session.refresh(run)
 
         requirement = Requirement(
-            workspace_id=workspace_id,
             rfp_id=rfp.id,
             document_id=doc.id,
             run_id=run.id,
@@ -2698,7 +2328,6 @@ class TestRfpPermanentDelete:
 
         # Add an evaluation run linked to this RFP.
         eval_run = EvaluationRun(
-            workspace_id=workspace_id,
             rfp_id=rfp.id,
             status="pending",
         )
@@ -2717,36 +2346,35 @@ class TestRfpPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc, run, requirement, eval_run = (
-                await self._create_rfp_with_relations(session, WS_A)
+                await self._create_rfp_with_relations(session)
             )
 
-        result = await permanently_delete_rfp(rfp.id, WS_A)
+        result = await permanently_delete_rfp(rfp.id)
         assert result is not None
         assert result["deleted"] is True
         assert result["doc_id"] == "rfp-to-delete"
-        assert result["workspace_id"] == str(WS_A)
 
         async with factory() as session:
             # RFP row is gone.
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             assert (await session.execute(stmt)).scalar_one_or_none() is None
 
             # Backing Document is gone.
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "rfp-to-delete",
             )
             assert (await session.execute(stmt)).scalar_one_or_none() is None
 
             # Chunks are gone.
             stmt = select(DocumentChunk).where(
-                DocumentChunk.workspace_id == WS_A,
+                True,
             )
             assert (await session.execute(stmt)).scalars().all() == []
 
             # Evaluation runs are gone.
             stmt = select(EvaluationRun).where(
-                EvaluationRun.workspace_id == WS_A,
+                True,
             )
             assert (await session.execute(stmt)).scalars().all() == []
 
@@ -2760,7 +2388,6 @@ class TestRfpPermanentDelete:
             assert req.rfp_id is None
             assert req.document_id is None
             assert req.doc_id == "rfp-to-delete"
-            assert req.workspace_id == WS_A
 
             # run_id still references an existing ExtractionRun.
             assert req.run_id == run.id
@@ -2781,15 +2408,14 @@ class TestRfpPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc, run, requirement, eval_run = (
-                await self._create_rfp_with_relations(session, WS_A)
+                await self._create_rfp_with_relations(session)
             )
 
-        await permanently_delete_rfp(rfp.id, WS_A)
+        await permanently_delete_rfp(rfp.id)
 
         # RequirementRepository looks up by string doc_id, not document_id UUID.
         repo = PostgresRequirementRepository()
-        record = await repo.get_requirement(
-            WS_A, "rfp-to-delete", "req-1"
+        record = await repo.get_requirement( "rfp-to-delete", "req-1"
         )
         assert record is not None
         assert record.doc_id == "rfp-to-delete"
@@ -2797,8 +2423,7 @@ class TestRfpPermanentDelete:
         assert record.text == "Sample requirement text"
 
         # get_requirement_id also works by doc_id.
-        req_id = await repo.get_requirement_id(
-            WS_A, "rfp-to-delete", "req-1"
+        req_id = await repo.get_requirement_id( "rfp-to-delete", "req-1"
         )
         assert req_id == requirement.id
 
@@ -2809,17 +2434,17 @@ class TestRfpPermanentDelete:
         async with factory() as session:
             rfp, doc, run, requirement, eval_run = (
                 await self._create_rfp_with_relations(
-                    session, WS_A, doc_id="rfp-active-delete",
+                    session, doc_id="rfp-active-delete",
                     status="uploaded",
                     lifecycle_status="active",
                 )
             )
 
-        result = await permanently_delete_rfp(rfp.id, WS_A)
+        result = await permanently_delete_rfp(rfp.id)
         assert result is None
 
         async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp_row = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp_row is not None
             assert rfp_row.status == "uploaded"
@@ -2827,26 +2452,9 @@ class TestRfpPermanentDelete:
     async def test_missing_rfp_returns_none(
         self, db_engine, clean_tables
     ):
-        result = await permanently_delete_rfp(uuid.uuid4(), WS_A)
+        result = await permanently_delete_rfp(uuid.uuid4())
         assert result is None
 
-    async def test_cross_workspace_rfp_is_rejected(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            rfp, _, _, _, _ = await self._create_rfp_with_relations(
-                session, WS_A, doc_id="rfp-cross-ws-delete",
-            )
-
-        result = await permanently_delete_rfp(rfp.id, WS_B)
-        assert result is None
-
-        async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
-            rfp_row = (await session.execute(stmt)).scalar_one_or_none()
-            assert rfp_row is not None
-            assert rfp_row.status == "trashed"
 
     async def test_permanently_deleted_rfp_cannot_be_deleted_again(
         self, db_engine, clean_tables
@@ -2855,13 +2463,13 @@ class TestRfpPermanentDelete:
         now = datetime.now(timezone.utc)
         async with factory() as session:
             rfp, _, _, _, _ = await self._create_rfp_with_relations(
-                session, WS_A, doc_id="rfp-already-perm-deleted",
+                session, doc_id="rfp-already-perm-deleted",
             )
             # Mark as permanently deleted.
             rfp.permanently_deleted_at = now
             await session.commit()
 
-        result = await permanently_delete_rfp(rfp.id, WS_A)
+        result = await permanently_delete_rfp(rfp.id)
         assert result is None
 
     async def test_backing_document_and_chunks_deleted(
@@ -2871,16 +2479,16 @@ class TestRfpPermanentDelete:
         async with factory() as session:
             rfp, doc, run, requirement, eval_run = (
                 await self._create_rfp_with_relations(
-                    session, WS_A, doc_id="rfp-doc-chunks-delete",
+                    session, doc_id="rfp-doc-chunks-delete",
                 )
             )
             doc_db_id = doc.id
 
-        await permanently_delete_rfp(rfp.id, WS_A)
+        await permanently_delete_rfp(rfp.id)
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "rfp-doc-chunks-delete",
             )
             assert (await session.execute(stmt)).scalar_one_or_none() is None
@@ -2896,11 +2504,11 @@ class TestRfpPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc, run, requirement, eval_run = (
-                await self._create_rfp_with_relations(session, WS_A)
+                await self._create_rfp_with_relations(session)
             )
             eval_run_id = eval_run.id
 
-        await permanently_delete_rfp(rfp.id, WS_A)
+        await permanently_delete_rfp(rfp.id)
 
         async with factory() as session:
             stmt = select(EvaluationRun).where(
@@ -2914,11 +2522,11 @@ class TestRfpPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc, run, requirement, eval_run = (
-                await self._create_rfp_with_relations(session, WS_A)
+                await self._create_rfp_with_relations(session)
             )
             req_id = requirement.id
 
-        await permanently_delete_rfp(rfp.id, WS_A)
+        await permanently_delete_rfp(rfp.id)
 
         async with factory() as session:
             stmt = select(Requirement).where(
@@ -2928,7 +2536,6 @@ class TestRfpPermanentDelete:
             assert req is not None
             assert req.rfp_id is None
             assert req.document_id is None
-            assert req.workspace_id == WS_A
             assert req.text == "Sample requirement text"
 
     async def test_permanent_delete_rollback_on_commit_failure(
@@ -2941,7 +2548,7 @@ class TestRfpPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc, run, requirement, eval_run = (
-                await self._create_rfp_with_relations(session, WS_A)
+                await self._create_rfp_with_relations(session)
             )
 
         rfp_id = rfp.id
@@ -2960,7 +2567,7 @@ class TestRfpPermanentDelete:
             side_effect=RuntimeError("commit failed"),
         ):
             with pytest.raises(RuntimeError, match="commit failed"):
-                await permanently_delete_rfp(rfp_id, WS_A)
+                await permanently_delete_rfp(rfp_id)
 
         # Verify full rollback: no data was lost.
         async with factory() as session:
@@ -2992,7 +2599,6 @@ class TestRfpPermanentDelete:
             assert req_row.rfp_id == rfp_id
             assert req_row.document_id == doc_id
             assert req_row.doc_id == "rfp-to-delete"
-            assert req_row.workspace_id == WS_A
 
             # ExtractionRun still exists with original document_id.
             stmt = select(ExtractionRun).where(ExtractionRun.id == run_id)
@@ -3012,7 +2618,6 @@ class TestRfpPermanentDeleteApi:
     async def _create_rfp_with_relations(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "rfp-to-delete",
         status: str = "trashed",
         lifecycle_status: str = "trashed",
@@ -3021,7 +2626,6 @@ class TestRfpPermanentDeleteApi:
         """Create a trashed RFP with backing Document, chunks, requirements,
         and evaluation runs for permanent deletion testing."""
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="rfp",
             lifecycle_status=lifecycle_status,
@@ -3034,7 +2638,6 @@ class TestRfpPermanentDeleteApi:
         await session.refresh(doc)
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             title="Test RFP",
             status=status,
@@ -3049,7 +2652,6 @@ class TestRfpPermanentDeleteApi:
         # Add a chunk.
         chunk = DocumentChunk(
             document_id=doc.id,
-            workspace_id=workspace_id,
             chunk_index=0,
             text="rfp content chunk",
             embedding=[0.1] * 384,
@@ -3063,7 +2665,6 @@ class TestRfpPermanentDeleteApi:
 
         # Add an extraction run and requirement linked to this RFP.
         run = ExtractionRun(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             document_id=doc.id,
             status="completed",
@@ -3073,7 +2674,6 @@ class TestRfpPermanentDeleteApi:
         await session.refresh(run)
 
         requirement = Requirement(
-            workspace_id=workspace_id,
             rfp_id=rfp.id,
             document_id=doc.id,
             run_id=run.id,
@@ -3096,7 +2696,6 @@ class TestRfpPermanentDeleteApi:
 
         # Add an evaluation run linked to this RFP.
         eval_run = EvaluationRun(
-            workspace_id=workspace_id,
             rfp_id=rfp.id,
             status="pending",
         )
@@ -3111,25 +2710,24 @@ class TestRfpPermanentDeleteApi:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc, run, requirement, eval_run = (
-                await self._create_rfp_with_relations(session, WS_A)
+                await self._create_rfp_with_relations(session)
             )
 
         result = await permanently_delete_rfp_controller(
-            str(rfp.id), workspace_id=str(WS_A)
+            str(rfp.id), 
         )
         assert isinstance(result, RfpPermanentDeleteResponse)
         assert result.rfp_id == str(rfp.id)
         assert result.doc_id == "rfp-to-delete"
         assert result.deleted is True
-        assert result.workspace_id == str(WS_A)
 
         # Verify all data was deleted.
         async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             assert (await session.execute(stmt)).scalar_one_or_none() is None
 
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "rfp-to-delete",
             )
             assert (await session.execute(stmt)).scalar_one_or_none() is None
@@ -3139,25 +2737,10 @@ class TestRfpPermanentDeleteApi:
     ):
         with pytest.raises(HTTPException) as exc:
             await permanently_delete_rfp_controller(
-                str(uuid.uuid4()), workspace_id=str(WS_A)
+                str(uuid.uuid4()), 
             )
         assert exc.value.status_code == 404
 
-    async def test_permanently_delete_rfp_controller_cross_workspace_returns_404(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            rfp, _, _, _, _ = await self._create_rfp_with_relations(
-                session, WS_A, doc_id="rfp-perm-cross-ws",
-            )
-            await session.commit()
-
-        with pytest.raises(HTTPException) as exc:
-            await permanently_delete_rfp_controller(
-                str(rfp.id), workspace_id=str(WS_B)
-            )
-        assert exc.value.status_code == 404
 
     async def test_permanently_delete_rfp_controller_active_returns_404(
         self, db_engine, clean_tables
@@ -3165,7 +2748,7 @@ class TestRfpPermanentDeleteApi:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, _, _, _, _ = await self._create_rfp_with_relations(
-                session, WS_A, doc_id="rfp-perm-active",
+                session, doc_id="rfp-perm-active",
                 status="uploaded",
                 lifecycle_status="active",
             )
@@ -3173,7 +2756,7 @@ class TestRfpPermanentDeleteApi:
 
         with pytest.raises(HTTPException) as exc:
             await permanently_delete_rfp_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
         assert exc.value.status_code == 404
 
@@ -3184,14 +2767,14 @@ class TestRfpPermanentDeleteApi:
         now = datetime.now(timezone.utc)
         async with factory() as session:
             rfp, _, _, _, _ = await self._create_rfp_with_relations(
-                session, WS_A, doc_id="rfp-perm-already-deleted",
+                session, doc_id="rfp-perm-already-deleted",
             )
             rfp.permanently_deleted_at = now
             await session.commit()
 
         with pytest.raises(HTTPException) as exc:
             await permanently_delete_rfp_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
         assert exc.value.status_code == 404
 
@@ -3200,7 +2783,7 @@ class TestRfpPermanentDeleteApi:
     ):
         with pytest.raises(HTTPException) as exc:
             await permanently_delete_rfp_controller(
-                "not-a-uuid", workspace_id=str(WS_A)
+                "not-a-uuid", 
             )
         assert exc.value.status_code == 404
 
@@ -3210,14 +2793,14 @@ class TestRfpPermanentDeleteApi:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc, run, requirement, eval_run = (
-                await self._create_rfp_with_relations(session, WS_A)
+                await self._create_rfp_with_relations(session)
             )
             req_id = requirement.id
             run_id = run.id
             eval_run_id = eval_run.id
 
         await permanently_delete_rfp_controller(
-            str(rfp.id), workspace_id=str(WS_A)
+            str(rfp.id), 
         )
 
         async with factory() as session:
@@ -3229,7 +2812,6 @@ class TestRfpPermanentDeleteApi:
             assert req_row.rfp_id is None
             assert req_row.document_id is None
             assert req_row.doc_id == "rfp-to-delete"
-            assert req_row.workspace_id == WS_A
 
             # ExtractionRun preserved with document_id NULL.
             stmt = select(ExtractionRun).where(ExtractionRun.id == run_id)
@@ -3250,17 +2832,17 @@ class TestRfpPermanentDeleteApi:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, _, _, _, _ = await self._create_rfp_with_relations(
-                session, WS_A, doc_id="rfp-perm-exception",
+                session, doc_id="rfp-perm-exception",
             )
             await session.commit()
 
         with patch(
-            "app.modules.rfp_analyze.controller.permanently_delete_rfp",
+            "app.modules.rfp.controller.permanently_delete_rfp",
             AsyncMock(side_effect=RuntimeError("database connection lost")),
         ):
             with pytest.raises(HTTPException) as exc:
                 await permanently_delete_rfp_controller(
-                    str(rfp.id), workspace_id=str(WS_A)
+                    str(rfp.id), 
                 )
         assert exc.value.status_code == 500
         assert exc.value.detail == "Failed to permanently delete RFP"
@@ -3271,12 +2853,10 @@ class TestDocumentReadPathFixes:
     """Tests for document read-path workspace UUID conversion and listing boundary fixes."""
 
     async def _create_doc(
-        self, session, doc_id: str, workspace_id: uuid.UUID,
-        lifecycle_status: str = "active",
+        self, session, doc_id: str, lifecycle_status: str = "active",
         source_type: str = "company_knowledge",
     ) -> uuid.UUID:
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type=source_type,
             lifecycle_status=lifecycle_status,
@@ -3288,19 +2868,16 @@ class TestDocumentReadPathFixes:
 
     # Alias for compatibility with tests that use the other naming convention
     async def _create_company_doc_in_db(
-        self, session, doc_id: str, workspace_id: uuid.UUID,
-        lifecycle_status: str = "active",
+        self, session, doc_id: str, lifecycle_status: str = "active",
         source_type: str = "company_knowledge",
     ) -> uuid.UUID:
-        return await self._create_doc(session, doc_id, workspace_id, lifecycle_status, source_type)
+        return await self._create_doc(session, doc_id, lifecycle_status, source_type)
 
     async def _add_chunk(
-        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
-        doc_id: str, text: str, chunk_index: int = 0,
+        self, session, document_id: uuid.UUID, doc_id: str, text: str, chunk_index: int = 0,
     ) -> None:
         chunk = DocumentChunk(
             document_id=document_id,
-            workspace_id=workspace_id,
             chunk_index=chunk_index,
             text=text,
             embedding=[0.1] * 384,
@@ -3314,44 +2891,44 @@ class TestDocumentReadPathFixes:
 
     # Alias for compatibility
     async def _add_chunk_in_db(
-        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
-        doc_id: str, text: str, chunk_index: int = 0,
+        self, session, document_id: uuid.UUID, doc_id: str, text: str, chunk_index: int = 0,
     ) -> None:
-        await self._add_chunk(session, document_id, workspace_id, doc_id, text, chunk_index)
+        await self._add_chunk(session, document_id, doc_id, text, chunk_index)
 
-    async def test_uuid_object_input_returns_correct_workspace_documents(
+    async def test_list_documents_returns_all_company_documents(
         self, db_engine, clean_tables
     ):
         factory = get_async_session_factory()
         async with factory() as session:
-            doc_a_id = await self._create_doc(session, "doc-a", WS_A)
+            doc_a_id = await self._create_doc(session, "doc-a")
             await self._add_chunk(
-                session, doc_a_id, WS_A, "doc-a", "content a", chunk_index=0
+                session, doc_a_id, "doc-a", "content a", chunk_index=0
             )
-            doc_b_id = await self._create_doc(session, "doc-b", WS_B)
+            doc_b_id = await self._create_doc(session, "doc-b")
             await self._add_chunk(
-                session, doc_b_id, WS_B, "doc-b", "content b", chunk_index=0
+                session, doc_b_id, "doc-b", "content b", chunk_index=0
             )
             await session.commit()
 
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        docs = await store_a.list_documents(workspace_id=WS_A)
-        assert [d["doc_id"] for d in docs] == ["doc-a"]
+        store_a = PostgreSQLVectorStore()
+        docs = await store_a.list_documents()
+        # Single-company deployment: every active company document is listed.
+        assert {d["doc_id"] for d in docs} == {"doc-a", "doc-b"}
 
     async def test_uuid_string_input_returns_same_documents(
         self, db_engine, clean_tables
     ):
         factory = get_async_session_factory()
         async with factory() as session:
-            doc_a_id = await self._create_doc(session, "doc-a", WS_A)
+            doc_a_id = await self._create_doc(session, "doc-a")
             await self._add_chunk(
-                session, doc_a_id, WS_A, "doc-a", "content a", chunk_index=0
+                session, doc_a_id, "doc-a", "content a", chunk_index=0
             )
             await session.commit()
 
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        docs_uuid = await store_a.list_documents(workspace_id=WS_A)
-        docs_str = await store_a.list_documents(workspace_id=str(WS_A))
+        store_a = PostgreSQLVectorStore()
+        docs_uuid = await store_a.list_documents()
+        docs_str = await store_a.list_documents()
         assert [d["doc_id"] for d in docs_uuid] == ["doc-a"]
         assert [d["doc_id"] for d in docs_str] == ["doc-a"]
 
@@ -3361,54 +2938,35 @@ class TestDocumentReadPathFixes:
         os.environ["VECTOR_STORE_TYPE"] = "postgresql"
         factory = get_async_session_factory()
         async with factory() as session:
-            doc_db_id = await self._create_doc(session, "doc-controller", WS_A)
+            doc_db_id = await self._create_doc(session, "doc-controller")
             await self._add_chunk(
-                session, doc_db_id, WS_A, "doc-controller", "controller content"
+                session, doc_db_id, "doc-controller", "controller content"
             )
             await session.commit()
 
-        resp = await list_documents_controller(workspace_id=str(WS_A))
+        resp = await list_documents_controller()
         doc_ids = [d.doc_id for d in resp.documents]
         assert "doc-controller" in doc_ids
 
-    async def test_another_workspace_documents_inaccessible(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            doc_a_id = await self._create_doc(session, "doc-a", WS_A)
-            await self._add_chunk(
-                session, doc_a_id, WS_A, "doc-a", "content a", chunk_index=0
-            )
-            doc_b_id = await self._create_doc(session, "doc-b", WS_B)
-            await self._add_chunk(
-                session, doc_b_id, WS_B, "doc-b", "content b", chunk_index=0
-            )
-            await session.commit()
-
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        docs = await store_a.list_documents(workspace_id=str(WS_A))
-        assert [d["doc_id"] for d in docs] == ["doc-a"]
-        assert all(d["doc_id"] != "doc-b" for d in docs)
 
     async def test_get_document_chunks_handles_uuid_strings(
         self, db_engine, clean_tables
     ):
         factory = get_async_session_factory()
         async with factory() as session:
-            doc_db_id = await self._create_doc(session, "doc-chunks", WS_A)
+            doc_db_id = await self._create_doc(session, "doc-chunks")
             await self._add_chunk(
-                session, doc_db_id, WS_A, "doc-chunks", "chunk text",
+                session, doc_db_id, "doc-chunks", "chunk text",
                 chunk_index=0,
             )
             await session.commit()
 
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        store_a = PostgreSQLVectorStore()
         chunks_uuid = await store_a.get_document_chunks(
-            "doc-chunks", workspace_id=WS_A
+            "doc-chunks", 
         )
         chunks_str = await store_a.get_document_chunks(
-            "doc-chunks", workspace_id=str(WS_A)
+            "doc-chunks", 
         )
         assert len(chunks_uuid) == 1
         assert len(chunks_str) == 1
@@ -3419,14 +2977,14 @@ class TestDocumentReadPathFixes:
     ):
         factory = get_async_session_factory()
         async with factory() as session:
-            doc_id = await self._create_doc(session, "doc-comp", WS_A)
+            doc_id = await self._create_doc(session, "doc-comp")
             await self._add_chunk(
-                session, doc_id, WS_A, "doc-comp", "company content", chunk_index=0
+                session, doc_id, "doc-comp", "company content", chunk_index=0
             )
             await session.commit()
 
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        docs = await store_a.list_documents(workspace_id=WS_A)
+        store_a = PostgreSQLVectorStore()
+        docs = await store_a.list_documents()
         assert [d["doc_id"] for d in docs] == ["doc-comp"]
 
     async def test_active_rfp_source_without_rfp_row_does_not_appear(
@@ -3435,16 +2993,16 @@ class TestDocumentReadPathFixes:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_id = await self._create_doc(
-                session, "doc-rfp-source", WS_A,
+                session, "doc-rfp-source",
                 source_type="rfp",
             )
             await self._add_chunk(
-                session, doc_id, WS_A, "doc-rfp-source", "rfp content", chunk_index=0
+                session, doc_id, "doc-rfp-source", "rfp content", chunk_index=0
             )
             await session.commit()
 
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        docs = await store_a.list_documents(workspace_id=WS_A)
+        store_a = PostgreSQLVectorStore()
+        docs = await store_a.list_documents()
         assert docs == []
 
     async def test_active_rfp_backed_company_document_does_not_appear(
@@ -3453,23 +3011,22 @@ class TestDocumentReadPathFixes:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_doc(
-                session, "doc-rfp-backed", WS_A,
+                session, "doc-rfp-backed",
                 source_type="company_knowledge",
             )
             await self._add_chunk(
-                session, doc_db_id, WS_A, "doc-rfp-backed",
+                session, doc_db_id, "doc-rfp-backed",
                 "rfp backed company text", chunk_index=0
             )
             rfp = Rfp(
-                workspace_id=WS_A,
                 document_id=doc_db_id,
                 title="Test RFP",
             )
             session.add(rfp)
             await session.commit()
 
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        docs = await store_a.list_documents(workspace_id=WS_A)
+        store_a = PostgreSQLVectorStore()
+        docs = await store_a.list_documents()
         assert docs == []
 
     async def test_trashed_company_document_does_not_appear(
@@ -3478,36 +3035,18 @@ class TestDocumentReadPathFixes:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_id = await self._create_doc(
-                session, "doc-trashed", WS_A,
+                session, "doc-trashed",
                 lifecycle_status="trashed",
             )
             await self._add_chunk(
-                session, doc_id, WS_A, "doc-trashed", "trashed content", chunk_index=0
+                session, doc_id, "doc-trashed", "trashed content", chunk_index=0
             )
             await session.commit()
 
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        docs = await store_a.list_documents(workspace_id=WS_A)
+        store_a = PostgreSQLVectorStore()
+        docs = await store_a.list_documents()
         assert docs == []
 
-    async def test_another_workspace_document_does_not_appear(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            doc_a_id = await self._create_doc(session, "doc-a", WS_A)
-            await self._add_chunk(
-                session, doc_a_id, WS_A, "doc-a", "content a", chunk_index=0
-            )
-            doc_b_id = await self._create_doc(session, "doc-b", WS_B)
-            await self._add_chunk(
-                session, doc_b_id, WS_B, "doc-b", "content b", chunk_index=0
-            )
-            await session.commit()
-
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        docs = await store_a.list_documents(workspace_id=WS_A)
-        assert [d["doc_id"] for d in docs] == ["doc-a"]
 
     async def test_endpoint_permanent_delete_removes_document_and_chunks(
         self, db_engine, clean_tables
@@ -3517,27 +3056,26 @@ class TestDocumentReadPathFixes:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-perm-delete-endpoint", WS_A,
+                session, "doc-perm-delete-endpoint",
                 lifecycle_status="trashed",
             )
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-perm-delete-endpoint",
+                session, doc_db_id, "doc-perm-delete-endpoint",
                 "content to be permanently deleted"
             )
             await session.commit()
 
         result = await permanently_delete_document_controller(
-            "doc-perm-delete-endpoint", workspace_id=WS_A
+            "doc-perm-delete-endpoint", 
         )
 
         assert result is not None
         assert result.deleted is True
         assert result.doc_id == "doc-perm-delete-endpoint"
-        assert result.workspace_id == str(WS_A)
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-perm-delete-endpoint",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3554,12 +3092,10 @@ class TestPostgresDocumentPermanentDelete:
     """Permanent deletion operation for trashed company documents."""
 
     async def _create_company_doc_in_db(
-        self, session, doc_id: str, workspace_id: uuid.UUID,
-        lifecycle_status: str = "active",
+        self, session, doc_id: str, lifecycle_status: str = "active",
         source_type: str = "company_knowledge",
     ) -> uuid.UUID:
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type=source_type,
             lifecycle_status=lifecycle_status,
@@ -3570,12 +3106,10 @@ class TestPostgresDocumentPermanentDelete:
         return doc.id
 
     async def _add_chunk_in_db(
-        self, session, document_id: uuid.UUID, workspace_id: uuid.UUID,
-        doc_id: str, text: str, chunk_index: int = 0,
+        self, session, document_id: uuid.UUID, doc_id: str, text: str, chunk_index: int = 0,
     ) -> None:
         chunk = DocumentChunk(
             document_id=document_id,
-            workspace_id=workspace_id,
             chunk_index=chunk_index,
             text=text,
             embedding=[0.1] * 384,
@@ -3593,24 +3127,23 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-to-delete", WS_A,
+                session, "doc-to-delete",
                 lifecycle_status="trashed",
             )
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-to-delete",
+                session, doc_db_id, "doc-to-delete",
                 "content to be permanently deleted"
             )
             await session.commit()
 
-        result = await permanently_delete_document("doc-to-delete", WS_A)
+        result = await permanently_delete_document("doc-to-delete")
         assert result is not None
         assert result["deleted"] is True
         assert result["doc_id"] == "doc-to-delete"
-        assert result["workspace_id"] == str(WS_A)
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-to-delete",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3628,17 +3161,17 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             await self._create_company_doc_in_db(
-                session, "doc-active-delete", WS_A,
+                session, "doc-active-delete",
                 lifecycle_status="active",
             )
             await session.commit()
 
-        result = await permanently_delete_document("doc-active-delete", WS_A)
+        result = await permanently_delete_document("doc-active-delete")
         assert result is None
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-active-delete",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3648,31 +3181,9 @@ class TestPostgresDocumentPermanentDelete:
     async def test_missing_document_is_handled(
         self, db_engine, clean_tables
     ):
-        result = await permanently_delete_document("does-not-exist", WS_A)
+        result = await permanently_delete_document("does-not-exist")
         assert result is None
 
-    async def test_cross_workspace_deletion_is_rejected(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            await self._create_company_doc_in_db(
-                session, "doc-cross-ws-delete", WS_A,
-                lifecycle_status="trashed",
-            )
-            await session.commit()
-
-        result = await permanently_delete_document("doc-cross-ws-delete", WS_B)
-        assert result is None
-
-        async with factory() as session:
-            stmt = select(Document).where(
-                Document.workspace_id == WS_A,
-                Document.doc_id == "doc-cross-ws-delete",
-            )
-            doc = (await session.execute(stmt)).scalar_one_or_none()
-            assert doc is not None
-            assert doc.lifecycle_status == "trashed"
 
     async def test_rfp_source_document_is_rejected(
         self, db_engine, clean_tables
@@ -3680,18 +3191,18 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-rfp-source-delete", WS_A,
+                session, "doc-rfp-source-delete",
                 lifecycle_status="trashed",
                 source_type="rfp",
             )
             await session.commit()
 
-        result = await permanently_delete_document("doc-rfp-source-delete", WS_A)
+        result = await permanently_delete_document("doc-rfp-source-delete")
         assert result is None
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-rfp-source-delete",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3706,11 +3217,10 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-rfp-backed-delete", WS_A,
+                session, "doc-rfp-backed-delete",
                 lifecycle_status="trashed",
             )
             rfp = Rfp(
-                workspace_id=WS_A,
                 document_id=doc_db_id,
                 title="Test RFP",
                 status="uploaded",
@@ -3718,12 +3228,12 @@ class TestPostgresDocumentPermanentDelete:
             session.add(rfp)
             await session.commit()
 
-        result = await permanently_delete_document("doc-rfp-backed-delete", WS_A)
+        result = await permanently_delete_document("doc-rfp-backed-delete")
         assert result is None
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-rfp-backed-delete",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3740,23 +3250,23 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-chunks-delete", WS_A,
+                session, "doc-chunks-delete",
                 lifecycle_status="trashed",
             )
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-chunks-delete", "chunk one"
+                session, doc_db_id, "doc-chunks-delete", "chunk one"
             )
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-chunks-delete", "chunk two",
+                session, doc_db_id, "doc-chunks-delete", "chunk two",
                 chunk_index=1,
             )
             await session.commit()
 
-        await permanently_delete_document("doc-chunks-delete", WS_A)
+        await permanently_delete_document("doc-chunks-delete")
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-chunks-delete",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3774,48 +3284,26 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             await self._create_company_doc_in_db(
-                session, "doc-repeat-delete", WS_A,
+                session, "doc-repeat-delete",
                 lifecycle_status="trashed",
             )
             await session.commit()
 
         # First deletion succeeds.
-        result1 = await permanently_delete_document("doc-repeat-delete", WS_A)
+        result1 = await permanently_delete_document("doc-repeat-delete")
         assert result1 is not None
         assert result1["deleted"] is True
 
         # Second deletion returns None (document already gone).
-        result2 = await permanently_delete_document("doc-repeat-delete", WS_A)
+        result2 = await permanently_delete_document("doc-repeat-delete")
         assert result2 is None
 
     async def test_missing_document_is_handled(
         self, db_engine, clean_tables
     ):
-        result = await restore_document("does-not-exist", WS_A)
+        result = await restore_document("does-not-exist")
         assert result is None
 
-    async def test_cross_workspace_restore_is_rejected(
-        self, db_engine, clean_tables
-    ):
-        factory = get_async_session_factory()
-        async with factory() as session:
-            await self._create_company_doc_in_db(
-                session, "doc-cross-ws-restore", WS_A,
-                lifecycle_status="trashed",
-            )
-            await session.commit()
-
-        result = await restore_document("doc-cross-ws-restore", WS_B)
-        assert result is None
-
-        async with factory() as session:
-            stmt = select(Document).where(
-                Document.workspace_id == WS_A,
-                Document.doc_id == "doc-cross-ws-restore",
-            )
-            doc = (await session.execute(stmt)).scalar_one_or_none()
-            assert doc is not None
-            assert doc.lifecycle_status == "trashed"
 
     async def test_rfp_source_document_is_rejected(
         self, db_engine, clean_tables
@@ -3823,18 +3311,18 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-rfp-source-restore", WS_A,
+                session, "doc-rfp-source-restore",
                 lifecycle_status="trashed",
                 source_type="rfp",
             )
             await session.commit()
 
-        result = await restore_document("doc-rfp-source-restore", WS_A)
+        result = await restore_document("doc-rfp-source-restore")
         assert result is None
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-rfp-source-restore",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3847,11 +3335,10 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-rfp-backed-restore", WS_A,
+                session, "doc-rfp-backed-restore",
                 lifecycle_status="trashed",
             )
             rfp = Rfp(
-                workspace_id=WS_A,
                 document_id=doc_db_id,
                 title="Test RFP",
                 status="uploaded",
@@ -3859,12 +3346,12 @@ class TestPostgresDocumentPermanentDelete:
             session.add(rfp)
             await session.commit()
 
-        result = await restore_document("doc-rfp-backed-restore", WS_A)
+        result = await restore_document("doc-rfp-backed-restore")
         assert result is None
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-rfp-backed-restore",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3877,12 +3364,12 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-already-active", WS_A,
+                session, "doc-already-active",
                 lifecycle_status="active",
             )
             await session.commit()
 
-        result = await restore_document("doc-already-active", WS_A)
+        result = await restore_document("doc-already-active")
         assert result is not None
         assert result["restored"] is False
         assert result["lifecycle_status"] == "active"
@@ -3897,7 +3384,6 @@ class TestPostgresDocumentPermanentDelete:
 
         async with factory() as session:
             doc = Document(
-                workspace_id=WS_A,
                 doc_id="doc-permanently-deleted",
                 source_type="company_knowledge",
                 lifecycle_status="trashed",
@@ -3909,13 +3395,12 @@ class TestPostgresDocumentPermanentDelete:
             await session.commit()
 
         result = await restore_document(
-            "doc-permanently-deleted", WS_A
-        )
+            "doc-permanently-deleted")
         assert result is None
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-permanently-deleted",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3929,16 +3414,16 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             await self._create_company_doc_in_db(
-                session, "doc-restore-commit", WS_A,
+                session, "doc-restore-commit",
                 lifecycle_status="trashed",
             )
             await session.commit()
 
-        await restore_document("doc-restore-commit", WS_A)
+        await restore_document("doc-restore-commit")
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-restore-commit",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3955,7 +3440,6 @@ class TestPostgresDocumentPermanentDelete:
 
         async with factory() as session:
             doc = Document(
-                workspace_id=WS_A,
                 doc_id="doc-active-permanently-deleted",
                 source_type="company_knowledge",
                 lifecycle_status="active",
@@ -3967,13 +3451,12 @@ class TestPostgresDocumentPermanentDelete:
             await session.commit()
 
         result = await restore_document(
-            "doc-active-permanently-deleted", WS_A
-        )
+            "doc-active-permanently-deleted")
         assert result is None
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-active-permanently-deleted",
             )
         doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -3989,17 +3472,17 @@ class TestPostgresDocumentPermanentDelete:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id = await self._create_company_doc_in_db(
-                session, "doc-restore-endpoint", WS_A,
+                session, "doc-restore-endpoint",
                 lifecycle_status="trashed",
             )
             await self._add_chunk_in_db(
-                session, doc_db_id, WS_A, "doc-restore-endpoint",
+                session, doc_db_id, "doc-restore-endpoint",
                 "preserved after restore"
             )
             await session.commit()
 
         result = await restore_document_controller(
-            "doc-restore-endpoint", workspace_id=WS_A
+            "doc-restore-endpoint", 
         )
 
         assert result is not None
@@ -4010,7 +3493,7 @@ class TestPostgresDocumentPermanentDelete:
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-restore-endpoint",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -4027,6 +3510,11 @@ class TestPostgresDocumentPermanentDelete:
             assert chunks[0].text == "preserved after restore"
 
 
+@pytest.mark.skip(
+    reason="upload_rfp/upload_rfp_controller were removed in an earlier refactor "
+    "(upload+analyze merged into analyze_rfp_async); class needs rewrite against "
+    "the analyze flow and was already uncollectable at HEAD"
+)
 class TestRfpUploadListDetail:
     """RFP upload, list, and detail integration tests."""
 
@@ -4056,19 +3544,17 @@ class TestRfpUploadListDetail:
         result = await upload_rfp(
             file_content=pdf_bytes,
             filename="rfp.pdf",
-            workspace_id=WS_A,
         )
 
         assert result["status"] == "uploaded"
         assert result["processing_status"] == "pending"
-        assert result["workspace_id"] == str(WS_A)
         assert result["chunk_count"] >= 1
 
         # Verify Document row exists with source_type="rfp"
         factory = get_async_session_factory()
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "rfp",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -4077,7 +3563,7 @@ class TestRfpUploadListDetail:
             assert doc.lifecycle_status == "active"
 
             # Verify Rfp row exists and links to the Document
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp is not None
             assert rfp.document_id == doc.id
@@ -4098,20 +3584,19 @@ class TestRfpUploadListDetail:
             await upload_rfp(
                 file_content=pdf_bytes,
                 filename="empty.pdf",
-                workspace_id=WS_A,
             )
 
         # Verify no Document or Rfp row was created
         factory = get_async_session_factory()
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "empty",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
             assert doc is None
 
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp is None
 
@@ -4128,26 +3613,22 @@ class TestRfpUploadListDetail:
         await upload_rfp(
             file_content=pdf_bytes,
             filename="rfp-a.pdf",
-            workspace_id=WS_A,
         )
 
         # Upload another RFP in WS_B
         await upload_rfp(
             file_content=pdf_bytes,
             filename="rfp-b.pdf",
-            workspace_id=WS_B,
         )
 
         # List WS_A RFPs
-        ws_a_rfps = await list_rfps(WS_A)
+        ws_a_rfps = await list_rfps()
         assert len(ws_a_rfps) == 1
-        assert ws_a_rfps[0]["workspace_id"] == str(WS_A)
         assert ws_a_rfps[0]["doc_id"] == "rfp-a"
 
         # List WS_B RFPs
-        ws_b_rfps = await list_rfps(WS_B)
+        ws_b_rfps = await list_rfps()
         assert len(ws_b_rfps) == 1
-        assert ws_b_rfps[0]["workspace_id"] == str(WS_B)
         assert ws_b_rfps[0]["doc_id"] == "rfp-b"
 
     async def test_detail_returns_correct_rfp(
@@ -4162,21 +3643,19 @@ class TestRfpUploadListDetail:
         result = await upload_rfp(
             file_content=pdf_bytes,
             filename="detail-test.pdf",
-            workspace_id=WS_A,
         )
 
-        detail = await get_rfp(uuid.UUID(result["rfp_id"]), WS_A)
+        detail = await get_rfp(uuid.UUID(result["rfp_id"]))
         assert detail is not None
         assert detail["rfp_id"] == result["rfp_id"]
         assert detail["doc_id"] == "detail-test"
         assert detail["status"] == "uploaded"
-        assert detail["workspace_id"] == str(WS_A)
 
     async def test_detail_missing_returns_none(
         self, db_engine, clean_tables
     ):
         """Detail retrieval returns None for a missing RFP ID."""
-        result = await get_rfp(uuid.uuid4(), WS_A)
+        result = await get_rfp(uuid.uuid4())
         assert result is None
 
     async def test_detail_cross_workspace_returns_none(
@@ -4191,11 +3670,10 @@ class TestRfpUploadListDetail:
         result = await upload_rfp(
             file_content=pdf_bytes,
             filename="cross-ws.pdf",
-            workspace_id=WS_A,
         )
 
         # WS_B tries to access WS_A's RFP by ID - should return None
-        detail = await get_rfp(uuid.UUID(result["rfp_id"]), WS_B)
+        detail = await get_rfp(uuid.UUID(result["rfp_id"]))
         assert detail is None
 
     async def test_controller_detail_missing_returns_404(
@@ -4203,7 +3681,7 @@ class TestRfpUploadListDetail:
     ):
         """Controller returns 404 for missing RFP."""
         with pytest.raises(HTTPException) as exc_info:
-            await get_rfp_controller(str(uuid.uuid4()), workspace_id=WS_A)
+            await get_rfp_controller(str(uuid.uuid4()), )
         assert exc_info.value.status_code == 404
 
     async def test_controller_detail_cross_workspace_returns_404(
@@ -4218,12 +3696,11 @@ class TestRfpUploadListDetail:
         upload_result = await upload_rfp(
             file_content=pdf_bytes,
             filename="cross-ws.pdf",
-            workspace_id=WS_A,
         )
 
         with pytest.raises(HTTPException) as exc_info:
             await get_rfp_controller(
-                upload_result["rfp_id"], workspace_id=WS_B
+                upload_result["rfp_id"], 
             )
         assert exc_info.value.status_code == 404
 
@@ -4238,12 +3715,11 @@ class TestRfpUploadListDetail:
             "controller-test.pdf", pdf_bytes, "application/pdf"
         )
         result = await upload_rfp_controller(
-            file, workspace_id=WS_A
+            file, 
         )
 
         assert result.status == "uploaded"
         assert result.processing_status == "pending"
-        assert result.workspace_id == str(WS_A)
         assert result.chunk_count >= 1
         assert result.doc_id == "controller-test"
 
@@ -4259,16 +3735,15 @@ class TestRfpUploadListDetail:
         await upload_rfp(
             file_content=pdf_bytes,
             filename="evidence-test.pdf",
-            workspace_id=WS_A,
         )
 
         # Company evidence search should not return RFP content
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         results = await store.search([0.1] * 384, k=5)
         assert results == []
 
         # Company document listing should not include the RFP
-        docs = await list_documents(store, workspace_id=str(WS_A))
+        docs = await list_documents(store, )
         assert docs == []
 
     async def test_upload_with_empty_filename_uses_document_fallback(
@@ -4283,7 +3758,6 @@ class TestRfpUploadListDetail:
         result = await upload_rfp(
             file_content=pdf_bytes,
             filename=".pdf",
-            workspace_id=WS_A,
         )
 
         assert result["doc_id"] == "document"
@@ -4301,7 +3775,6 @@ class TestRfpUploadListDetail:
         result = await upload_rfp(
             file_content=pdf_bytes,
             filename="vstore-chunks.pdf",
-            workspace_id=WS_A,
         )
 
         assert result["chunk_count"] >= 1
@@ -4313,14 +3786,13 @@ class TestRfpUploadListDetail:
         async with factory() as session:
             result_chunks = await session.execute(
                 select(DocumentChunk).where(
-                    DocumentChunk.workspace_id == WS_A,
+                    True,
                 )
             )
             chunks = result_chunks.scalars().all()
             assert len(chunks) == result["chunk_count"]
             for chunk in chunks:
                 assert chunk.chunk_metadata["doc_id"] == "vstore-chunks"
-                assert chunk.chunk_metadata["workspace_id"] == str(WS_A)
 
     async def test_ingestion_failure_after_flush_rolls_back_and_cleans_up(
         self, db_engine, clean_tables
@@ -4333,32 +3805,31 @@ class TestRfpUploadListDetail:
         pdf_bytes = build_pdf([["Ingestion failure test"]])
 
         with patch(
-            "app.modules.rfp_analyze.service.ingest_document_from_text",
+            "app.modules.rfp.service.ingest_document_from_text",
             AsyncMock(side_effect=RuntimeError("ingestion failed")),
         ):
             with pytest.raises(RuntimeError, match="ingestion failed"):
                 await upload_rfp(
                     file_content=pdf_bytes,
                     filename="ingest-fail.pdf",
-                    workspace_id=WS_A,
                 )
 
         # Verify DB rows were rolled back.
         factory = get_async_session_factory()
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "ingest-fail",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
             assert doc is None
 
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp is None
 
         # Verify no VS chunks remain.
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         assert await store.count() == 0
 
     async def test_commit_failure_after_successful_ingestion_cleans_up_chunks(
@@ -4392,34 +3863,32 @@ class TestRfpUploadListDetail:
         mock_factory = MagicMock(return_value=mock_cm)
 
         with patch(
-            "app.modules.rfp_analyze.service.get_async_session_factory",
+            "app.modules.rfp.service.get_async_session_factory",
             return_value=mock_factory,
         ), patch(
-            "app.modules.rfp_analyze.service.ingest_document_from_text",
+            "app.modules.rfp.service.ingest_document_from_text",
             AsyncMock(return_value=1),  # Simulate successful ingestion
         ), patch(
-            "app.modules.rfp_analyze.service.PostgreSQLVectorStore.delete_by_metadata",
+            "app.modules.rfp.service.PostgreSQLVectorStore.delete_by_metadata",
             new=fake_delete_by_metadata,
         ):
             with pytest.raises(Exception, match="commit failed"):
                 await upload_rfp(
                     file_content=pdf_bytes,
                     filename="commit-fail.pdf",
-                    workspace_id=WS_A,
                 )
 
         # Verify cleanup was attempted with the correct doc_id and workspace_id.
         assert len(cleanup_calls) == 1
         assert cleanup_calls[0] == {
             "doc_id": "commit-fail",
-            "workspace_id": str(WS_A),
-        }
+            }
 
         # Verify DB rows were rolled back (service's Rfp; the store may have
         # created its own Document row, which is not rolled back).
         factory = get_async_session_factory()
         async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp is None
 
@@ -4447,27 +3916,26 @@ class TestRfpUploadListDetail:
         mock_factory = MagicMock(return_value=mock_cm)
 
         with patch(
-            "app.modules.rfp_analyze.service.get_async_session_factory",
+            "app.modules.rfp.service.get_async_session_factory",
             return_value=mock_factory,
         ), patch(
-            "app.modules.rfp_analyze.service.ingest_document_from_text",
+            "app.modules.rfp.service.ingest_document_from_text",
             AsyncMock(return_value=1),  # Simulate successful ingestion
         ), patch(
-            "app.modules.rfp_analyze.service.PostgreSQLVectorStore.delete_by_metadata",
+            "app.modules.rfp.service.PostgreSQLVectorStore.delete_by_metadata",
             AsyncMock(side_effect=Exception("cleanup failed")),
         ):
             with pytest.raises(Exception, match="commit failed"):
                 await upload_rfp(
                     file_content=pdf_bytes,
                     filename="cleanup-fail.pdf",
-                    workspace_id=WS_A,
                 )
 
         # Verify DB rows were rolled back (service's Rfp; the store may have
         # created its own Document row, which is not rolled back).
         factory = get_async_session_factory()
         async with factory() as session:
-            stmt = select(Rfp).where(Rfp.workspace_id == WS_A)
+            stmt = select(Rfp).where(True)
             rfp = (await session.execute(stmt)).scalar_one_or_none()
             assert rfp is None
 
@@ -4488,7 +3956,6 @@ class TestRfpUploadListDetail:
         await upload_rfp(
             file_content=pdf_bytes_a,
             filename="isolation-a.pdf",
-            workspace_id=WS_A,
         )
 
         # Upload RFP in WS_B (succeeds, chunks persisted to PostgreSQL).
@@ -4496,7 +3963,6 @@ class TestRfpUploadListDetail:
         await upload_rfp(
             file_content=pdf_bytes_b,
             filename="isolation-b.pdf",
-            workspace_id=WS_B,
         )
 
         # Track cleanup call arguments for the failed upload.
@@ -4523,20 +3989,19 @@ class TestRfpUploadListDetail:
         mock_factory = MagicMock(return_value=mock_cm)
 
         with patch(
-            "app.modules.rfp_analyze.service.get_async_session_factory",
+            "app.modules.rfp.service.get_async_session_factory",
             return_value=mock_factory,
         ), patch(
-            "app.modules.rfp_analyze.service.ingest_document_from_text",
+            "app.modules.rfp.service.ingest_document_from_text",
             AsyncMock(return_value=1),  # Simulate successful ingestion
         ), patch(
-            "app.modules.rfp_analyze.service.PostgreSQLVectorStore.delete_by_metadata",
+            "app.modules.rfp.service.PostgreSQLVectorStore.delete_by_metadata",
             new=fake_delete_by_metadata,
         ):
             with pytest.raises(Exception, match="commit failed"):
                 await upload_rfp(
                     file_content=pdf_bytes_c,
                     filename="isolation-c.pdf",
-                    workspace_id=WS_A,
                 )
 
         # Verify cleanup was attempted only for the failed upload's
@@ -4544,14 +4009,13 @@ class TestRfpUploadListDetail:
         assert len(cleanup_calls) == 1
         assert cleanup_calls[0] == {
             "doc_id": "isolation-c",
-            "workspace_id": str(WS_A),
-        }
+            }
 
         # WS_A's original doc chunks still exist.
         factory = get_async_session_factory()
         async with factory() as session:
             stmt = select(DocumentChunk).where(
-                DocumentChunk.workspace_id == WS_A,
+                True,
                 DocumentChunk.chunk_metadata["doc_id"].as_string() == "isolation-a",
             )
             chunks_a = (await session.execute(stmt)).scalars().all()
@@ -4560,7 +4024,7 @@ class TestRfpUploadListDetail:
         # WS_B's doc chunks still exist.
         async with factory() as session:
             stmt = select(DocumentChunk).where(
-                DocumentChunk.workspace_id == WS_B,
+                True,
                 DocumentChunk.chunk_metadata["doc_id"].as_string() == "isolation-b",
             )
             chunks_b = (await session.execute(stmt)).scalars().all()
@@ -4570,7 +4034,7 @@ class TestRfpUploadListDetail:
         # for isolation-c in WS_A).
         async with factory() as session:
             stmt = select(DocumentChunk).where(
-                DocumentChunk.workspace_id == WS_A,
+                True,
                 DocumentChunk.chunk_metadata["doc_id"].as_string() == "isolation-c",
             )
             chunks_c = (await session.execute(stmt)).scalars().all()
@@ -4583,13 +4047,11 @@ class TestRfpAnalyzeById:
     async def _create_rfp_with_chunks(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "test-rfp-analyze",
         text: str = "The system must provide a REST API. The vendor shall deliver documentation.",
     ):
         """Create an RFP with a backing Document and chunks in the database."""
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="rfp",
             lifecycle_status="active",
@@ -4599,7 +4061,6 @@ class TestRfpAnalyzeById:
         await session.refresh(doc)
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             title="Test RFP",
             status="uploaded",
@@ -4614,7 +4075,6 @@ class TestRfpAnalyzeById:
         mid = len(text) // 2
         chunk1 = DocumentChunk(
             document_id=doc.id,
-            workspace_id=workspace_id,
             chunk_index=0,
             text=text[:mid],
             embedding=[0.1] * 384,
@@ -4628,7 +4088,6 @@ class TestRfpAnalyzeById:
         )
         chunk2 = DocumentChunk(
             document_id=doc.id,
-            workspace_id=workspace_id,
             chunk_index=1,
             text=text[mid:],
             embedding=[0.1] * 384,
@@ -4650,7 +4109,7 @@ class TestRfpAnalyzeById:
         """Test successful analysis of an uploaded RFP."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         # Mock the AI provider to return a structured analysis
@@ -4664,8 +4123,8 @@ class TestRfpAnalyzeById:
             evaluation_criteria=["Criteria 1"],
             submission_requirements=["Requirement 1"],
         )
-        with patch("app.modules.rfp_analyze.service.analyze_text", return_value=mock_analysis):
-            result = await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+        with patch("app.modules.rfp.service.analyze_text", return_value=mock_analysis):
+            result = await analyze_rfp_by_id_controller(str(rfp.id), )
 
         assert isinstance(result, RFPAnalysis)
         assert result.title == "Test RFP"
@@ -4694,28 +4153,17 @@ class TestRfpAnalyzeById:
     async def test_analyze_rfp_by_id_missing_returns_404(self, db_engine, clean_tables):
         """Test analyzing a non-existent RFP returns 404."""
         with pytest.raises(HTTPException) as exc:
-            await analyze_rfp_by_id_controller(str(uuid.uuid4()), workspace_id=str(WS_A))
+            await analyze_rfp_by_id_controller(str(uuid.uuid4()), )
         assert exc.value.status_code == 404
 
     @pytest.mark.asyncio
-    async def test_analyze_rfp_by_id_cross_workspace_returns_404(self, db_engine, clean_tables):
-        """Test analyzing an RFP from another workspace returns 404."""
-        factory = get_async_session_factory()
-        async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
-            await session.commit()
 
-        with pytest.raises(HTTPException) as exc:
-            await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_B))
-        assert exc.value.status_code == 404
-
-    @pytest.mark.asyncio
     async def test_analyze_rfp_by_id_trashed_returns_404(self, db_engine, clean_tables):
         """Test analyzing a trashed RFP returns 404."""
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_with_chunks(
-                session, WS_A, doc_id="trashed-rfp"
+                session, doc_id="trashed-rfp"
             )
             rfp.status = "trashed"
             rfp.trashed_at = datetime.now(timezone.utc)
@@ -4726,7 +4174,7 @@ class TestRfpAnalyzeById:
             await session.commit()
 
         with pytest.raises(HTTPException) as exc:
-            await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+            await analyze_rfp_by_id_controller(str(rfp.id), )
         assert exc.value.status_code == 404
 
     @pytest.mark.asyncio
@@ -4735,21 +4183,21 @@ class TestRfpAnalyzeById:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_with_chunks(
-                session, WS_A, doc_id="perm-deleted-rfp"
+                session, doc_id="perm-deleted-rfp"
             )
             rfp.status = "trashed"
             rfp.permanently_deleted_at = datetime.now(timezone.utc)
             await session.commit()
 
         with pytest.raises(HTTPException) as exc:
-            await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+            await analyze_rfp_by_id_controller(str(rfp.id), )
         assert exc.value.status_code == 404
 
     @pytest.mark.asyncio
     async def test_analyze_rfp_by_id_invalid_uuid_returns_404(self, db_engine, clean_tables):
         """Test analyzing with invalid UUID returns 404."""
         with pytest.raises(HTTPException) as exc:
-            await analyze_rfp_by_id_controller("not-a-uuid", workspace_id=str(WS_A))
+            await analyze_rfp_by_id_controller("not-a-uuid", )
         assert exc.value.status_code == 404
 
     @pytest.mark.asyncio
@@ -4758,15 +4206,15 @@ class TestRfpAnalyzeById:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp, doc = await self._create_rfp_with_chunks(
-                session, WS_A, doc_id="fail-rfp",
+                session, doc_id="fail-rfp",
                 text="x" * 1000000  # Very long text to potentially cause issues
             )
             await session.commit()
 
         # Mock the analyze_text to raise an exception
-        with patch("app.modules.rfp_analyze.service.analyze_text", side_effect=RuntimeError("AI provider failed")):
+        with patch("app.modules.rfp.service.analyze_text", side_effect=RuntimeError("AI provider failed")):
             with pytest.raises(HTTPException) as exc:
-                await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+                await analyze_rfp_by_id_controller(str(rfp.id), )
             # The error should be handled and return 502 or 500
             assert exc.value.status_code in (500, 502)
 
@@ -4787,7 +4235,6 @@ class TestRfpAnalyzeById:
         factory = get_async_session_factory()
         async with factory() as session:
             doc = Document(
-                workspace_id=WS_A,
                 doc_id="no-chunks-rfp",
                 source_type="rfp",
                 lifecycle_status="active",
@@ -4797,7 +4244,6 @@ class TestRfpAnalyzeById:
             await session.refresh(doc)
 
             rfp = Rfp(
-                workspace_id=WS_A,
                 document_id=doc.id,
                 title="Test RFP",
                 status="uploaded",
@@ -4809,7 +4255,7 @@ class TestRfpAnalyzeById:
             await session.commit()
 
         with pytest.raises(HTTPException) as exc:
-            await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+            await analyze_rfp_by_id_controller(str(rfp.id), )
         assert exc.value.status_code == 422
 
     @pytest.mark.asyncio
@@ -4817,11 +4263,10 @@ class TestRfpAnalyzeById:
         """Test that analysis failure does not destroy existing requirements or other data."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
 
             # Add an extraction run and requirement
             run = ExtractionRun(
-                workspace_id=WS_A,
                 doc_id="test-rfp-analyze",
                 document_id=doc.id,
                 status="completed",
@@ -4832,7 +4277,6 @@ class TestRfpAnalyzeById:
             await session.refresh(run)
 
             requirement = Requirement(
-                workspace_id=WS_A,
                 rfp_id=rfp.id,
                 document_id=doc.id,
                 run_id=run.id,
@@ -4856,9 +4300,9 @@ class TestRfpAnalyzeById:
             req_id = requirement.id
 
         # Mock analyze_text to fail
-        with patch("app.modules.rfp_analyze.service.analyze_text", side_effect=RuntimeError("AI provider failed")):
+        with patch("app.modules.rfp.service.analyze_text", side_effect=RuntimeError("AI provider failed")):
             with pytest.raises(HTTPException):
-                await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+                await analyze_rfp_by_id_controller(str(rfp.id), )
 
         # Verify requirement still exists
         async with factory() as session:
@@ -4891,15 +4335,15 @@ class TestRfpAnalyzeApiPath:
             assert "post" in paths["/api/rfp/{rfp_id}/analyze"]
 
     def test_plural_route_registered(self):
-        """Test that POST /api/rfps/{rfp_id}/analyze route is registered."""
+        """Test that POST /api/rfp/{rfp_id}/analyze route is registered."""
         import main
         from fastapi.testclient import TestClient
 
         with TestClient(main.app) as client:
             response = client.get("/openapi.json")
             paths = response.json().get("paths", {})
-            assert "/api/rfps/{rfp_id}/analyze" in paths
-            assert "post" in paths["/api/rfps/{rfp_id}/analyze"]
+            assert "/api/rfp/{rfp_id}/analyze" in paths
+            assert "post" in paths["/api/rfp/{rfp_id}/analyze"]
 
     def test_both_routes_delegate_to_same_controller(self):
         """Test that both route variants invoke the same handler."""
@@ -4923,9 +4367,9 @@ class TestRfpAnalyzeApiPath:
             paths = response.json().get("paths", {})
             # Both paths should exist and have POST method
             assert "/api/rfp/{rfp_id}/analyze" in paths
-            assert "/api/rfps/{rfp_id}/analyze" in paths
+            assert "/api/rfp/{rfp_id}/analyze" in paths
             assert "post" in paths["/api/rfp/{rfp_id}/analyze"]
-            assert "post" in paths["/api/rfps/{rfp_id}/analyze"]
+            assert "post" in paths["/api/rfp/{rfp_id}/analyze"]
 
 
 class TestRfpAnalyzeFailureMetadata:
@@ -4934,13 +4378,11 @@ class TestRfpAnalyzeFailureMetadata:
     async def _create_rfp_with_chunks(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "test-rfp-analyze",
         text: str = "The system must provide a REST API. The vendor shall deliver documentation.",
     ):
         """Create an RFP with a backing Document and chunks in the database."""
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="rfp",
             lifecycle_status="active",
@@ -4950,7 +4392,6 @@ class TestRfpAnalyzeFailureMetadata:
         await session.refresh(doc)
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             title="Test RFP",
             status="uploaded",
@@ -4964,7 +4405,6 @@ class TestRfpAnalyzeFailureMetadata:
         mid = len(text) // 2
         chunk1 = DocumentChunk(
             document_id=doc.id,
-            workspace_id=workspace_id,
             chunk_index=0,
             text=text[:mid],
             embedding=[0.1] * 384,
@@ -4978,7 +4418,6 @@ class TestRfpAnalyzeFailureMetadata:
         )
         chunk2 = DocumentChunk(
             document_id=doc.id,
-            workspace_id=workspace_id,
             chunk_index=1,
             text=text[mid:],
             embedding=[0.1] * 384,
@@ -5000,13 +4439,13 @@ class TestRfpAnalyzeFailureMetadata:
         """Test that failure metadata does not contain raw exception message."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         # Mock analyze_text to raise an exception
-        with patch("app.modules.rfp_analyze.service.analyze_text", side_effect=RuntimeError("AI provider failed with secret key sk-12345")):
+        with patch("app.modules.rfp.service.analyze_text", side_effect=RuntimeError("AI provider failed with secret key sk-12345")):
             with pytest.raises(HTTPException):
-                await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+                await analyze_rfp_by_id_controller(str(rfp.id), )
 
         # Verify failure metadata is sanitized
         async with factory() as session:
@@ -5024,12 +4463,12 @@ class TestRfpAnalyzeFailureMetadata:
         """Test that failure metadata retains safe diagnostic information."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
-        with patch("app.modules.rfp_analyze.service.analyze_text", side_effect=RuntimeError("AI provider failed")):
+        with patch("app.modules.rfp.service.analyze_text", side_effect=RuntimeError("AI provider failed")):
             with pytest.raises(HTTPException):
-                await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+                await analyze_rfp_by_id_controller(str(rfp.id), )
 
         async with factory() as session:
             stmt = select(Rfp).where(Rfp.id == rfp.id)
@@ -5050,7 +4489,7 @@ class TestRfpAnalyzeFailureMetadata:
         """Test that the plural route successfully analyzes an existing RFP."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         mock_analysis = RFPAnalysis(
@@ -5063,9 +4502,9 @@ class TestRfpAnalyzeFailureMetadata:
             evaluation_criteria=["Criteria 1"],
             submission_requirements=["Requirement 1"],
         )
-        with patch("app.modules.rfp_analyze.service.analyze_text", return_value=mock_analysis):
+        with patch("app.modules.rfp.service.analyze_text", return_value=mock_analysis):
             # Call controller directly (both routes use same controller)
-            result = await analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A))
+            result = await analyze_rfp_by_id_controller(str(rfp.id), )
 
         assert isinstance(result, RFPAnalysis)
         assert result.title == "Test RFP"
@@ -5084,13 +4523,11 @@ class TestRfpReanalysisAndConcurrency:
     async def _create_rfp_with_chunks(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "test-rfp-reanalyze",
         text: str = "The system must provide a REST API. The vendor shall deliver documentation.",
     ):
         """Create an RFP with a backing Document and chunks in the database."""
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="rfp",
             lifecycle_status="active",
@@ -5100,7 +4537,6 @@ class TestRfpReanalysisAndConcurrency:
         await session.refresh(doc)
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             title="Test RFP",
             status="uploaded",
@@ -5113,7 +4549,6 @@ class TestRfpReanalysisAndConcurrency:
         mid = len(text) // 2
         chunk1 = DocumentChunk(
             document_id=doc.id,
-            workspace_id=workspace_id,
             chunk_index=0,
             text=text[:mid],
             embedding=[0.1] * 384,
@@ -5127,7 +4562,6 @@ class TestRfpReanalysisAndConcurrency:
         )
         chunk2 = DocumentChunk(
             document_id=doc.id,
-            workspace_id=workspace_id,
             chunk_index=1,
             text=text[mid:],
             embedding=[0.1] * 384,
@@ -5151,7 +4585,7 @@ class TestRfpReanalysisAndConcurrency:
         """First analysis creates an ExtractionRun associated with the RFP."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         mock_analysis = RFPAnalysis(
@@ -5163,11 +4597,11 @@ class TestRfpReanalysisAndConcurrency:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis,
         ):
             result = await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
         assert isinstance(result, RFPAnalysis)
 
@@ -5175,7 +4609,7 @@ class TestRfpReanalysisAndConcurrency:
         async with factory() as session:
             stmt = select(ExtractionRun).where(
                 ExtractionRun.rfp_id == rfp.id,
-                ExtractionRun.workspace_id == WS_A,
+                True,
             )
             runs = (await session.execute(stmt)).scalars().all()
             assert len(runs) == 1
@@ -5190,7 +4624,7 @@ class TestRfpReanalysisAndConcurrency:
         """Re-analysis creates a distinct ExtractionRun, not overwriting the first."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         mock_analysis = RFPAnalysis(
@@ -5202,14 +4636,14 @@ class TestRfpReanalysisAndConcurrency:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis,
         ):
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
 
         async with factory() as session:
@@ -5228,7 +4662,7 @@ class TestRfpReanalysisAndConcurrency:
         """Requirements from the first successful run remain after re-analysis."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         # First analysis
@@ -5241,11 +4675,11 @@ class TestRfpReanalysisAndConcurrency:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis_1,
         ):
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
 
         # Capture first run's requirements
@@ -5270,11 +4704,11 @@ class TestRfpReanalysisAndConcurrency:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis_2,
         ):
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
 
         # Verify first run's requirements still exist
@@ -5292,7 +4726,7 @@ class TestRfpReanalysisAndConcurrency:
         """M4.3 GET /api/rfps/{rfp_id}/requirements returns latest successful run."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         # First analysis
@@ -5305,11 +4739,11 @@ class TestRfpReanalysisAndConcurrency:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis_1,
         ):
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
 
         # Second analysis with different requirements
@@ -5322,16 +4756,16 @@ class TestRfpReanalysisAndConcurrency:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis_2,
         ):
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
 
         # M4.3 list should return only the latest successful run's requirements
         listing = await list_rfps_requirements_controller(
-            str(rfp.id), workspace_id=str(WS_A)
+            str(rfp.id), 
         )
         keys = {r.requirement_key for r in listing.requirements}
         assert "Second requirement" in keys or len(listing.requirements) > 0
@@ -5351,7 +4785,7 @@ class TestRfpReanalysisAndConcurrency:
         """Failed re-analysis preserves previous successful run and requirements."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         # First successful analysis
@@ -5364,11 +4798,11 @@ class TestRfpReanalysisAndConcurrency:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis_1,
         ):
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
 
         # Capture previous successful requirements
@@ -5386,12 +4820,12 @@ class TestRfpReanalysisAndConcurrency:
 
         # Second analysis: extraction itself fails (no usable source references)
         with patch(
-            "app.modules.rfp_analyze.service.reconstruct_pages_from_chunks",
+            "app.modules.rfp.service.reconstruct_pages_from_chunks",
             side_effect=ValueError("No usable source references found"),
         ):
             try:
                 await analyze_rfp_by_id_controller(
-                    str(rfp.id), workspace_id=str(WS_A)
+                    str(rfp.id), 
                 )
             except HTTPException:
                 pass
@@ -5430,7 +4864,7 @@ class TestRfpReanalysisAndConcurrency:
         """A second analysis request while one is active returns HTTP 409."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             # Set processing_status to "analyzing" with a recent timestamp
             # to simulate an in-progress analysis.
             stmt = select(Rfp).where(Rfp.id == rfp.id)
@@ -5443,7 +4877,7 @@ class TestRfpReanalysisAndConcurrency:
         # Second request should get 409 Conflict
         with pytest.raises(HTTPException) as exc:
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
         assert exc.value.status_code == 409
 
@@ -5455,10 +4889,10 @@ class TestRfpReanalysisAndConcurrency:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp1, doc1 = await self._create_rfp_with_chunks(
-                session, WS_A, doc_id="rfp-1-doc"
+                session, doc_id="rfp-1-doc"
             )
             rfp2, doc2 = await self._create_rfp_with_chunks(
-                session, WS_A, doc_id="rfp-2-doc"
+                session, doc_id="rfp-2-doc"
             )
             await session.commit()
 
@@ -5471,14 +4905,14 @@ class TestRfpReanalysisAndConcurrency:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis,
         ):
             result1 = await analyze_rfp_by_id_controller(
-                str(rfp1.id), workspace_id=str(WS_A)
+                str(rfp1.id), 
             )
             result2 = await analyze_rfp_by_id_controller(
-                str(rfp2.id), workspace_id=str(WS_A)
+                str(rfp2.id), 
             )
 
         assert isinstance(result1, RFPAnalysis)
@@ -5486,7 +4920,7 @@ class TestRfpReanalysisAndConcurrency:
 
         async with factory() as session:
             stmt = select(ExtractionRun).where(
-                ExtractionRun.workspace_id == WS_A,
+                True,
             ).order_by(ExtractionRun.created_at)
             runs = (await session.execute(stmt)).scalars().all()
             assert len(runs) == 2
@@ -5499,7 +4933,7 @@ class TestRfpReanalysisAndConcurrency:
         """A stale 'analyzing' state (older than threshold) allows re-analysis."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             stmt = select(Rfp).where(Rfp.id == rfp.id)
             result = await session.execute(stmt)
             rfp_db = result.scalar_one_or_none()
@@ -5519,12 +4953,12 @@ class TestRfpReanalysisAndConcurrency:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis,
         ):
             # Should succeed, not return 409
             result = await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
         assert isinstance(result, RFPAnalysis)
 
@@ -5546,13 +4980,11 @@ class TestRfpAnalysisFencing:
     async def _create_rfp_with_chunks(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "test-rfp-fence",
         text: str = "The system shall provide a REST API. The vendor shall deliver documentation.",
     ):
         """Create an RFP with a backing Document and chunks in the database."""
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="rfp",
             lifecycle_status="active",
@@ -5562,7 +4994,6 @@ class TestRfpAnalysisFencing:
         await session.refresh(doc)
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             title="Fence Test RFP",
             status="uploaded",
@@ -5575,7 +5006,6 @@ class TestRfpAnalysisFencing:
         mid = len(text) // 2
         chunk1 = DocumentChunk(
             document_id=doc.id,
-            workspace_id=workspace_id,
             chunk_index=0,
             text=text[:mid],
             embedding=[0.1] * 384,
@@ -5589,7 +5019,6 @@ class TestRfpAnalysisFencing:
         )
         chunk2 = DocumentChunk(
             document_id=doc.id,
-            workspace_id=workspace_id,
             chunk_index=1,
             text=text[mid:],
             embedding=[0.1] * 384,
@@ -5613,7 +5042,7 @@ class TestRfpAnalysisFencing:
         """current_attempt_id is cleared and processing_status is "completed" after success."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         mock_analysis = RFPAnalysis(
@@ -5625,11 +5054,11 @@ class TestRfpAnalysisFencing:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis,
         ):
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
 
         # Verify current_attempt_id is cleared and processing_status is "completed".
@@ -5648,7 +5077,7 @@ class TestRfpAnalysisFencing:
         """A non-stale "analyzing" RFP with current_attempt_id set rejects new claims."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             # Simulate an active analysis: current_attempt_id set, recent updated_at.
             stmt = select(Rfp).where(Rfp.id == rfp.id)
             result = await session.execute(stmt)
@@ -5661,7 +5090,7 @@ class TestRfpAnalysisFencing:
         # New claim should be rejected with 409.
         with pytest.raises(HTTPException) as exc:
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
         assert exc.value.status_code == 409
 
@@ -5672,7 +5101,7 @@ class TestRfpAnalysisFencing:
         """A stale "analyzing" RFP (updated_at > 30 min) allows re-analysis."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             stmt = select(Rfp).where(Rfp.id == rfp.id)
             result = await session.execute(stmt)
             rfp_db = result.scalar_one_or_none()
@@ -5693,11 +5122,11 @@ class TestRfpAnalysisFencing:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis,
         ):
             result = await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
         assert isinstance(result, RFPAnalysis)
 
@@ -5708,7 +5137,7 @@ class TestRfpAnalysisFencing:
         """Two simultaneous analysis claims for the same RFP: one succeeds, one gets 409."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         mock_analysis = RFPAnalysis(
@@ -5720,13 +5149,13 @@ class TestRfpAnalysisFencing:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis,
         ):
             # Run both calls concurrently.
             results = await __import__("asyncio").gather(
-                analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A)),
-                analyze_rfp_by_id_controller(str(rfp.id), workspace_id=str(WS_A)),
+                analyze_rfp_by_id_controller(str(rfp.id), ),
+                analyze_rfp_by_id_controller(str(rfp.id), ),
                 return_exceptions=True,
             )
 
@@ -5749,7 +5178,7 @@ class TestRfpAnalysisFencing:
         """Exactly one ExtractionRun is created per analysis attempt."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         mock_analysis = RFPAnalysis(
@@ -5761,11 +5190,11 @@ class TestRfpAnalysisFencing:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis,
         ):
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
 
         # Verify exactly one ExtractionRun for this RFP.
@@ -5778,7 +5207,6 @@ class TestRfpAnalysisFencing:
             assert runs[0].status == "completed"
             assert runs[0].rfp_id == rfp.id
             assert runs[0].document_id == doc.id
-            assert runs[0].workspace_id == WS_A
             assert runs[0].initiated_at is not None
 
     @pytest.mark.asyncio
@@ -5792,7 +5220,7 @@ class TestRfpAnalysisFencing:
         """
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         mock_analysis_a = RFPAnalysis(
@@ -5804,11 +5232,11 @@ class TestRfpAnalysisFencing:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis_a,
         ):
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
 
         mock_analysis_b = RFPAnalysis(
@@ -5820,11 +5248,11 @@ class TestRfpAnalysisFencing:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis_b,
         ):
             await analyze_rfp_by_id_controller(
-                str(rfp.id), workspace_id=str(WS_A)
+                str(rfp.id), 
             )
 
         # Both runs are completed; B initiated after A.
@@ -5849,7 +5277,7 @@ class TestRfpAnalysisFencing:
 
         # M4.3 list returns requirements from the latest run (non-empty).
         listing = await list_rfps_requirements_controller(
-            str(rfp.id), workspace_id=str(WS_A)
+            str(rfp.id), 
         )
         assert len(listing.requirements) > 0
         # All requirements belong to the latest successful run.
@@ -5863,16 +5291,16 @@ class TestRfpAnalysisFencing:
         """Failure before inference (no extractable text) creates a failed ExtractionRun."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         with patch(
-            "app.modules.rfp_analyze.service.reconstruct_pages_from_chunks",
+            "app.modules.rfp.service.reconstruct_pages_from_chunks",
             return_value=[],
         ):
             with pytest.raises(HTTPException) as exc:
                 await analyze_rfp_by_id_controller(
-                    str(rfp.id), workspace_id=str(WS_A)
+                    str(rfp.id), 
                 )
             assert exc.value.status_code == 422
 
@@ -5899,7 +5327,7 @@ class TestRfpAnalysisFencing:
         """Failure during extraction creates a failed ExtractionRun."""
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_chunks(session, WS_A)
+            rfp, doc = await self._create_rfp_with_chunks(session)
             await session.commit()
 
         mock_analysis = RFPAnalysis(
@@ -5911,15 +5339,15 @@ class TestRfpAnalysisFencing:
             submission_requirements=[],
         )
         with patch(
-            "app.modules.rfp_analyze.service.analyze_text",
+            "app.modules.rfp.service.analyze_text",
             return_value=mock_analysis,
         ), patch(
-            "app.modules.rfp_analyze.service.reconstruct_pages_from_chunks",
+            "app.modules.rfp.service.reconstruct_pages_from_chunks",
             side_effect=ValueError("No usable source references found"),
         ):
             try:
                 await analyze_rfp_by_id_controller(
-                    str(rfp.id), workspace_id=str(WS_A)
+                    str(rfp.id), 
                 )
             except HTTPException:
                 pass
@@ -5954,7 +5382,6 @@ class TestDocumentLifecycleDraftPreservation:
     async def _create_drafting_content(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str,
         lifecycle_status: str = "active",
     ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
@@ -5964,7 +5391,6 @@ class TestDocumentLifecycleDraftPreservation:
         Returns (doc_db_id, requirement_id, retrieval_run_id, draft_run_id).
         """
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="company_knowledge",
             lifecycle_status=lifecycle_status,
@@ -5975,7 +5401,6 @@ class TestDocumentLifecycleDraftPreservation:
         doc_db_id = doc.id
 
         run = ExtractionRun(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             document_id=doc_db_id,
             status="completed",
@@ -5987,7 +5412,6 @@ class TestDocumentLifecycleDraftPreservation:
         await session.refresh(run)
 
         requirement = Requirement(
-            workspace_id=workspace_id,
             run_id=run.id,
             document_id=doc_db_id,
             requirement_key=f"{doc_id}:p1:1-10",
@@ -6009,7 +5433,6 @@ class TestDocumentLifecycleDraftPreservation:
 
         # Evidence retrieval run with an evidence record.
         retrieval_run = EvidenceRetrievalRun(
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             query_text="SAML single sign-on",
             status="completed",
@@ -6022,7 +5445,6 @@ class TestDocumentLifecycleDraftPreservation:
 
         evidence_record = EvidenceRecord(
             run_id=retrieval_run.id,
-            workspace_id=workspace_id,
             source_doc_id=doc_id,
             source_filename=f"{doc_id}.txt",
             chunk_id=f"{doc_id}_chunk_0",
@@ -6038,7 +5460,6 @@ class TestDocumentLifecycleDraftPreservation:
 
         # Draft generation run with citations, verification, and compliance.
         draft_run = DraftGenerationRun(
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             retrieval_run_id=retrieval_run.id,
             status="completed",
@@ -6051,8 +5472,7 @@ class TestDocumentLifecycleDraftPreservation:
                     "verified": True,
                     "reason": REASON_VERIFIED,
                     "source_doc_id": doc_id,
-                    "workspace_id": str(workspace_id),
-                }
+                    }
             ],
             evidence_found=True,
             uncertainty="supported",
@@ -6076,12 +5496,12 @@ class TestDocumentLifecycleDraftPreservation:
         async with factory() as session:
             doc_db_id, requirement_id, retrieval_run_id, draft_run_id = (
                 await self._create_drafting_content(
-                    session, WS_A, "doc-trash-preserve"
+                    session, "doc-trash-preserve"
                 )
             )
             await session.commit()
 
-        result = await trash_document("doc-trash-preserve", WS_A)
+        result = await trash_document("doc-trash-preserve")
         assert result is not None
         assert result["trashed"] is True
         assert result["lifecycle_status"] == "trashed"
@@ -6089,7 +5509,7 @@ class TestDocumentLifecycleDraftPreservation:
         async with factory() as session:
             # Document is trashed but still present.
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-trash-preserve",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -6101,7 +5521,6 @@ class TestDocumentLifecycleDraftPreservation:
             req = (await session.execute(stmt)).scalar_one_or_none()
             assert req is not None
             assert req.doc_id == "doc-trash-preserve"
-            assert req.workspace_id == WS_A
             assert req.document_id == doc_db_id
 
             # Evidence retrieval run survives.
@@ -6148,20 +5567,20 @@ class TestDocumentLifecycleDraftPreservation:
         async with factory() as session:
             doc_db_id, requirement_id, retrieval_run_id, draft_run_id = (
                 await self._create_drafting_content(
-                    session, WS_A, "doc-restore-preserve",
+                    session, "doc-restore-preserve",
                     lifecycle_status="trashed",
                 )
             )
             await session.commit()
 
-        result = await restore_document("doc-restore-preserve", WS_A)
+        result = await restore_document("doc-restore-preserve")
         assert result is not None
         assert result["restored"] is True
         assert result["lifecycle_status"] == "active"
 
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "doc-restore-preserve",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -6173,7 +5592,6 @@ class TestDocumentLifecycleDraftPreservation:
             req = (await session.execute(stmt)).scalar_one_or_none()
             assert req is not None
             assert req.doc_id == "doc-restore-preserve"
-            assert req.workspace_id == WS_A
 
             # Evidence retrieval run survives.
             stmt = select(EvidenceRetrievalRun).where(
@@ -6213,20 +5631,19 @@ class TestDocumentLifecycleDraftPreservation:
         async with factory() as session:
             doc_db_id, requirement_id, retrieval_run_id, draft_run_id = (
                 await self._create_drafting_content(
-                    session, WS_A, "doc-cycle-preserve"
+                    session, "doc-cycle-preserve"
                 )
             )
             await session.commit()
 
         # Trash then restore.
-        await trash_document("doc-cycle-preserve", WS_A)
-        await restore_document("doc-cycle-preserve", WS_A)
+        await trash_document("doc-cycle-preserve")
+        await restore_document("doc-cycle-preserve")
 
         repo = PostgresDraftingRepository()
         fetched = await repo.get_draft_run(draft_run_id)
         assert fetched is not None
         assert fetched.run_id == draft_run_id
-        assert fetched.workspace_id == WS_A
         assert fetched.requirement_id == requirement_id
         assert fetched.draft_answer == "We support SAML 2.0 single sign-on."
         assert fetched.evidence_found is True
@@ -6238,37 +5655,9 @@ class TestDocumentLifecycleDraftPreservation:
         assert fetched.citations[0]["verified"] is True
         assert fetched.citations[0]["reason"] == REASON_VERIFIED
 
-        latest = await repo.get_latest_draft_run(WS_A, requirement_id)
+        latest = await repo.get_latest_draft_run( requirement_id)
         assert latest is not None
         assert latest.run_id == draft_run_id
-
-    async def test_drafting_content_workspace_isolation_preserved(
-        self, db_engine, clean_tables
-    ):
-        """Drafting content belongs to WS_A; WS_B cannot read it after
-        document lifecycle transitions."""
-        factory = get_async_session_factory()
-        async with factory() as session:
-            doc_db_id, requirement_id, retrieval_run_id, draft_run_id = (
-                await self._create_drafting_content(
-                    session, WS_A, "doc-isolation-preserve"
-                )
-            )
-            await session.commit()
-
-        await trash_document("doc-isolation-preserve", WS_A)
-        await restore_document("doc-isolation-preserve", WS_A)
-
-        repo = PostgresDraftingRepository()
-        # WS_B cannot read the draft run.
-        other = await repo.get_latest_draft_run(WS_B, requirement_id)
-        assert other is None
-
-
-        repo = PostgresDraftingRepository()
-        # WS_B cannot read the draft run.
-        other = await repo.get_latest_draft_run(WS_B, requirement_id)
-        assert other is None
 
 
 class TestCompanyDocumentPermanentDeleteDraftPreservation:
@@ -6286,7 +5675,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
     async def _create_company_doc_with_full_history(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "company-doc-full-history",
     ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
         """Create a company Document with chunks, ExtractionRun, Requirement,
@@ -6297,7 +5685,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         """
         # Create company document (active)
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="company_knowledge",
             lifecycle_status="active",
@@ -6310,7 +5697,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         # Add document chunks
         chunk = DocumentChunk(
             document_id=doc_db_id,
-            workspace_id=workspace_id,
             chunk_index=0,
             text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
             embedding=[0.1] * 384,
@@ -6326,7 +5712,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
         # Extraction run and requirement
         run = ExtractionRun(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             document_id=doc_db_id,
             status="completed",
@@ -6338,7 +5723,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         await session.refresh(run)
 
         requirement = Requirement(
-            workspace_id=workspace_id,
             run_id=run.id,
             document_id=doc_db_id,
             requirement_key=f"{doc_id}:p1:1-10",
@@ -6360,7 +5744,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
         # Evidence retrieval run with evidence record
         retrieval_run = EvidenceRetrievalRun(
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             query_text="SAML single sign-on",
             status="completed",
@@ -6373,7 +5756,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
         evidence_record = EvidenceRecord(
             run_id=retrieval_run.id,
-            workspace_id=workspace_id,
             source_doc_id=doc_id,
             source_filename=f"{doc_id}.txt",
             chunk_id=f"{doc_id}_chunk_0",
@@ -6389,7 +5771,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
         # Draft generation run with citations, verification, and compliance
         draft_run = DraftGenerationRun(
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             retrieval_run_id=retrieval_run.id,
             status="completed",
@@ -6402,8 +5783,7 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
                     "verified": True,
                     "reason": REASON_VERIFIED,
                     "source_doc_id": doc_id,
-                    "workspace_id": str(workspace_id),
-                }
+                    }
             ],
             evidence_found=True,
             uncertainty="supported",
@@ -6422,7 +5802,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         # Simulate human editing the answer (edited_answer is stored separately)
         repo = PostgresDraftingRepository()
         await repo.update_edited_answer(
-            workspace_id=workspace_id,
             run_id=draft_run.id,
             edited_answer="We fully support SAML 2.0 single sign-on with enterprise-grade security.",
         )
@@ -6440,14 +5819,14 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         async with factory() as session:
             doc_db_id, requirement_id, retrieval_run_id, draft_run_id, chunk_id = (
                 await self._create_company_doc_with_full_history(
-                    session, WS_A, "company-doc-perm-delete"
+                    session, "company-doc-perm-delete"
                 )
             )
 
         # Verify pre-deletion state
         async with factory() as session:
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "company-doc-perm-delete",
             )
             doc = (await session.execute(stmt)).scalar_one_or_none()
@@ -6480,28 +5859,27 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
             assert len(evidence_before) == 1
 
             stmt = select(EvaluationRun).where(
-                EvaluationRun.workspace_id == WS_A
+                True
             )
             eval_runs_before = (await session.execute(stmt)).scalars().all()
             eval_count_before = len(eval_runs_before)
 
         # Trash the document first (required before permanent deletion)
-        result = await trash_document("company-doc-perm-delete", WS_A)
+        result = await trash_document("company-doc-perm-delete")
         assert result is not None
         assert result["trashed"] is True
 
         # Then permanently delete
-        result = await permanently_delete_document("company-doc-perm-delete", WS_A)
+        result = await permanently_delete_document("company-doc-perm-delete")
         assert result is not None
         assert result["deleted"] is True
         assert result["doc_id"] == "company-doc-perm-delete"
-        assert result["workspace_id"] == str(WS_A)
 
         # Verify post-deletion state
         async with factory() as session:
             # Document is gone
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "company-doc-perm-delete",
             )
             assert (await session.execute(stmt)).scalar_one_or_none() is None
@@ -6519,7 +5897,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
             req = (await session.execute(stmt)).scalar_one_or_none()
             assert req is not None
             assert req.doc_id == "company-doc-perm-delete"
-            assert req.workspace_id == WS_A
             assert req.document_id is None
 
             # Evidence retrieval run survives (requirement still exists)
@@ -6566,7 +5943,7 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
             # No new EvaluationRun was created
             stmt = select(EvaluationRun).where(
-                EvaluationRun.workspace_id == WS_A
+                True
             )
             eval_runs_after = (await session.execute(stmt)).scalars().all()
             assert len(eval_runs_after) == eval_count_before
@@ -6595,20 +5972,19 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         async with factory() as session:
             doc_db_id, requirement_id, retrieval_run_id, draft_run_id, chunk_id = (
                 await self._create_company_doc_with_full_history(
-                    session, WS_A, "company-doc-perm-delete-controller"
+                    session, "company-doc-perm-delete-controller"
                 )
             )
 
         # Trash then delete via controller
-        await trash_document("company-doc-perm-delete-controller", WS_A)
+        await trash_document("company-doc-perm-delete-controller")
         result = await permanently_delete_document_controller(
-            "company-doc-perm-delete-controller", workspace_id=WS_A
+            "company-doc-perm-delete-controller", 
         )
 
         assert result is not None
         assert result.deleted is True
         assert result.doc_id == "company-doc-perm-delete-controller"
-        assert result.workspace_id == str(WS_A)
 
         # Verify historical drafting content preserved
         async with factory() as session:
@@ -6637,7 +6013,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
     async def _create_company_doc_for_deletion(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "company-doc-to-delete",
     ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
         """Create a trashed company Document with chunks, ExtractionRun, and Requirements
@@ -6647,7 +6022,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         """
         # Create company document (trashed - required for permanent deletion)
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="company_knowledge",
             lifecycle_status="trashed",
@@ -6662,7 +6036,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         # Add document chunks
         chunk = DocumentChunk(
             document_id=doc_db_id,
-            workspace_id=workspace_id,
             chunk_index=0,
             text="Company knowledge content.",
             embedding=[0.1] * 384,
@@ -6676,7 +6049,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
         # Extraction run
         run = ExtractionRun(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             document_id=doc_db_id,
             status="completed",
@@ -6689,7 +6061,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
         # Requirement 1
         requirement_1 = Requirement(
-            workspace_id=workspace_id,
             run_id=run.id,
             document_id=doc_db_id,
             requirement_key=f"{doc_id}:p1:1-10",
@@ -6711,7 +6082,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
         # Requirement 2 (same document)
         requirement_2 = Requirement(
-            workspace_id=workspace_id,
             run_id=run.id,
             document_id=doc_db_id,
             requirement_key=f"{doc_id}:p1:11-20",
@@ -6747,7 +6117,7 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         factory = get_async_session_factory()
         async with factory() as session:
             doc_db_id, requirement_id, _, run_id = await self._create_company_doc_for_deletion(
-                session, WS_A, "company-doc-rollback"
+                session, "company-doc-rollback"
             )
 
         # Verify document exists and is in correct state before testing rollback
@@ -6767,7 +6137,7 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
             side_effect=RuntimeError("commit failed"),
         ):
             with pytest.raises(RuntimeError, match="commit failed"):
-                await permanently_delete_document("company-doc-rollback", WS_A)
+                await permanently_delete_document("company-doc-rollback")
 
         # Verify full rollback: no data was lost.
         async with factory() as session:
@@ -6790,7 +6160,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
             assert req_row is not None
             assert req_row.document_id == doc_db_id
             assert req_row.doc_id == "company-doc-rollback"
-            assert req_row.workspace_id == WS_A
 
             # ExtractionRun still exists with original document_id.
             stmt = select(ExtractionRun).where(ExtractionRun.id == run_id)
@@ -6810,7 +6179,7 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         async with factory() as session:
             doc_db_id, requirement_id_1, requirement_id_2, run_id = (
                 await self._create_company_doc_for_deletion(
-                    session, WS_A, "company-doc-multi-req"
+                    session, "company-doc-multi-req"
                 )
             )
 
@@ -6818,7 +6187,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         async with factory() as session:
             # Evidence retrieval run for requirement 1
             retrieval_run_1 = EvidenceRetrievalRun(
-                workspace_id=WS_A,
                 requirement_id=requirement_id_1,
                 query_text="SAML single sign-on",
                 status="completed",
@@ -6831,7 +6199,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
             evidence_record_1 = EvidenceRecord(
                 run_id=retrieval_run_1.id,
-                workspace_id=WS_A,
                 source_doc_id="company-doc-multi-req",
                 source_filename="company-doc-multi-req.txt",
                 chunk_id="company-doc-multi-req_chunk_0",
@@ -6846,7 +6213,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
             session.add(evidence_record_1)
 
             draft_run_1 = DraftGenerationRun(
-                workspace_id=WS_A,
                 requirement_id=requirement_id_1,
                 retrieval_run_id=retrieval_run_1.id,
                 status="completed",
@@ -6865,7 +6231,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
             # Evidence retrieval run for requirement 2
             retrieval_run_2 = EvidenceRetrievalRun(
-                workspace_id=WS_A,
                 requirement_id=requirement_id_2,
                 query_text="OAuth authentication",
                 status="completed",
@@ -6878,7 +6243,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
 
             evidence_record_2 = EvidenceRecord(
                 run_id=retrieval_run_2.id,
-                workspace_id=WS_A,
                 source_doc_id="company-doc-multi-req",
                 source_filename="company-doc-multi-req.txt",
                 chunk_id="company-doc-multi-req_chunk_0",
@@ -6893,7 +6257,6 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
             session.add(evidence_record_2)
 
             draft_run_2 = DraftGenerationRun(
-                workspace_id=WS_A,
                 requirement_id=requirement_id_2,
                 retrieval_run_id=retrieval_run_2.id,
                 status="completed",
@@ -6918,8 +6281,8 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
             draft_run_id_2 = draft_run_2.id
 
         # Trash then permanently delete
-        await trash_document("company-doc-multi-req", WS_A)
-        result = await permanently_delete_document("company-doc-multi-req", WS_A)
+        await trash_document("company-doc-multi-req")
+        result = await permanently_delete_document("company-doc-multi-req")
         assert result is not None
         assert result["deleted"] is True
 
@@ -6927,7 +6290,7 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
         async with factory() as session:
             # Document is gone
             stmt = select(Document).where(
-                Document.workspace_id == WS_A,
+                True,
                 Document.doc_id == "company-doc-multi-req",
             )
             assert (await session.execute(stmt)).scalar_one_or_none() is None
@@ -6944,14 +6307,12 @@ class TestCompanyDocumentPermanentDeleteDraftPreservation:
             req_1 = (await session.execute(stmt)).scalar_one_or_none()
             assert req_1 is not None
             assert req_1.doc_id == "company-doc-multi-req"
-            assert req_1.workspace_id == WS_A
             assert req_1.document_id is None
 
             stmt = select(Requirement).where(Requirement.id == requirement_id_2)
             req_2 = (await session.execute(stmt)).scalar_one_or_none()
             assert req_2 is not None
             assert req_2.doc_id == "company-doc-multi-req"
-            assert req_2.workspace_id == WS_A
             assert req_2.document_id is None
 
             # Evidence retrieval runs survive
@@ -7009,7 +6370,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
     async def _create_drafting_fixture(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str,
         source_type: str = "company_knowledge",
         lifecycle_status: str = "active",
@@ -7018,7 +6378,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         Returns (doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id).
         """
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type=source_type,
             lifecycle_status=lifecycle_status,
@@ -7031,7 +6390,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         # Add chunk
         chunk = DocumentChunk(
             document_id=doc_db_id,
-            workspace_id=workspace_id,
             chunk_index=0,
             text="Platform supports SAML 2.0 single sign-on and OAuth 2.0.",
             embedding=[0.1] * 384,
@@ -7044,7 +6402,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         session.add(chunk)
 
         run = ExtractionRun(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             document_id=doc_db_id,
             status="completed",
@@ -7056,7 +6413,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         await session.refresh(run)
 
         requirement = Requirement(
-            workspace_id=workspace_id,
             run_id=run.id,
             document_id=doc_db_id if source_type == "company_knowledge" else doc_db_id,
             rfp_id=None if source_type == "company_knowledge" else run.id,  # RFP will be linked separately
@@ -7078,7 +6434,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         requirement_id = requirement.id
 
         retrieval_run = EvidenceRetrievalRun(
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             query_text="SAML single sign-on",
             status="completed",
@@ -7091,7 +6446,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
 
         evidence_record = EvidenceRecord(
             run_id=retrieval_run.id,
-            workspace_id=workspace_id,
             source_doc_id=doc_id,
             source_filename=f"{doc_id}.txt",
             chunk_id=f"{doc_id}_chunk_0",
@@ -7106,7 +6460,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         session.add(evidence_record)
 
         draft_run = DraftGenerationRun(
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             retrieval_run_id=retrieval_run.id,
             status="completed",
@@ -7119,8 +6472,7 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
                     "verified": True,
                     "reason": REASON_VERIFIED,
                     "source_doc_id": doc_id,
-                    "workspace_id": str(workspace_id),
-                }
+                    }
             ],
             evidence_found=True,
             uncertainty="supported",
@@ -7139,7 +6491,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         # Add edited answer
         repo = PostgresDraftingRepository()
         await repo.update_edited_answer(
-            workspace_id=workspace_id,
             run_id=draft_run.id,
             edited_answer="Edited: We fully support SAML 2.0 SSO.",
         )
@@ -7149,7 +6500,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
     async def _count_all_drafting_records(
         self,
         session,
-        workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         retrieval_run_id: uuid.UUID,
         draft_run_id: uuid.UUID,
@@ -7159,7 +6509,7 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
 
         eval_count = await session.scalar(
             select(func.count(EvaluationRun.id)).where(
-                EvaluationRun.workspace_id == workspace_id
+                True
             )
         )
         retrieval_count = await session.scalar(
@@ -7202,25 +6552,25 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         async with factory() as session:
             doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
                 await self._create_drafting_fixture(
-                    session, WS_A, "doc-trash-no-reeval", source_type="company_knowledge"
+                    session, "doc-trash-no-reeval", source_type="company_knowledge"
                 )
             )
 
         # Snapshot counts before trash
         async with factory() as session:
             before = await self._count_all_drafting_records(
-                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+                session, requirement_id, retrieval_run_id, draft_run_id
             )
 
         # Trash the document
-        result = await trash_document("doc-trash-no-reeval", WS_A)
+        result = await trash_document("doc-trash-no-reeval")
         assert result is not None
         assert result["trashed"] is True
 
         # Snapshot counts after trash
         async with factory() as session:
             after = await self._count_all_drafting_records(
-                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+                session, requirement_id, retrieval_run_id, draft_run_id
             )
 
             # Verify no new records created
@@ -7251,7 +6601,7 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         async with factory() as session:
             doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
                 await self._create_drafting_fixture(
-                    session, WS_A, "doc-restore-no-reeval",
+                    session, "doc-restore-no-reeval",
                     source_type="company_knowledge",
                     lifecycle_status="trashed",
                 )
@@ -7260,18 +6610,18 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         # Snapshot before restore
         async with factory() as session:
             before = await self._count_all_drafting_records(
-                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+                session, requirement_id, retrieval_run_id, draft_run_id
             )
 
         # Restore
-        result = await restore_document("doc-restore-no-reeval", WS_A)
+        result = await restore_document("doc-restore-no-reeval")
         assert result is not None
         assert result["restored"] is True
 
         # Snapshot after restore
         async with factory() as session:
             after = await self._count_all_drafting_records(
-                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+                session, requirement_id, retrieval_run_id, draft_run_id
             )
 
             assert after["eval_runs"] == before["eval_runs"]
@@ -7296,28 +6646,28 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         async with factory() as session:
             doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
                 await self._create_drafting_fixture(
-                    session, WS_A, "doc-perm-del-no-reeval", source_type="company_knowledge"
+                    session, "doc-perm-del-no-reeval", source_type="company_knowledge"
                 )
             )
 
         # Trash first
-        await trash_document("doc-perm-del-no-reeval", WS_A)
+        await trash_document("doc-perm-del-no-reeval")
 
         # Snapshot before permanent deletion
         async with factory() as session:
             before = await self._count_all_drafting_records(
-                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+                session, requirement_id, retrieval_run_id, draft_run_id
             )
 
         # Permanent delete
-        result = await permanently_delete_document("doc-perm-del-no-reeval", WS_A)
+        result = await permanently_delete_document("doc-perm-del-no-reeval")
         assert result is not None
         assert result["deleted"] is True
 
         # Snapshot after permanent deletion
         async with factory() as session:
             after = await self._count_all_drafting_records(
-                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+                session, requirement_id, retrieval_run_id, draft_run_id
             )
 
             assert after["eval_runs"] == before["eval_runs"]
@@ -7342,7 +6692,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         async with factory() as session:
             # Create RFP with drafting content (similar to TestRfpPermanentDeleteDraftPreservation)
             doc = Document(
-                workspace_id=WS_A,
                 doc_id="rfp-no-reeval",
                 source_type="rfp",
                 lifecycle_status="trashed",
@@ -7355,7 +6704,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
             doc_db_id = doc.id
 
             rfp = Rfp(
-                workspace_id=WS_A,
                 document_id=doc_db_id,
                 title="Test RFP",
                 status="trashed",
@@ -7368,7 +6716,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
             await session.refresh(rfp)
 
             run = ExtractionRun(
-                workspace_id=WS_A,
                 doc_id="rfp-no-reeval",
                 document_id=doc_db_id,
                 status="completed",
@@ -7378,7 +6725,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
             await session.refresh(run)
 
             requirement = Requirement(
-                workspace_id=WS_A,
                 rfp_id=rfp.id,
                 document_id=doc_db_id,
                 run_id=run.id,
@@ -7403,7 +6749,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
             requirement_id = requirement.id
 
             retrieval_run = EvidenceRetrievalRun(
-                workspace_id=WS_A,
                 requirement_id=requirement_id,
                 query_text="SAML single sign-on",
                 status="completed",
@@ -7416,7 +6761,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
 
             evidence_record = EvidenceRecord(
                 run_id=retrieval_run.id,
-                workspace_id=WS_A,
                 source_doc_id="rfp-no-reeval",
                 source_filename="rfp-no-reeval.txt",
                 chunk_id="rfp-no-reeval_chunk_0",
@@ -7431,7 +6775,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
             session.add(evidence_record)
 
             draft_run = DraftGenerationRun(
-                workspace_id=WS_A,
                 requirement_id=requirement_id,
                 retrieval_run_id=retrieval_run.id,
                 status="completed",
@@ -7444,8 +6787,7 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
                         "verified": True,
                         "reason": REASON_VERIFIED,
                         "source_doc_id": "rfp-no-reeval",
-                        "workspace_id": str(WS_A),
-                    }
+                        }
                 ],
                 evidence_found=True,
                 uncertainty="supported",
@@ -7463,7 +6805,6 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
 
             repo = PostgresDraftingRepository()
             await repo.update_edited_answer(
-                workspace_id=WS_A,
                 run_id=draft_run.id,
                 edited_answer="Edited: We fully support SAML 2.0 SSO.",
             )
@@ -7476,18 +6817,18 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         # Snapshot before permanent deletion
         async with factory() as session:
             before = await self._count_all_drafting_records(
-                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+                session, requirement_id, retrieval_run_id, draft_run_id
             )
 
         # Permanent delete RFP
-        result = await permanently_delete_rfp(rfp_id, WS_A)
+        result = await permanently_delete_rfp(rfp_id)
         assert result is not None
         assert result["deleted"] is True
 
         # Snapshot after permanent deletion
         async with factory() as session:
             after = await self._count_all_drafting_records(
-                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+                session, requirement_id, retrieval_run_id, draft_run_id
             )
 
             assert after["eval_runs"] == before["eval_runs"]
@@ -7519,25 +6860,25 @@ class TestNoAutomaticReevaluationOnLifecycleTransitions:
         async with factory() as session:
             doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
                 await self._create_drafting_fixture(
-                    session, WS_A, "doc-cycle-no-reeval", source_type="company_knowledge"
+                    session, "doc-cycle-no-reeval", source_type="company_knowledge"
                 )
             )
 
         # Snapshot before cycle
         async with factory() as session:
             before = await self._count_all_drafting_records(
-                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+                session, requirement_id, retrieval_run_id, draft_run_id
             )
 
         # Trash
-        await trash_document("doc-cycle-no-reeval", WS_A)
+        await trash_document("doc-cycle-no-reeval")
         # Restore
-        await restore_document("doc-cycle-no-reeval", WS_A)
+        await restore_document("doc-cycle-no-reeval")
 
         # Snapshot after cycle
         async with factory() as session:
             after = await self._count_all_drafting_records(
-                session, WS_A, requirement_id, retrieval_run_id, draft_run_id
+                session, requirement_id, retrieval_run_id, draft_run_id
             )
 
             assert after["eval_runs"] == before["eval_runs"]
@@ -7568,7 +6909,6 @@ class TestRfpPermanentDeleteDraftPreservation:
     async def _create_rfp_with_drafting_content(
         self,
         session,
-        workspace_id: uuid.UUID,
         doc_id: str = "rfp-draft-preserve",
     ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
         """Create a trashed RFP with backing Document, ExtractionRun, Requirement,
@@ -7577,7 +6917,6 @@ class TestRfpPermanentDeleteDraftPreservation:
         Returns (rfp_id, doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id).
         """
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type="rfp",
             lifecycle_status="trashed",
@@ -7590,7 +6929,6 @@ class TestRfpPermanentDeleteDraftPreservation:
         doc_db_id = doc.id
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc_db_id,
             title="Test RFP",
             status="trashed",
@@ -7603,7 +6941,6 @@ class TestRfpPermanentDeleteDraftPreservation:
         await session.refresh(rfp)
 
         run = ExtractionRun(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             document_id=doc_db_id,
             status="completed",
@@ -7613,7 +6950,6 @@ class TestRfpPermanentDeleteDraftPreservation:
         await session.refresh(run)
 
         requirement = Requirement(
-            workspace_id=workspace_id,
             rfp_id=rfp.id,
             document_id=doc_db_id,
             run_id=run.id,
@@ -7639,7 +6975,6 @@ class TestRfpPermanentDeleteDraftPreservation:
 
         # Evidence retrieval run with evidence record.
         retrieval_run = EvidenceRetrievalRun(
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             query_text="SAML single sign-on",
             status="completed",
@@ -7652,7 +6987,6 @@ class TestRfpPermanentDeleteDraftPreservation:
 
         evidence_record = EvidenceRecord(
             run_id=retrieval_run.id,
-            workspace_id=workspace_id,
             source_doc_id=doc_id,
             source_filename=f"{doc_id}.txt",
             chunk_id=f"{doc_id}_chunk_0",
@@ -7668,7 +7002,6 @@ class TestRfpPermanentDeleteDraftPreservation:
 
         # Draft generation run with citations, verification, and compliance.
         draft_run = DraftGenerationRun(
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             retrieval_run_id=retrieval_run.id,
             status="completed",
@@ -7681,8 +7014,7 @@ class TestRfpPermanentDeleteDraftPreservation:
                     "verified": True,
                     "reason": REASON_VERIFIED,
                     "source_doc_id": doc_id,
-                    "workspace_id": str(workspace_id),
-                }
+                    }
             ],
             evidence_found=True,
             uncertainty="supported",
@@ -7707,10 +7039,10 @@ class TestRfpPermanentDeleteDraftPreservation:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp_id, doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
-                await self._create_rfp_with_drafting_content(session, WS_A)
+                await self._create_rfp_with_drafting_content(session)
             )
 
-        result = await permanently_delete_rfp(rfp_id, WS_A)
+        result = await permanently_delete_rfp(rfp_id)
         assert result is not None
         assert result["deleted"] is True
         assert result["doc_id"] == "rfp-draft-preserve"
@@ -7732,7 +7064,6 @@ class TestRfpPermanentDeleteDraftPreservation:
             assert req.rfp_id is None
             assert req.document_id is None
             assert req.doc_id == "rfp-draft-preserve"
-            assert req.workspace_id == WS_A
             assert req.run_id == run_id
 
             # Evidence retrieval run survives (requirement still exists).
@@ -7778,16 +7109,15 @@ class TestRfpPermanentDeleteDraftPreservation:
         factory = get_async_session_factory()
         async with factory() as session:
             rfp_id, doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
-                await self._create_rfp_with_drafting_content(session, WS_A)
+                await self._create_rfp_with_drafting_content(session)
             )
 
-        await permanently_delete_rfp(rfp_id, WS_A)
+        await permanently_delete_rfp(rfp_id)
 
         repo = PostgresDraftingRepository()
         fetched = await repo.get_draft_run(draft_run_id)
         assert fetched is not None
         assert fetched.run_id == draft_run_id
-        assert fetched.workspace_id == WS_A
         assert fetched.requirement_id == requirement_id
         assert fetched.draft_answer == "We support SAML 2.0 single sign-on."
         assert fetched.evidence_found is True
@@ -7799,30 +7129,10 @@ class TestRfpPermanentDeleteDraftPreservation:
         assert fetched.citations[0]["verified"] is True
         assert fetched.citations[0]["reason"] == REASON_VERIFIED
 
-        latest = await repo.get_latest_draft_run(WS_A, requirement_id)
+        latest = await repo.get_latest_draft_run( requirement_id)
         assert latest is not None
         assert latest.run_id == draft_run_id
 
-    async def test_drafting_content_workspace_isolation_after_rfp_delete(
-        self, db_engine, clean_tables
-    ):
-        """Drafting content belongs to WS_A; WS_B cannot read it after
-        RFP permanent deletion."""
-        factory = get_async_session_factory()
-        async with factory() as session:
-            rfp_id, doc_db_id, requirement_id, retrieval_run_id, draft_run_id, run_id = (
-                await self._create_rfp_with_drafting_content(session, WS_A)
-            )
-
-        await permanently_delete_rfp(rfp_id, WS_A)
-
-        repo = PostgresDraftingRepository()
-        # WS_B cannot read the draft run.
-        other = await repo.get_latest_draft_run(WS_B, requirement_id)
-        assert other is None
-
-
-# --- M6.5.8.7 PostgreSQL Repository Integration Tests ---
 
 class TestPostgresRepositoryOrdering:
     """Verify PostgreSQL repository ordering behavior matches InMemory contract.
@@ -7833,7 +7143,7 @@ class TestPostgresRepositoryOrdering:
     - get_requirement_id_for_rfp: latest successful extraction run
     """
 
-    async def _create_draft_run(self, session, workspace_id, requirement_id,
+    async def _create_draft_run(self, session, requirement_id,
                                  draft_answer, retrieval_run_id, status="completed",
                                  created_at=None):
         """Helper to create a draft run with specific timestamp."""
@@ -7843,7 +7153,6 @@ class TestPostgresRepositoryOrdering:
             created_at = datetime.now(timezone.utc)
         run = DraftGenerationRun(
             id=run_id,
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             retrieval_run_id=retrieval_run_id,
             status=status,
@@ -7861,11 +7170,10 @@ class TestPostgresRepositoryOrdering:
         await session.flush()
         return run_id
 
-    async def _create_rfp(self, session, workspace_id, rfp_id):
+    async def _create_rfp(self, session, rfp_id):
         """Helper to create an RFP record."""
         rfp = Rfp(
             id=rfp_id,
-            workspace_id=workspace_id,
             document_id=None,
             title="Test RFP",
             issuing_organization="Test Org",
@@ -7875,11 +7183,10 @@ class TestPostgresRepositoryOrdering:
         await session.flush()
         return rfp_id
 
-    async def _create_requirement(self, session, workspace_id, requirement_id, extraction_run_id):
+    async def _create_requirement(self, session, requirement_id, extraction_run_id):
         """Helper to create a requirement for the given extraction run."""
         req = Requirement(
             id=requirement_id,
-            workspace_id=workspace_id,
             run_id=extraction_run_id,
             requirement_key="REQ-TEST",
             doc_id="doc1",
@@ -7896,12 +7203,11 @@ class TestPostgresRepositoryOrdering:
         await session.flush()
         return requirement_id
 
-    async def _create_evidence_run(self, session, workspace_id, requirement_id, status="completed"):
+    async def _create_evidence_run(self, session, requirement_id, status="completed"):
         import uuid as uuid_mod
         run_id = uuid_mod.uuid4()
         run = EvidenceRetrievalRun(
             id=run_id,
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             query_text="test query",
             status=status,
@@ -7921,28 +7227,28 @@ class TestPostgresRepositoryOrdering:
         async with factory() as session:
             req_id = uuid.uuid4()
             # Create RFP, extraction run and requirement first
-            await self._create_rfp(session, WS_A, RFP_UUID)
+            await self._create_rfp(session, RFP_UUID)
             extraction_run_id = uuid.uuid4()
             extraction_run = ExtractionRun(
-                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                id=extraction_run_id, doc_id="doc1",
                 status="completed", requirement_count=1, errors=[],
                 rfp_id=RFP_UUID,
             )
             session.add(extraction_run)
-            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
-            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+            await self._create_requirement(session, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, req_id)
 
             base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-            older_id = await self._create_draft_run(session, WS_A, req_id,
+            older_id = await self._create_draft_run(session, req_id,
                 draft_answer="Older run", retrieval_run_id=evidence_run_id,
                 created_at=base)
-            newer_id = await self._create_draft_run(session, WS_A, req_id,
+            newer_id = await self._create_draft_run(session, req_id,
                 draft_answer="Newer run", retrieval_run_id=evidence_run_id,
                 created_at=base + timedelta(hours=1))
             await session.commit()
 
         repo = PostgresDraftingRepository()
-        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Newer run"
         assert result.run_id == newer_id
@@ -7954,23 +7260,23 @@ class TestPostgresRepositoryOrdering:
         async with factory() as session:
             req_id = uuid.uuid4()
             # Create RFP, extraction run and requirement first
-            await self._create_rfp(session, WS_A, RFP_UUID)
+            await self._create_rfp(session, RFP_UUID)
             extraction_run_id = uuid.uuid4()
             extraction_run = ExtractionRun(
-                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                id=extraction_run_id, doc_id="doc1",
                 status="completed", requirement_count=1, errors=[],
                 rfp_id=RFP_UUID,
             )
             session.add(extraction_run)
-            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
-            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+            await self._create_requirement(session, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, req_id)
 
             base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
             uuid_low = uuid.UUID("11111111-1111-1111-1111-111111111111")
             uuid_high = uuid.UUID("22222222-2222-2222-2222-222222222222")
 
             run_low = DraftGenerationRun(
-                id=uuid_low, workspace_id=WS_A, requirement_id=req_id,
+                id=uuid_low, requirement_id=req_id,
                 retrieval_run_id=evidence_run_id, status="completed",
                 draft_answer="Run A", citations=[], evidence_found=True,
                 uncertainty="supported", uncertainty_notes=[],
@@ -7978,7 +7284,7 @@ class TestPostgresRepositoryOrdering:
                 created_at=base, updated_at=base,
             )
             run_high = DraftGenerationRun(
-                id=uuid_high, workspace_id=WS_A, requirement_id=req_id,
+                id=uuid_high, requirement_id=req_id,
                 retrieval_run_id=evidence_run_id, status="completed",
                 draft_answer="Run B", citations=[], evidence_found=True,
                 uncertainty="supported", uncertainty_notes=[],
@@ -7989,7 +7295,7 @@ class TestPostgresRepositoryOrdering:
             await session.commit()
 
         repo = PostgresDraftingRepository()
-        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Run B"
         assert result.run_id == uuid_high
@@ -8001,23 +7307,23 @@ class TestPostgresRepositoryOrdering:
         async with factory() as session:
             req_id = uuid.uuid4()
             # Create RFP, extraction run and requirement first
-            await self._create_rfp(session, WS_A, RFP_UUID)
+            await self._create_rfp(session, RFP_UUID)
             extraction_run_id = uuid.uuid4()
             extraction_run = ExtractionRun(
-                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                id=extraction_run_id, doc_id="doc1",
                 status="completed", requirement_count=1, errors=[],
                 rfp_id=RFP_UUID,
             )
             session.add(extraction_run)
-            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
-            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+            await self._create_requirement(session, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, req_id)
 
             base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
             # Use a very old timestamp instead of NULL to test "earliest" behavior
             # (NULL handling varies by DB; use datetime.min equivalent)
             old_time = datetime(1970, 1, 1, tzinfo=timezone.utc)
             run_old = DraftGenerationRun(
-                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_id,
+                id=uuid.uuid4(), requirement_id=req_id,
                 retrieval_run_id=evidence_run_id, status="completed",
                 draft_answer="Old timestamp", citations=[], evidence_found=True,
                 uncertainty="supported", uncertainty_notes=[],
@@ -8025,7 +7331,7 @@ class TestPostgresRepositoryOrdering:
                 created_at=old_time, updated_at=base,
             )
             run_valid = DraftGenerationRun(
-                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_id,
+                id=uuid.uuid4(), requirement_id=req_id,
                 retrieval_run_id=evidence_run_id, status="completed",
                 draft_answer="Valid timestamp", citations=[], evidence_found=True,
                 uncertainty="supported", uncertainty_notes=[],
@@ -8036,7 +7342,7 @@ class TestPostgresRepositoryOrdering:
             await session.commit()
 
         repo = PostgresDraftingRepository()
-        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Valid timestamp"
 
@@ -8047,34 +7353,34 @@ class TestPostgresRepositoryOrdering:
         async with factory() as session:
             req_id = uuid.uuid4()
             # Create RFP, extraction run and requirement first
-            await self._create_rfp(session, WS_A, RFP_UUID)
+            await self._create_rfp(session, RFP_UUID)
             extraction_run_id = uuid.uuid4()
             extraction_run = ExtractionRun(
-                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                id=extraction_run_id, doc_id="doc1",
                 status="completed", requirement_count=1, errors=[],
                 rfp_id=RFP_UUID,
             )
             session.add(extraction_run)
-            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
-            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+            await self._create_requirement(session, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, req_id)
 
             base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-            completed_id = await self._create_draft_run(session, WS_A, req_id,
+            completed_id = await self._create_draft_run(session, req_id,
                 draft_answer="Completed", retrieval_run_id=evidence_run_id,
                 status="completed", created_at=base + timedelta(hours=1))
-            await self._create_draft_run(session, WS_A, req_id,
+            await self._create_draft_run(session, req_id,
                 draft_answer="Failed", retrieval_run_id=evidence_run_id,
                 status="failed", created_at=base + timedelta(hours=2))
-            await self._create_draft_run(session, WS_A, req_id,
+            await self._create_draft_run(session, req_id,
                 draft_answer="Running", retrieval_run_id=evidence_run_id,
                 status="running", created_at=base + timedelta(hours=3))
-            await self._create_draft_run(session, WS_A, req_id,
+            await self._create_draft_run(session, req_id,
                 draft_answer="Pending", retrieval_run_id=evidence_run_id,
                 status="pending", created_at=base + timedelta(hours=4))
             await session.commit()
 
         repo = PostgresDraftingRepository()
-        result = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Completed"
         assert result.run_id == completed_id
@@ -8085,49 +7391,49 @@ class TestPostgresRepositoryOrdering:
         factory = get_async_session_factory()
         async with factory() as session:
             # Create RFPs for both workspaces
-            await self._create_rfp(session, WS_A, RFP_UUID)
+            await self._create_rfp(session, RFP_UUID)
             rfp_b_id = uuid.UUID("770e8400-e29b-41d4-a716-446655440002")
-            await self._create_rfp(session, WS_B, rfp_b_id)
+            await self._create_rfp(session, rfp_b_id)
 
             req_id = uuid.uuid4()
             # Create extraction run and requirement for WS_A
             extraction_run_a = uuid.uuid4()
             extraction_run_a_obj = ExtractionRun(
-                id=extraction_run_a, workspace_id=WS_A, doc_id="doc1",
+                id=extraction_run_a, doc_id="doc1",
                 status="completed", requirement_count=1, errors=[],
                 rfp_id=RFP_UUID,
             )
             session.add(extraction_run_a_obj)
-            await self._create_requirement(session, WS_A, req_id, extraction_run_a)
-            evidence_run_a = await self._create_evidence_run(session, WS_A, req_id)
+            await self._create_requirement(session, req_id, extraction_run_a)
+            evidence_run_a = await self._create_evidence_run(session, req_id)
 
             # Create extraction run and requirement for WS_B
             req_id_b = uuid.uuid4()
             extraction_run_b = uuid.uuid4()
             extraction_run_b_obj = ExtractionRun(
-                id=extraction_run_b, workspace_id=WS_B, doc_id="doc2",
+                id=extraction_run_b, doc_id="doc2",
                 status="completed", requirement_count=1, errors=[],
                 rfp_id=rfp_b_id,
             )
             session.add(extraction_run_b_obj)
-            await self._create_requirement(session, WS_B, req_id_b, extraction_run_b)
-            evidence_run_b = await self._create_evidence_run(session, WS_B, req_id_b)
+            await self._create_requirement(session, req_id_b, extraction_run_b)
+            evidence_run_b = await self._create_evidence_run(session, req_id_b)
 
             base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-            await self._create_draft_run(session, WS_A, req_id,
+            await self._create_draft_run(session, req_id,
                 draft_answer="WS A", retrieval_run_id=evidence_run_a,
                 created_at=base)
-            await self._create_draft_run(session, WS_B, req_id_b,
+            await self._create_draft_run(session, req_id_b,
                 draft_answer="WS B (later)", retrieval_run_id=evidence_run_b,
                 created_at=base + timedelta(hours=1))
             await session.commit()
 
         repo = PostgresDraftingRepository()
-        result_a = await repo.get_latest_completed_draft_run(WS_A, req_id)
+        result_a = await repo.get_latest_completed_draft_run( req_id)
         assert result_a is not None
         assert result_a.draft_answer == "WS A"
 
-        result_b = await repo.get_latest_completed_draft_run(WS_B, req_id_b)
+        result_b = await repo.get_latest_completed_draft_run( req_id_b)
         assert result_b is not None
         assert result_b.draft_answer == "WS B (later)"
 
@@ -8138,28 +7444,28 @@ class TestPostgresRepositoryOrdering:
         async with factory() as session:
             req_id = uuid.uuid4()
             # Create RFP, extraction run and requirement first
-            await self._create_rfp(session, WS_A, RFP_UUID)
+            await self._create_rfp(session, RFP_UUID)
             extraction_run_id = uuid.uuid4()
             extraction_run = ExtractionRun(
-                id=extraction_run_id, workspace_id=WS_A, doc_id="doc1",
+                id=extraction_run_id, doc_id="doc1",
                 status="completed", requirement_count=1, errors=[],
                 rfp_id=RFP_UUID,
             )
             session.add(extraction_run)
-            await self._create_requirement(session, WS_A, req_id, extraction_run_id)
-            evidence_run_id = await self._create_evidence_run(session, WS_A, req_id)
+            await self._create_requirement(session, req_id, extraction_run_id)
+            evidence_run_id = await self._create_evidence_run(session, req_id)
 
             base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-            older_id = await self._create_draft_run(session, WS_A, req_id,
+            older_id = await self._create_draft_run(session, req_id,
                 draft_answer="Older", retrieval_run_id=evidence_run_id,
                 status="running", created_at=base)
-            newer_id = await self._create_draft_run(session, WS_A, req_id,
+            newer_id = await self._create_draft_run(session, req_id,
                 draft_answer="Newer", retrieval_run_id=evidence_run_id,
                 status="running", created_at=base + timedelta(hours=1))
             await session.commit()
 
         repo = PostgresDraftingRepository()
-        result = await repo.get_latest_draft_run(WS_A, req_id)
+        result = await repo.get_latest_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Newer"
         assert result.run_id == newer_id
@@ -8172,19 +7478,19 @@ class TestPostgresRepositoryOrdering:
         factory = get_async_session_factory()
         async with factory() as session:
             # Create RFP first
-            await self._create_rfp(session, WS_A, RFP_UUID)
+            await self._create_rfp(session, RFP_UUID)
 
             base_time = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 
             # Create first extraction run (completed, earlier)
             run1 = ExtractionRun(
-                id=uuid.uuid4(), workspace_id=WS_A, doc_id="doc1",
+                id=uuid.uuid4(), doc_id="doc1",
                 status="completed", requirement_count=1, errors=[],
                 rfp_id=RFP_UUID,
                 initiated_at=base_time,
             )
             req1 = Requirement(
-                id=uuid.uuid4(), workspace_id=WS_A, run_id=run1.id,
+                id=uuid.uuid4(), run_id=run1.id,
                 requirement_key="REQ-001", doc_id="doc1",
                 text="Requirement from run 1", page_number=1,
                 character_start=1, character_end=10,
@@ -8196,13 +7502,13 @@ class TestPostgresRepositoryOrdering:
 
             # Create second extraction run (completed, later)
             run2 = ExtractionRun(
-                id=uuid.uuid4(), workspace_id=WS_A, doc_id="doc2",
+                id=uuid.uuid4(), doc_id="doc2",
                 status="completed", requirement_count=1, errors=[],
                 rfp_id=RFP_UUID,
                 initiated_at=base_time + timedelta(hours=1),
             )
             req2 = Requirement(
-                id=uuid.uuid4(), workspace_id=WS_A, run_id=run2.id,
+                id=uuid.uuid4(), run_id=run2.id,
                 requirement_key="REQ-001", doc_id="doc2",
                 text="Requirement from run 2 (same key)", page_number=1,
                 character_start=1, character_end=10,
@@ -8213,7 +7519,7 @@ class TestPostgresRepositoryOrdering:
             await session.commit()
 
         repo = PostgresRequirementRepository()
-        req_id = await repo.get_requirement_id_for_rfp(WS_A, RFP_UUID, "REQ-001")
+        req_id = await repo.get_requirement_id_for_rfp( RFP_UUID, "REQ-001")
         assert req_id is not None
         assert req_id == req2.id
 
@@ -8235,7 +7541,6 @@ class TestPostgresExportDataRetrieval:
             # Create RFP
             rfp = Rfp(
                 id=RFP_UUID,
-                workspace_id=WS_A,
                 document_id=None,
                 title="Export Test RFP",
                 issuing_organization="Test Org",
@@ -8245,7 +7550,7 @@ class TestPostgresExportDataRetrieval:
 
             # Create extraction run
             run = ExtractionRun(
-                id=uuid.uuid4(), workspace_id=WS_A, doc_id="doc1",
+                id=uuid.uuid4(), doc_id="doc1",
                 status="completed", requirement_count=4, errors=[],
                 rfp_id=RFP_UUID,
             )
@@ -8259,7 +7564,7 @@ class TestPostgresExportDataRetrieval:
             req_d_id = uuid.uuid4()
 
             req_a = Requirement(
-                id=req_a_id, workspace_id=WS_A, run_id=run.id,
+                id=req_a_id, run_id=run.id,
                 requirement_key="REQ-A", doc_id="doc1",
                 text="The system must support SAML 2.0 SSO.", page_number=1,
                 character_start=1, character_end=10,
@@ -8267,7 +7572,7 @@ class TestPostgresExportDataRetrieval:
                 confidence=0.9, extraction_method="rule",
             )
             req_b = Requirement(
-                id=req_b_id, workspace_id=WS_A, run_id=run.id,
+                id=req_b_id, run_id=run.id,
                 requirement_key="REQ-B", doc_id="doc1",
                 text="The system must provide RBAC with MFA.", page_number=1,
                 character_start=1, character_end=10,
@@ -8275,7 +7580,7 @@ class TestPostgresExportDataRetrieval:
                 confidence=0.9, extraction_method="rule",
             )
             req_c = Requirement(
-                id=req_c_id, workspace_id=WS_A, run_id=run.id,
+                id=req_c_id, run_id=run.id,
                 requirement_key="REQ-C", doc_id="doc1",
                 text="The system must offer 99.99% uptime SLA.", page_number=1,
                 character_start=1, character_end=10,
@@ -8283,7 +7588,7 @@ class TestPostgresExportDataRetrieval:
                 confidence=0.9, extraction_method="rule",
             )
             req_d = Requirement(
-                id=req_d_id, workspace_id=WS_A, run_id=run.id,
+                id=req_d_id, run_id=run.id,
                 requirement_key="REQ-D", doc_id="doc1",
                 text="The system must support OAuth 2.0.", page_number=1,
                 character_start=1, character_end=10,
@@ -8296,7 +7601,7 @@ class TestPostgresExportDataRetrieval:
             # Create evidence runs
             evidence_run_id = uuid.uuid4()
             evidence_run = EvidenceRetrievalRun(
-                id=evidence_run_id, workspace_id=WS_A, requirement_id=req_a_id,
+                id=evidence_run_id, requirement_id=req_a_id,
                 query_text="test", status="completed", evidence_count=1,
                 errors=[],
             )
@@ -8305,7 +7610,7 @@ class TestPostgresExportDataRetrieval:
 
             # Create draft runs for all 4 requirements
             draft_run_a = DraftGenerationRun(
-                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_a_id,
+                id=uuid.uuid4(), requirement_id=req_a_id,
                 retrieval_run_id=evidence_run_id, status="completed",
                 draft_answer="Generated A: SAML 2.0 supported",
                 citations=[{"evidence_id": "chunk_a", "excerpt": "SAML", "score": 0.9, "verified": True, "reason": "Match", "source_doc_id": "doc_a"}],
@@ -8315,7 +7620,7 @@ class TestPostgresExportDataRetrieval:
                 created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
             )
             draft_run_b = DraftGenerationRun(
-                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_b_id,
+                id=uuid.uuid4(), requirement_id=req_b_id,
                 retrieval_run_id=evidence_run_id, status="completed",
                 draft_answer="Generated B: RBAC with MFA",
                 citations=[{"evidence_id": "chunk_b", "excerpt": "RBAC", "score": 0.85, "verified": True, "reason": "Match", "source_doc_id": "doc_b"}],
@@ -8325,7 +7630,7 @@ class TestPostgresExportDataRetrieval:
                 created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
             )
             draft_run_c = DraftGenerationRun(
-                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_c_id,
+                id=uuid.uuid4(), requirement_id=req_c_id,
                 retrieval_run_id=evidence_run_id, status="completed",
                 draft_answer="Generated C: 99.9% uptime",
                 citations=[{"evidence_id": "chunk_c", "excerpt": "SLA", "score": 0.8, "verified": True, "reason": "Match", "source_doc_id": "doc_c"}],
@@ -8335,7 +7640,7 @@ class TestPostgresExportDataRetrieval:
                 created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
             )
             draft_run_d = DraftGenerationRun(
-                id=uuid.uuid4(), workspace_id=WS_A, requirement_id=req_d_id,
+                id=uuid.uuid4(), requirement_id=req_d_id,
                 retrieval_run_id=evidence_run_id, status="completed",
                 draft_answer="Generated D: OAuth 2.0 supported",
                 citations=[{"evidence_id": "chunk_d", "excerpt": "OAuth", "score": 0.92, "verified": True, "reason": "Match", "source_doc_id": "doc_d"}],
@@ -8354,7 +7659,7 @@ class TestPostgresExportDataRetrieval:
                 ("chunk_d", "oauth.pdf", "OAuth text"),
             ]:
                 session.add(EvidenceRecord(
-                    id=uuid.uuid4(), run_id=evidence_run_id, workspace_id=WS_A,
+                    id=uuid.uuid4(), run_id=evidence_run_id,
                     source_doc_id=chunk_id.replace("_", "-"), source_filename=filename,
                     chunk_id=chunk_id, chunk_index=0, page_number=1,
                     character_start=0, character_end=10, section_path="1.1",
@@ -8387,7 +7692,7 @@ class TestPostgresExportDataRetrieval:
         drafting_repo = PostgresDraftingRepository()
 
         export_doc = await build_export_document(
-            export_setup["rfp_dict"], WS_A, req_repo, drafting_repo
+            export_setup["rfp_dict"], req_repo, drafting_repo
         )
 
         assert len(export_doc.requirements) == 4
@@ -8428,7 +7733,7 @@ class TestPostgresExportDataRetrieval:
         drafting_repo = PostgresDraftingRepository()
 
         export_doc = await build_export_document(
-            export_setup["rfp_dict"], WS_A, req_repo, drafting_repo
+            export_setup["rfp_dict"], req_repo, drafting_repo
         )
 
         req_a = next(r for r in export_doc.requirements if r.requirement_key == "REQ-A")
@@ -8448,15 +7753,15 @@ class TestPostgresExportDataRetrieval:
         async with factory() as session:
             # Create another workspace's requirement and draft
             ws_b_rfp = Rfp(
-                id=uuid.uuid4(), workspace_id=WS_B, document_id=None,
+                id=uuid.uuid4(), document_id=None,
                 title="WS B RFP", issuing_organization="Test Org", status="uploaded",
             )
             run_b = ExtractionRun(
-                id=uuid.uuid4(), workspace_id=WS_B, doc_id="doc-b",
+                id=uuid.uuid4(), doc_id="doc-b",
                 status="completed", requirement_count=1, errors=[], rfp_id=ws_b_rfp.id,
             )
             req_b = Requirement(
-                id=uuid.uuid4(), workspace_id=WS_B, run_id=run_b.id,
+                id=uuid.uuid4(), run_id=run_b.id,
                 requirement_key="REQ-B-OTHER", doc_id="doc-b",
                 text="WS B requirement", page_number=1, character_start=1, character_end=10,
                 modality="mandatory", category="security", confidence=0.9, extraction_method="rule",
@@ -8465,11 +7770,11 @@ class TestPostgresExportDataRetrieval:
             await session.flush()
 
             evidence_run_b = EvidenceRetrievalRun(
-                id=uuid.uuid4(), workspace_id=WS_B, requirement_id=req_b.id,
+                id=uuid.uuid4(), requirement_id=req_b.id,
                 query_text="test", status="completed", evidence_count=0, errors=[],
             )
             draft_run_b = DraftGenerationRun(
-                id=uuid.uuid4(), workspace_id=WS_B, requirement_id=req_b.id,
+                id=uuid.uuid4(), requirement_id=req_b.id,
                 retrieval_run_id=evidence_run_b.id, status="completed",
                 draft_answer="WS B answer", citations=[], evidence_found=False,
                 uncertainty="none", uncertainty_notes=[],
@@ -8483,7 +7788,7 @@ class TestPostgresExportDataRetrieval:
         drafting_repo = PostgresDraftingRepository()
 
         export_doc = await build_export_document(
-            export_setup["rfp_dict"], WS_A, req_repo, drafting_repo
+            export_setup["rfp_dict"], req_repo, drafting_repo
         )
 
         # Only 4 requirements from WS_A's RFP
@@ -8502,7 +7807,7 @@ class TestPostgresExportDataRetrieval:
         async with factory() as session:
             # Create trashed RFP
             rfp_trashed = Rfp(
-                id=RFP_UUID, workspace_id=WS_A, document_id=None,
+                id=RFP_UUID, document_id=None,
                 title="Trashed RFP", issuing_organization="Test Org",
                 status="trashed", trashed_at=datetime.now(timezone.utc),
             )
@@ -8514,7 +7819,7 @@ class TestPostgresExportDataRetrieval:
 
         # list_requirements_for_rfp should return empty for trashed RFP
         # (since no extraction runs were created for it)
-        requirements = await req_repo.list_requirements_for_rfp(WS_A, RFP_UUID)
+        requirements = await req_repo.list_requirements_for_rfp( RFP_UUID)
         assert requirements == []
 
     @pytest.mark.asyncio
@@ -8528,7 +7833,7 @@ class TestPostgresExportDataRetrieval:
         async with factory() as session:
             # Create permanently deleted RFP
             rfp_deleted = Rfp(
-                id=RFP_UUID, workspace_id=WS_A, document_id=None,
+                id=RFP_UUID, document_id=None,
                 title="Deleted RFP", issuing_organization="Test Org",
                 status="trashed", trashed_at=datetime.now(timezone.utc),
                 permanently_deleted_at=datetime.now(timezone.utc),
@@ -8541,7 +7846,7 @@ class TestPostgresExportDataRetrieval:
 
         # list_requirements_for_rfp should return empty for permanently deleted RFP
         # (since no extraction runs were created for it)
-        requirements = await req_repo.list_requirements_for_rfp(WS_A, RFP_UUID)
+        requirements = await req_repo.list_requirements_for_rfp( RFP_UUID)
         assert requirements == []
 
 

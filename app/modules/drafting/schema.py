@@ -15,11 +15,11 @@ LEGACY_UNVERIFIED = "legacy_unverified"
 class SourceDocumentStatus(str, Enum):
     """Current availability status of a source document.
 
-    This is resolved at response time by looking up the workspace-scoped
-    stable ``Document.doc_id`` (not the Document UUID).
+    This is resolved at response time by looking up the stable
+    ``Document.doc_id`` (not the Document UUID).
 
     Known limitation: if a document is permanently deleted and another document
-    is later ingested with the same workspace and ``doc_id``, historical
+    is later ingested with the same ``doc_id``, historical
     citations may resolve to the replacement document's current status.
     This does not mean the original source has been restored.
     """
@@ -62,14 +62,13 @@ class CitationVerificationResponse(BaseModel):
     verified: bool = Field(..., description="Whether all verification checks passed")
     reason: str = Field(..., description="Concise verification reason")
     source_doc_id: Optional[str] = Field(None, description="Matched source document ID")
-    workspace_id: Optional[str] = Field(None, description="Workspace recorded on the source passage")
     source_document_status: Optional[SourceDocumentStatus] = Field(
         None,
         description=(
             "Current availability of the source document. "
-            "Resolved via workspace-scoped stable Document.doc_id. "
+            "Resolved via stable Document.doc_id. "
             "Known limitation: if a document is permanently deleted and another "
-            "is later ingested with the same workspace and doc_id, historical "
+            "is later ingested with the same doc_id, historical "
             "citations may resolve to the replacement document's status. "
             "This does not mean the original source has been restored."
         ),
@@ -144,7 +143,6 @@ class DraftGenerationRunRecord(BaseModel):
     """Record of a draft generation run."""
 
     run_id: UUID = Field(..., description="Draft generation run ID")
-    workspace_id: UUID = Field(..., description="Workspace UUID")
     requirement_id: UUID = Field(..., description="Requirement UUID")
     retrieval_run_id: Optional[UUID] = Field(None, description="Linked evidence retrieval run ID")
     draft_answer: Optional[str] = Field(None, description="Generated draft answer")
@@ -177,7 +175,6 @@ class EvidenceRetrievalRunRecord(BaseModel):
     """Record of an evidence retrieval run."""
 
     run_id: UUID = Field(..., description="Evidence retrieval run ID")
-    workspace_id: UUID = Field(..., description="Workspace UUID")
     requirement_id: UUID = Field(..., description="Requirement UUID")
     query_text: str = Field(..., description="The search query used")
     status: str = Field(..., description="pending|running|completed|failed")
@@ -205,7 +202,6 @@ class EvidenceRecordResponse(BaseModel):
 
     id: UUID = Field(..., description="Evidence record ID")
     run_id: UUID = Field(..., description="Retrieval run ID")
-    workspace_id: UUID = Field(..., description="Workspace UUID")
     source_doc_id: str = Field(..., description="Source document ID")
     source_filename: Optional[str] = Field(None, description="Original filename")
     chunk_id: Optional[str] = Field(None, description="Chunk ID")

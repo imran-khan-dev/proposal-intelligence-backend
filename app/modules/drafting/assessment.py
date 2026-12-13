@@ -19,7 +19,7 @@ Status model
 Guarantees
 ----------
 * Only successfully verified citations may support an assessment. Failed,
-  fabricated, wrong-workspace, missing-workspace, or RFP-source citations never
+  fabricated, RFP-source citations never
   count.
 * No verified citations always yields ``needs_review`` (never
   ``non_compliant``).

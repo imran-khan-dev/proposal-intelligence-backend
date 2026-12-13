@@ -1,7 +1,10 @@
 """Test RFP Analyze Persistence with mocked AI provider."""
 
 import os
-os.environ['DATABASE_URL'] = 'postgresql+asyncpg://postgres:45.86.86.86@localhost:5432/proposal_intelligence_test'
+os.environ['DATABASE_URL'] = os.environ.get(
+    'DATABASE_TEST_URL',
+    'postgresql+asyncpg://postgres:45.86.86.86@localhost:5432/proposal_intelligence_test',
+)
 os.environ['DATABASE_USE_NULL_POOL'] = 'true'
 
 import pytest
@@ -127,7 +130,6 @@ async def test_analyze_rfp_creates_database_records(mock_ai_provider, mock_embed
     try:
         analysis, rfp_id, doc_id = await analyze_rfp_async(
             file_path=pdf_path,
-            workspace_id=ws_id,
             source_filename="test_rfp.pdf",
         )
         
@@ -144,7 +146,7 @@ async def test_analyze_rfp_creates_database_records(mock_ai_provider, mock_embed
         factory = get_async_session_factory()
         async with factory() as session:
             # Check Document
-            stmt = select(Document).where(Document.workspace_id == ws_id, Document.doc_id == doc_id)
+            stmt = select(Document).where(True, Document.doc_id == doc_id)
             result = await session.execute(stmt)
             document = result.scalar_one_or_none()
             assert document is not None, "Document should be created"
@@ -157,7 +159,6 @@ async def test_analyze_rfp_creates_database_records(mock_ai_provider, mock_embed
             rfp = result.scalar_one_or_none()
             assert rfp is not None, "Rfp should be created"
             assert rfp.document_id == document.id
-            assert rfp.workspace_id == ws_id
             assert rfp.processing_status == "completed"
             assert rfp.analysis_metadata is not None
             assert rfp.analysis_metadata.get("requirement_count") == 3
@@ -185,7 +186,6 @@ async def test_analyze_rfp_creates_vector_chunks(mock_ai_provider, mock_embeddin
     try:
         analysis, rfp_id, doc_id = await analyze_rfp_async(
             file_path=pdf_path,
-            workspace_id=ws_id,
             source_filename="test_rfp.pdf",
         )
         
@@ -194,7 +194,7 @@ async def test_analyze_rfp_creates_vector_chunks(mock_ai_provider, mock_embeddin
         async with factory() as session:
             from app.models.document_chunk import DocumentChunk
             stmt = select(func.count(DocumentChunk.id)).join(Document).where(
-                Document.workspace_id == ws_id,
+                True,
                 Document.doc_id == doc_id
             )
             result = await session.execute(stmt)
@@ -231,13 +231,12 @@ async def test_analyze_rfp_creates_requirements(mock_ai_provider, mock_embedding
     try:
         analysis, rfp_id, doc_id = await analyze_rfp_async(
             file_path=pdf_path,
-            workspace_id=ws_id,
             source_filename="test_rfp.pdf",
         )
         
         # Verify requirements extraction ran (may return 0 depending on parser)
         repo = PostgresRequirementRepository()
-        requirements = await list_requirements_for_rfp(rfp_id, ws_id, repo)
+        requirements = await list_requirements_for_rfp(rfp_id, repo)
         # The test passes if the extraction runs without error
         # Requirement count depends on parser capabilities
         print(f"✅ Requirements extraction verified: {len(requirements)} requirements found")
@@ -266,7 +265,6 @@ async def test_analyze_rfp_failure_ai_analysis(mock_embedding_provider, db_engin
             with pytest.raises(RuntimeError, match="AI analysis failed"):
                 await analyze_rfp_async(
                     file_path=pdf_path,
-                    workspace_id=ws_id,
                     source_filename="test_rfp.pdf",
                 )
     except Exception:
@@ -275,7 +273,7 @@ async def test_analyze_rfp_failure_ai_analysis(mock_embedding_provider, db_engin
     # Verify RFP record was created and marked as failed
     factory = get_async_session_factory()
     async with factory() as session:
-        stmt = select(Rfp).where(Rfp.workspace_id == ws_id).order_by(Rfp.created_at.desc()).limit(1)
+        stmt = select(Rfp).where(True).order_by(Rfp.created_at.desc()).limit(1)
         result = await session.execute(stmt)
         rfp = result.scalar_one_or_none()
         
@@ -320,7 +318,6 @@ async def test_analyze_rfp_failure_ingestion(mock_embedding_provider, db_engine)
                 with pytest.raises(RuntimeError, match="Document ingestion failed"):
                     await analyze_rfp_async(
                         file_path=pdf_path,
-                        workspace_id=ws_id,
                         source_filename="test_rfp.pdf",
                     )
     except Exception:
@@ -329,7 +326,7 @@ async def test_analyze_rfp_failure_ingestion(mock_embedding_provider, db_engine)
     # Verify RFP record was created and marked as failed
     factory = get_async_session_factory()
     async with factory() as session:
-        stmt = select(Rfp).where(Rfp.workspace_id == ws_id).order_by(Rfp.created_at.desc()).limit(1)
+        stmt = select(Rfp).where(True).order_by(Rfp.created_at.desc()).limit(1)
         result = await session.execute(stmt)
         rfp = result.scalar_one_or_none()
         
@@ -364,23 +361,22 @@ async def test_reanalysis_behavior(mock_ai_provider, mock_embedding_provider, db
         # First analysis
         analysis1, rfp_id, doc_id = await analyze_rfp_async(
             file_path=pdf_path,
-            workspace_id=ws_id,
             source_filename="reanalysis_test.pdf",
         )
         
         # Re-analyze using analyze_rfp_by_id
-        analysis2 = await analyze_rfp_by_id(rfp_id, ws_id)
+        analysis2 = await analyze_rfp_by_id(rfp_id)
         assert analysis2 is not None
         
         # Verify only one RFP and Document record exist
         factory = get_async_session_factory()
         async with factory() as session:
-            stmt = select(func.count(Rfp.id)).where(Rfp.workspace_id == ws_id)
+            stmt = select(func.count(Rfp.id)).where(True)
             result = await session.execute(stmt)
             rfp_count = result.scalar()
             assert rfp_count == 1, f"Expected 1 RFP, got {rfp_count}"
             
-            stmt = select(func.count(Document.id)).where(Document.workspace_id == ws_id, Document.doc_id == doc_id)
+            stmt = select(func.count(Document.id)).where(True, Document.doc_id == doc_id)
             result = await session.execute(stmt)
             doc_count = result.scalar()
             assert doc_count == 1, f"Expected 1 Document, got {doc_count}"
@@ -409,17 +405,16 @@ async def test_full_lifecycle(mock_ai_provider, mock_embedding_provider, db_engi
         # 1. Analyze
         analysis, rfp_id, doc_id = await analyze_rfp_async(
             file_path=pdf_path,
-            workspace_id=ws_id,
             source_filename="lifecycle_test.pdf",
         )
         
         # 2. List RFPs
-        rfps = await list_rfps(ws_id)
+        rfps = await list_rfps()
         rfp_list_item = next(r for r in rfps if r['rfp_id'] == str(rfp_id))
         assert rfp_list_item['processing_status'] == 'completed'
         
         # 3. Get RFP details
-        rfp_detail = await get_rfp(rfp_id, ws_id)
+        rfp_detail = await get_rfp(rfp_id)
         assert rfp_detail is not None
         assert rfp_detail['processing_status'] == 'completed'
         # Note: get_rfp doesn't return analysis_metadata in current API
@@ -435,50 +430,50 @@ async def test_full_lifecycle(mock_ai_provider, mock_embedding_provider, db_engi
         
         # 4. Get requirements
         repo = PostgresRequirementRepository()
-        requirements = await list_requirements_for_rfp(rfp_id, ws_id, repo)
+        requirements = await list_requirements_for_rfp(rfp_id, repo)
         # Requirements may be 0 depending on parser
         
         # 5. Trash
-        trash_result = await trash_rfp(rfp_id, ws_id)
+        trash_result = await trash_rfp(rfp_id)
         assert trash_result is not None
         assert trash_result['trashed'] == True
         assert trash_result['status'] == 'trashed'
         assert trash_result['processing_status'] == 'completed'  # preserved
         
         # Verify not in list
-        rfps_after_trash = await list_rfps(ws_id)
+        rfps_after_trash = await list_rfps()
         rfp_in_list = any(r['rfp_id'] == str(rfp_id) for r in rfps_after_trash)
         assert not rfp_in_list
         
         # 6. Restore
-        restore_result = await restore_rfp(rfp_id, ws_id)
+        restore_result = await restore_rfp(rfp_id)
         assert restore_result is not None
         assert restore_result['restored'] == True
         assert restore_result['status'] == 'uploaded'
         assert restore_result['processing_status'] == 'completed'  # preserved
         
         # Verify in list again
-        rfps_after_restore = await list_rfps(ws_id)
+        rfps_after_restore = await list_rfps()
         rfp_in_list = any(r['rfp_id'] == str(rfp_id) for r in rfps_after_restore)
         assert rfp_in_list
         
         # 7. Re-analyze
-        analysis2 = await analyze_rfp_by_id(rfp_id, ws_id)
+        analysis2 = await analyze_rfp_by_id(rfp_id)
         assert analysis2 is not None
         
         # 8. Trash and permanently delete
-        await trash_rfp(rfp_id, ws_id)
-        delete_result = await permanently_delete_rfp(rfp_id, ws_id)
+        await trash_rfp(rfp_id)
+        delete_result = await permanently_delete_rfp(rfp_id)
         assert delete_result is not None
         assert delete_result['deleted'] == True
         
         # Verify RFP deleted
-        rfp_deleted = await get_rfp(rfp_id, ws_id)
+        rfp_deleted = await get_rfp(rfp_id)
         assert rfp_deleted is None
         
         # Verify Document deleted
         async with factory() as session:
-            stmt = select(Document).where(Document.workspace_id == ws_id, Document.doc_id == doc_id)
+            stmt = select(Document).where(True, Document.doc_id == doc_id)
             result = await session.execute(stmt)
             document = result.scalar_one_or_none()
             assert document is None or document.lifecycle_status == "permanently_deleted"
@@ -508,7 +503,6 @@ async def test_retrieval_isolation(mock_ai_provider, mock_embedding_provider, db
         # Analyze RFP
         analysis, rfp_id, doc_id = await analyze_rfp_async(
             file_path=rfp_pdf_path,
-            workspace_id=ws_id,
             source_filename="secret_rfp.pdf",
         )
         
@@ -523,7 +517,7 @@ async def test_retrieval_isolation(mock_ai_provider, mock_embedding_provider, db
             async def async_embed(self, texts):
                 return [[0.1] * 384 for _ in texts]
         
-        store = PostgreSQLVectorStore(workspace_id=ws_id)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
         
         await ingest_document(
@@ -531,7 +525,6 @@ async def test_retrieval_isolation(mock_ai_provider, mock_embedding_provider, db
             doc_id="company-knowledge-1",
             store=store,
             embedder=embedder,
-            workspace_id=str(ws_id),
             source_type="company_knowledge",
         )
         

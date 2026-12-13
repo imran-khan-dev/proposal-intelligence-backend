@@ -76,7 +76,6 @@ def _make_draft_run(
 ) -> DraftGenerationRunRecord:
     return DraftGenerationRunRecord(
         run_id=DRAFT_RUN_UUID,
-        workspace_id=WS_UUID,
         requirement_id=REQ_UUID,
         retrieval_run_id=retrieval_run_id,
         draft_answer=draft_answer,
@@ -107,7 +106,6 @@ def _make_evidence_records() -> list:
         EvidenceRecordRecord(
             id=uuid.uuid4(),
             run_id=EVIDENCE_RUN_UUID,
-            workspace_id=WS_UUID,
             source_doc_id="doc_1",
             source_filename="platform_capabilities.pdf",
             chunk_id="chunk_1",
@@ -124,7 +122,6 @@ def _make_evidence_records() -> list:
         EvidenceRecordRecord(
             id=uuid.uuid4(),
             run_id=EVIDENCE_RUN_UUID,
-            workspace_id=WS_UUID,
             source_doc_id="doc_2",
             source_filename="security_features.pdf",
             chunk_id="chunk_2",
@@ -586,10 +583,10 @@ class TestBuildExportDocument:
         drafting_repo = InMemoryDraftingRepository()
 
         # Setup: create extraction run with requirements
-        run = await req_repo.create_run(WS_UUID, "doc1", rfp_id=RFP_UUID)
+        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
         req1 = _make_requirement_record("REQ-001", "The system must support SAML 2.0.")
         req2 = _make_requirement_record("REQ-002", "The system must support OAuth 2.0.")
-        await req_repo.save_requirements(run.run_id, WS_UUID, "doc1", [req1, req2], rfp_id=RFP_UUID)
+        await req_repo.save_requirements(run.run_id, "doc1", [req1, req2], rfp_id=RFP_UUID)
         await req_repo.complete_run(run.run_id, 2)
 
         # Setup: create completed draft runs
@@ -610,7 +607,7 @@ class TestBuildExportDocument:
         # Mock get_requirement_id_for_rfp to return our requirement UUIDs
         original_get_req_id = req_repo.get_requirement_id_for_rfp
         call_count = [0]
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             call_count[0] += 1
             if key == "REQ-001":
                 return REQ_UUID
@@ -621,7 +618,7 @@ class TestBuildExportDocument:
 
         # Mock get_latest_completed_draft_run
         original_get_draft = drafting_repo.get_latest_completed_draft_run
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             if req_id == REQ_UUID:
                 return draft_run1
             elif req_id == uuid.UUID("770e8400-e29b-41d4-a716-446655440006"):
@@ -646,7 +643,7 @@ class TestBuildExportDocument:
             "permanently_deleted_at": None,
         }
 
-        export_doc = await build_export_document(rfp_dict, WS_UUID, req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
 
         assert export_doc.rfp_id == str(RFP_UUID)
         assert export_doc.rfp_title == "Test RFP"
@@ -663,9 +660,9 @@ class TestBuildExportDocument:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run(WS_UUID, "doc1", rfp_id=RFP_UUID)
+        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
         req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, WS_UUID, "doc1", [req], rfp_id=RFP_UUID)
+        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
         await req_repo.complete_run(run.run_id, 1)
 
         # Draft run with edited answer (empty string is valid edit)
@@ -675,17 +672,17 @@ class TestBuildExportDocument:
         )
         drafting_repo._draft_runs[DRAFT_RUN_UUID] = draft_run
 
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return REQ_UUID
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return draft_run
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
         rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
 
-        export_doc = await build_export_document(rfp_dict, WS_UUID, req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
 
         assert export_doc.requirements[0].effective_answer == ""  # Empty string preserved
         assert export_doc.requirements[0].answer_is_edited is True
@@ -697,9 +694,9 @@ class TestBuildExportDocument:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run(WS_UUID, "doc1", rfp_id=RFP_UUID)
+        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
         req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, WS_UUID, "doc1", [req], rfp_id=RFP_UUID)
+        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
         await req_repo.complete_run(run.run_id, 1)
 
         draft_run = _make_draft_run(
@@ -708,17 +705,17 @@ class TestBuildExportDocument:
         )
         drafting_repo._draft_runs[DRAFT_RUN_UUID] = draft_run
 
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return REQ_UUID
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return draft_run
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
         rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
 
-        export_doc = await build_export_document(rfp_dict, WS_UUID, req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
 
         assert export_doc.requirements[0].effective_answer == "AI answer"
         assert export_doc.requirements[0].answer_is_edited is False
@@ -729,22 +726,22 @@ class TestBuildExportDocument:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run(WS_UUID, "doc1", rfp_id=RFP_UUID)
+        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
         req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, WS_UUID, "doc1", [req], rfp_id=RFP_UUID)
+        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
         await req_repo.complete_run(run.run_id, 1)
 
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return REQ_UUID
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return None  # No completed draft
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
         rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
 
-        export_doc = await build_export_document(rfp_dict, WS_UUID, req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
 
         assert export_doc.requirements[0].effective_answer is None
         assert export_doc.requirements[0].answer_is_edited is False
@@ -756,9 +753,9 @@ class TestBuildExportDocument:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run(WS_UUID, "doc1", rfp_id=RFP_UUID)
+        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
         req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, WS_UUID, "doc1", [req], rfp_id=RFP_UUID)
+        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
         await req_repo.complete_run(run.run_id, 1)
 
         # Create multiple draft runs: completed, failed, running
@@ -773,18 +770,18 @@ class TestBuildExportDocument:
         drafting_repo._draft_runs[failed_run.run_id] = failed_run
         drafting_repo._draft_runs[running_run.run_id] = running_run
 
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return REQ_UUID
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
         # Should return the completed one
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return completed_run
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
         rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
 
-        export_doc = await build_export_document(rfp_dict, WS_UUID, req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
 
         assert export_doc.requirements[0].effective_answer == "Completed answer"
 
@@ -794,9 +791,9 @@ class TestBuildExportDocument:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run(WS_UUID, "doc1", rfp_id=RFP_UUID)
+        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
         req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, WS_UUID, "doc1", [req], rfp_id=RFP_UUID)
+        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
         await req_repo.complete_run(run.run_id, 1)
 
         draft_run = _make_draft_run(
@@ -808,11 +805,11 @@ class TestBuildExportDocument:
         )
         drafting_repo._draft_runs[DRAFT_RUN_UUID] = draft_run
 
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return REQ_UUID
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return draft_run
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
@@ -823,7 +820,7 @@ class TestBuildExportDocument:
 
         rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
 
-        export_doc = await build_export_document(rfp_dict, WS_UUID, req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
 
         req_export = export_doc.requirements[0]
         assert len(req_export.citations) == 2
@@ -841,9 +838,9 @@ class TestBuildExportDocument:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run(WS_UUID, "doc1", rfp_id=RFP_UUID)
+        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
         req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, WS_UUID, "doc1", [req], rfp_id=RFP_UUID)
+        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
         await req_repo.complete_run(run.run_id, 1)
 
         draft_run = _make_draft_run(
@@ -854,11 +851,11 @@ class TestBuildExportDocument:
         )
         drafting_repo._draft_runs[DRAFT_RUN_UUID] = draft_run
 
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return REQ_UUID
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return draft_run
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
@@ -869,7 +866,7 @@ class TestBuildExportDocument:
 
         rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
 
-        export_doc = await build_export_document(rfp_dict, WS_UUID, req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
 
         req_export = export_doc.requirements[0]
         assert len(req_export.citations) == 1
@@ -986,22 +983,22 @@ class TestRepositoryParity:
         repo = InMemoryRequirementRepository()
 
         # Create two runs for same RFP
-        run1 = await repo.create_run(WS_UUID, "doc1", rfp_id=RFP_UUID)
+        run1 = await repo.create_run( "doc1", rfp_id=RFP_UUID)
         req1 = _make_requirement_record("REQ-001", "Requirement from run 1")
-        await repo.save_requirements(run1.run_id, WS_UUID, "doc1", [req1], rfp_id=RFP_UUID)
+        await repo.save_requirements(run1.run_id, "doc1", [req1], rfp_id=RFP_UUID)
         await repo.complete_run(run1.run_id, 1)
 
-        run2 = await repo.create_run(WS_UUID, "doc2", rfp_id=RFP_UUID)
+        run2 = await repo.create_run( "doc2", rfp_id=RFP_UUID)
         req2 = _make_requirement_record("REQ-001", "Requirement from run 2 (same key)")
-        await repo.save_requirements(run2.run_id, WS_UUID, "doc2", [req2], rfp_id=RFP_UUID)
+        await repo.save_requirements(run2.run_id, "doc2", [req2], rfp_id=RFP_UUID)
         await repo.complete_run(run2.run_id, 1)
 
         # Should get requirement from latest run (run2)
-        req_id = await repo.get_requirement_id_for_rfp(WS_UUID, RFP_UUID, "REQ-001")
+        req_id = await repo.get_requirement_id_for_rfp( RFP_UUID, "REQ-001")
         assert req_id is not None
 
         # The requirement from run2 should be found
-        reqs = await repo.list_requirements_for_rfp(WS_UUID, RFP_UUID)
+        reqs = await repo.list_requirements_for_rfp( RFP_UUID)
         assert len(reqs) == 1
         assert reqs[0].text == "Requirement from run 2 (same key)"
 
@@ -1029,7 +1026,7 @@ class TestRepositoryParity:
         repo._draft_runs[failed.run_id] = failed
         repo._draft_runs[running.run_id] = running
 
-        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Completed"
         assert result.status == "completed"
@@ -1063,7 +1060,7 @@ class TestDraftRepositoryOrdering:
         repo._draft_runs[newer.run_id] = newer
 
         # But the NEWER one should win because it has a later created_at
-        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Newer run"
 
@@ -1091,7 +1088,7 @@ class TestDraftRepositoryOrdering:
         repo._draft_runs[run_b.run_id] = run_b
 
         # Higher UUID (run_b) should win
-        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Run B"
         assert result.run_id == run_b.run_id
@@ -1118,7 +1115,7 @@ class TestDraftRepositoryOrdering:
         repo._draft_runs[valid_ts.run_id] = valid_ts
 
         # Valid timestamp should win over null
-        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Valid timestamp"
         assert result.run_id == valid_ts.run_id
@@ -1151,39 +1148,35 @@ class TestDraftRepositoryOrdering:
         repo._draft_runs[pending.run_id] = pending
 
         # Only completed should be returned
-        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Completed"
         assert result.status == "completed"
 
     @pytest.mark.asyncio
-    async def test_other_workspace_or_requirement_excluded(self):
-        """Records from another workspace or requirement are excluded."""
+    async def test_latest_completed_run_filters_by_requirement(self):
+        """Latest completed run is selected per requirement (single-company
+        deployment: no workspace dimension remains)."""
         repo = InMemoryDraftingRepository()
 
-        ws_a = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
-        ws_b = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
         req_a = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         req_b = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
 
-        # Run in workspace A, requirement A
-        run_aa = _make_draft_run(draft_answer="WS A / Req A", status="completed")
+        # Older completed run for requirement A
+        run_aa = _make_draft_run(draft_answer="Older / Req A", status="completed")
         run_aa.run_id = uuid.uuid4()
-        run_aa.workspace_id = ws_a
         run_aa.requirement_id = req_a
         run_aa.created_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 
-        # Run in workspace B, requirement A (same requirement, different workspace)
-        run_ba = _make_draft_run(draft_answer="WS B / Req A", status="completed")
+        # Newer completed run for requirement A (same requirement, later)
+        run_ba = _make_draft_run(draft_answer="Newer / Req A", status="completed")
         run_ba.run_id = uuid.uuid4()
-        run_ba.workspace_id = ws_b
         run_ba.requirement_id = req_a
         run_ba.created_at = datetime(2026, 1, 1, 13, 0, 0, tzinfo=timezone.utc)
 
-        # Run in workspace A, requirement B (same workspace, different requirement)
-        run_ab = _make_draft_run(draft_answer="WS A / Req B", status="completed")
+        # Completed run for requirement B (different requirement)
+        run_ab = _make_draft_run(draft_answer="Req B run", status="completed")
         run_ab.run_id = uuid.uuid4()
-        run_ab.workspace_id = ws_a
         run_ab.requirement_id = req_b
         run_ab.created_at = datetime(2026, 1, 1, 14, 0, 0, tzinfo=timezone.utc)
 
@@ -1191,20 +1184,15 @@ class TestDraftRepositoryOrdering:
         repo._draft_runs[run_ba.run_id] = run_ba
         repo._draft_runs[run_ab.run_id] = run_ab
 
-        # Query for workspace A, requirement A - should only get run_aa
-        result = await repo.get_latest_completed_draft_run(ws_a, req_a)
+        # Latest completed run for requirement A is the newer one.
+        result = await repo.get_latest_completed_draft_run( req_a)
         assert result is not None
-        assert result.draft_answer == "WS A / Req A"
+        assert result.draft_answer == "Newer / Req A"
 
-        # Query for workspace B, requirement A - should only get run_ba
-        result = await repo.get_latest_completed_draft_run(ws_b, req_a)
+        # Requirement B resolves to its own run.
+        result = await repo.get_latest_completed_draft_run( req_b)
         assert result is not None
-        assert result.draft_answer == "WS B / Req A"
-
-        # Query for workspace A, requirement B - should only get run_ab
-        result = await repo.get_latest_completed_draft_run(ws_a, req_b)
-        assert result is not None
-        assert result.draft_answer == "WS A / Req B"
+        assert result.draft_answer == "Req B run"
 
     @pytest.mark.asyncio
     async def test_get_latest_draft_run_same_ordering(self):
@@ -1228,7 +1216,7 @@ class TestDraftRepositoryOrdering:
         repo._draft_runs[newer.run_id] = newer
 
         # get_latest_draft_run should also use created_at DESC ordering
-        result = await repo.get_latest_draft_run(WS_UUID, req_id)
+        result = await repo.get_latest_draft_run( req_id)
         assert result is not None
         assert result.draft_answer == "Newer"
 
@@ -1251,10 +1239,10 @@ class TestDraftRepositoryOrdering:
         repo._draft_runs[aware.run_id] = aware
         repo._draft_runs[naive.run_id] = naive
 
-        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result.draft_answer == "Aware"
 
-        result2 = await repo.get_latest_draft_run(WS_UUID, req_id)
+        result2 = await repo.get_latest_draft_run( req_id)
         assert result2.draft_answer == "Aware"
 
     @pytest.mark.asyncio
@@ -1275,10 +1263,10 @@ class TestDraftRepositoryOrdering:
         repo._draft_runs[run_a.run_id] = run_a
         repo._draft_runs[run_b.run_id] = run_b
 
-        result = await repo.get_latest_completed_draft_run(WS_UUID, req_id)
+        result = await repo.get_latest_completed_draft_run( req_id)
         assert result.draft_answer == "Run B"
 
-        result2 = await repo.get_latest_draft_run(WS_UUID, req_id)
+        result2 = await repo.get_latest_draft_run( req_id)
         assert result2.draft_answer == "Run B"
 
 
@@ -1293,19 +1281,19 @@ class TestExportDoesNotMutate:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run(WS_UUID, "doc1", rfp_id=RFP_UUID)
+        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
         req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, WS_UUID, "doc1", [req], rfp_id=RFP_UUID)
+        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
         await req_repo.complete_run(run.run_id, 1)
 
         draft_run = _make_draft_run()
         drafting_repo._draft_runs[DRAFT_RUN_UUID] = draft_run
 
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return REQ_UUID
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return draft_run
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
@@ -1324,7 +1312,7 @@ class TestExportDoesNotMutate:
 
         rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
 
-        await build_export_document(rfp_dict, WS_UUID, req_repo, drafting_repo)
+        await build_export_document(rfp_dict, req_repo, drafting_repo)
 
         # Write methods should not have been called
         req_repo.create_run.assert_not_called()
@@ -1461,7 +1449,6 @@ class TestMixedEditedUneditedExport:
         draft_runs = {
             draft_run_a_id: DraftGenerationRunRecord(
                 run_id=draft_run_a_id,
-                workspace_id=ws_uuid,
                 requirement_id=req_a_id,
                 retrieval_run_id=evidence_run_uuid,
                 draft_answer="Generated answer A: We support SAML 2.0 SSO via standard IdP integration.",
@@ -1488,7 +1475,6 @@ class TestMixedEditedUneditedExport:
             ),
             draft_run_b_id: DraftGenerationRunRecord(
                 run_id=draft_run_b_id,
-                workspace_id=ws_uuid,
                 requirement_id=req_b_id,
                 retrieval_run_id=evidence_run_uuid,
                 draft_answer="Generated answer B: We provide RBAC with MFA at org, project, and resource levels.",
@@ -1515,7 +1501,6 @@ class TestMixedEditedUneditedExport:
             ),
             draft_run_c_id: DraftGenerationRunRecord(
                 run_id=draft_run_c_id,
-                workspace_id=ws_uuid,
                 requirement_id=req_c_id,
                 retrieval_run_id=evidence_run_uuid,
                 draft_answer="Generated answer C: We offer 99.9% uptime SLA with 24/7 monitoring.",
@@ -1542,7 +1527,6 @@ class TestMixedEditedUneditedExport:
             ),
             draft_run_d_id: DraftGenerationRunRecord(
                 run_id=draft_run_d_id,
-                workspace_id=ws_uuid,
                 requirement_id=req_d_id,
                 retrieval_run_id=evidence_run_uuid,
                 draft_answer="Generated answer D: We support OAuth 2.0 authorization code flow with PKCE.",
@@ -1574,7 +1558,6 @@ class TestMixedEditedUneditedExport:
             EvidenceRecordRecord(
                 id=uuid.uuid4(),
                 run_id=evidence_run_uuid,
-                workspace_id=ws_uuid,
                 source_doc_id="doc_a",
                 source_filename="saml_integration.pdf",
                 chunk_id="chunk_a",
@@ -1591,7 +1574,6 @@ class TestMixedEditedUneditedExport:
             EvidenceRecordRecord(
                 id=uuid.uuid4(),
                 run_id=evidence_run_uuid,
-                workspace_id=ws_uuid,
                 source_doc_id="doc_b",
                 source_filename="rbac_architecture.pdf",
                 chunk_id="chunk_b",
@@ -1608,7 +1590,6 @@ class TestMixedEditedUneditedExport:
             EvidenceRecordRecord(
                 id=uuid.uuid4(),
                 run_id=evidence_run_uuid,
-                workspace_id=ws_uuid,
                 source_doc_id="doc_c",
                 source_filename="sla_commitments.pdf",
                 chunk_id="chunk_c",
@@ -1625,7 +1606,6 @@ class TestMixedEditedUneditedExport:
             EvidenceRecordRecord(
                 id=uuid.uuid4(),
                 run_id=evidence_run_uuid,
-                workspace_id=ws_uuid,
                 source_doc_id="doc_d",
                 source_filename="oauth_guide.pdf",
                 chunk_id="chunk_d",
@@ -1661,8 +1641,8 @@ class TestMixedEditedUneditedExport:
         drafting_repo = InMemoryDraftingRepository()
 
         # Setup: create extraction run with requirements
-        run = await req_repo.create_run(data["ws_uuid"], "doc1", rfp_id=data["rfp_uuid"])
-        await req_repo.save_requirements(run.run_id, data["ws_uuid"], "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
+        run = await req_repo.create_run("doc1", rfp_id=data["rfp_uuid"])
+        await req_repo.save_requirements(run.run_id, "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
         await req_repo.complete_run(run.run_id, 4)
 
         # Setup draft runs
@@ -1676,7 +1656,7 @@ class TestMixedEditedUneditedExport:
             "REQ-C": data["req_ids"][2],
             "REQ-D": data["req_ids"][3],
         }
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return req_id_map[key]
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
@@ -1687,7 +1667,7 @@ class TestMixedEditedUneditedExport:
             data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
             data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
         }
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return draft_run_map.get(req_id)
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
@@ -1706,7 +1686,7 @@ class TestMixedEditedUneditedExport:
             "permanently_deleted_at": None,
         }
 
-        export_doc = await build_export_document(rfp_dict, data["ws_uuid"], req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
 
         # Verify all 4 requirements present
         assert len(export_doc.requirements) == 4
@@ -1744,8 +1724,8 @@ class TestMixedEditedUneditedExport:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run(data["ws_uuid"], "doc1", rfp_id=data["rfp_uuid"])
-        await req_repo.save_requirements(run.run_id, data["ws_uuid"], "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
+        run = await req_repo.create_run("doc1", rfp_id=data["rfp_uuid"])
+        await req_repo.save_requirements(run.run_id, "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
         await req_repo.complete_run(run.run_id, 4)
 
         for run_id, draft_run in data["draft_runs"].items():
@@ -1757,7 +1737,7 @@ class TestMixedEditedUneditedExport:
             "REQ-C": data["req_ids"][2],
             "REQ-D": data["req_ids"][3],
         }
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return req_id_map[key]
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
@@ -1767,7 +1747,7 @@ class TestMixedEditedUneditedExport:
             data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
             data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
         }
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return draft_run_map.get(req_id)
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
@@ -1785,7 +1765,7 @@ class TestMixedEditedUneditedExport:
             "permanently_deleted_at": None,
         }
 
-        export_doc = await build_export_document(rfp_dict, data["ws_uuid"], req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
         content = render_docx(export_doc)
         
         # Verify it's a valid DOCX
@@ -1836,8 +1816,8 @@ class TestMixedEditedUneditedExport:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run(data["ws_uuid"], "doc1", rfp_id=data["rfp_uuid"])
-        await req_repo.save_requirements(run.run_id, data["ws_uuid"], "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
+        run = await req_repo.create_run("doc1", rfp_id=data["rfp_uuid"])
+        await req_repo.save_requirements(run.run_id, "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
         await req_repo.complete_run(run.run_id, 4)
 
         for run_id, draft_run in data["draft_runs"].items():
@@ -1849,7 +1829,7 @@ class TestMixedEditedUneditedExport:
             "REQ-C": data["req_ids"][2],
             "REQ-D": data["req_ids"][3],
         }
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return req_id_map[key]
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
@@ -1859,7 +1839,7 @@ class TestMixedEditedUneditedExport:
             data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
             data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
         }
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return draft_run_map.get(req_id)
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
@@ -1877,7 +1857,7 @@ class TestMixedEditedUneditedExport:
             "permanently_deleted_at": None,
         }
 
-        export_doc = await build_export_document(rfp_dict, data["ws_uuid"], req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
         content = render_pdf(export_doc)
         
         # Verify it's a valid PDF
@@ -1921,8 +1901,8 @@ class TestMixedEditedUneditedExport:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run(data["ws_uuid"], "doc1", rfp_id=data["rfp_uuid"])
-        await req_repo.save_requirements(run.run_id, data["ws_uuid"], "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
+        run = await req_repo.create_run("doc1", rfp_id=data["rfp_uuid"])
+        await req_repo.save_requirements(run.run_id, "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
         await req_repo.complete_run(run.run_id, 4)
 
         # Store original draft run values for comparison
@@ -1949,7 +1929,7 @@ class TestMixedEditedUneditedExport:
             "REQ-C": data["req_ids"][2],
             "REQ-D": data["req_ids"][3],
         }
-        async def mock_get_req_id(ws, rfp, key):
+        async def mock_get_req_id(rfp, key):
             return req_id_map[key]
         req_repo.get_requirement_id_for_rfp = mock_get_req_id
 
@@ -1959,7 +1939,7 @@ class TestMixedEditedUneditedExport:
             data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
             data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
         }
-        async def mock_get_draft(ws, req_id):
+        async def mock_get_draft(req_id):
             return draft_run_map.get(req_id)
         drafting_repo.get_latest_completed_draft_run = mock_get_draft
 
@@ -1978,10 +1958,10 @@ class TestMixedEditedUneditedExport:
         }
 
         # Run export twice (both formats)
-        export_doc1 = await build_export_document(rfp_dict, data["ws_uuid"], req_repo, drafting_repo)
+        export_doc1 = await build_export_document(rfp_dict, req_repo, drafting_repo)
         render_docx(export_doc1)
         
-        export_doc2 = await build_export_document(rfp_dict, data["ws_uuid"], req_repo, drafting_repo)
+        export_doc2 = await build_export_document(rfp_dict, req_repo, drafting_repo)
         render_pdf(export_doc2)
 
         # Verify no mutations in persisted records

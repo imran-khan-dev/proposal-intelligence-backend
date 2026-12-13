@@ -3,7 +3,7 @@
 Two implementations:
 
 - :class:`PostgresRequirementRepository` — production, uses the shared async
-  engine/session factory and the SQLAlchemy models.  Workspace-scoped.
+  engine/session factory and the SQLAlchemy models.
 - :class:`InMemoryRequirementRepository` — deterministic, dependency-free
   store used by unit tests.
 
@@ -37,7 +37,6 @@ class RequirementRepository(ABC):
     @abstractmethod
     async def create_run(
         self,
-        workspace_id: uuid.UUID,
         doc_id: str,
         rfp_id: Optional[uuid.UUID] = None,
         run_id: Optional[str] = None,
@@ -49,7 +48,6 @@ class RequirementRepository(ABC):
     async def save_requirements(
         self,
         run_id: str,
-        workspace_id: uuid.UUID,
         doc_id: str,
         requirements: List[ExtractedRequirement],
         document_id: Optional[uuid.UUID] = None,
@@ -70,14 +68,14 @@ class RequirementRepository(ABC):
 
     @abstractmethod
     async def get_latest_run(
-        self, workspace_id: uuid.UUID, doc_id: str
+        self, doc_id: str
     ) -> Optional[ExtractionRunRecord]:
         """Return the most recent run for a document, if any."""
         ...
 
     @abstractmethod
     async def list_requirements(
-        self, workspace_id: uuid.UUID, doc_id: str
+        self, doc_id: str
     ) -> List[RequirementRecord]:
         """List requirements for the latest completed run of a document."""
         ...
@@ -85,14 +83,14 @@ class RequirementRepository(ABC):
 
     @abstractmethod
     async def get_requirement_id(
-        self, workspace_id: uuid.UUID, doc_id: str, requirement_key: str
+        self, doc_id: str, requirement_key: str
     ) -> Optional[uuid.UUID]:
         """Return the primary key UUID of a requirement by key."""
         ...
 
     @abstractmethod
     async def get_requirement_id_for_rfp(
-        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID, requirement_key: str
+        self, rfp_id: uuid.UUID, requirement_key: str
     ) -> Optional[uuid.UUID]:
         """Return the requirement UUID for a key within the RFP's latest successful run.
 
@@ -104,15 +102,14 @@ class RequirementRepository(ABC):
 
     @abstractmethod
     async def list_requirements_for_rfp(
-        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
+        self, rfp_id: uuid.UUID
     ) -> List[RequirementRecord]:
-        """Return requirements associated with an RFP in a workspace."""
+        """Return requirements associated with an RFP."""
         ...
 
     @abstractmethod
     async def get_requirement_for_rfp(
         self,
-        workspace_id: uuid.UUID,
         rfp_id: uuid.UUID,
         requirement_key: str,
     ) -> Optional[RequirementRecord]:
@@ -157,10 +154,9 @@ class PostgresRequirementRepository(RequirementRepository):
         self._session_factory = get_async_session_factory()
 
     async def _resolve_document_id(
-        self, session, workspace_id: uuid.UUID, doc_id: str
+        self, session, doc_id: str
     ) -> Optional[uuid.UUID]:
         stmt = select(Document).where(
-            Document.workspace_id == workspace_id,
             Document.doc_id == doc_id,
         )
         result = await session.execute(stmt)
@@ -169,18 +165,16 @@ class PostgresRequirementRepository(RequirementRepository):
 
     async def create_run(
         self,
-        workspace_id: uuid.UUID,
         doc_id: str,
         rfp_id: Optional[uuid.UUID] = None,
         run_id: Optional[str] = None,
     ) -> ExtractionRunRecord:
         async with self._session_factory() as session:
             document_id = await self._resolve_document_id(
-                session, workspace_id, doc_id
+                session, doc_id
             )
             run = ExtractionRun(
                 id=uuid.UUID(run_id) if run_id is not None else None,
-                workspace_id=workspace_id,
                 rfp_id=rfp_id,
                 document_id=document_id,
                 doc_id=doc_id,
@@ -197,7 +191,6 @@ class PostgresRequirementRepository(RequirementRepository):
     async def save_requirements(
         self,
         run_id: str,
-        workspace_id: uuid.UUID,
         doc_id: str,
         requirements: List[ExtractedRequirement],
         document_id: Optional[uuid.UUID] = None,
@@ -207,7 +200,7 @@ class PostgresRequirementRepository(RequirementRepository):
         async with self._session_factory() as session:
             if document_id is None:
                 document_id = await self._resolve_document_id(
-                    session, workspace_id, doc_id
+                    session, doc_id
                 )
             # Replace any prior rows for this run (idempotent re-run).
             await session.execute(
@@ -218,7 +211,6 @@ class PostgresRequirementRepository(RequirementRepository):
             for req in requirements:
                 session.add(
                     Requirement(
-                        workspace_id=workspace_id,
                         rfp_id=rfp_id,
                         document_id=document_id,
                         run_id=run_uuid,
@@ -257,13 +249,12 @@ class PostgresRequirementRepository(RequirementRepository):
                 await session.commit()
 
     async def get_latest_run(
-        self, workspace_id: uuid.UUID, doc_id: str
+        self, doc_id: str
     ) -> Optional[ExtractionRunRecord]:
         async with self._session_factory() as session:
             stmt = (
                 select(ExtractionRun)
                 .where(
-                    ExtractionRun.workspace_id == workspace_id,
                     ExtractionRun.doc_id == doc_id,
                 )
                 .order_by(ExtractionRun.created_at.desc())
@@ -274,12 +265,11 @@ class PostgresRequirementRepository(RequirementRepository):
             return _run_to_record(run) if run is not None else None
 
     async def _latest_run_model(
-        self, session, workspace_id: uuid.UUID, doc_id: str
+        self, session, doc_id: str
     ) -> Optional[ExtractionRun]:
         stmt = (
             select(ExtractionRun)
             .where(
-                ExtractionRun.workspace_id == workspace_id,
                 ExtractionRun.doc_id == doc_id,
             )
             .order_by(ExtractionRun.created_at.desc())
@@ -289,10 +279,10 @@ class PostgresRequirementRepository(RequirementRepository):
         return result.scalar_one_or_none()
 
     async def list_requirements(
-        self, workspace_id: uuid.UUID, doc_id: str
+        self, doc_id: str
     ) -> List[RequirementRecord]:
         async with self._session_factory() as session:
-            run = await self._latest_run_model(session, workspace_id, doc_id)
+            run = await self._latest_run_model(session, doc_id)
             if run is None:
                 return []
             stmt = (
@@ -307,14 +297,13 @@ class PostgresRequirementRepository(RequirementRepository):
             return [_req_to_record(r) for r in result.scalars().all()]
 
     async def get_requirement(
-        self, workspace_id: uuid.UUID, doc_id: str, requirement_key: str
+        self, doc_id: str, requirement_key: str
     ) -> Optional[RequirementRecord]:
         async with self._session_factory() as session:
             stmt = (
                 select(Requirement)
                 .join(ExtractionRun, Requirement.run_id == ExtractionRun.id)
                 .where(
-                    Requirement.workspace_id == workspace_id,
                     Requirement.doc_id == doc_id,
                     Requirement.requirement_key == requirement_key,
                 )
@@ -326,7 +315,7 @@ class PostgresRequirementRepository(RequirementRepository):
             return _req_to_record(req) if req is not None else None
 
     async def get_requirement_id(
-        self, workspace_id: uuid.UUID, doc_id: str, requirement_key: str
+        self, doc_id: str, requirement_key: str
     ) -> Optional[uuid.UUID]:
         """Return the primary key UUID of a requirement by key."""
         async with self._session_factory() as session:
@@ -334,7 +323,6 @@ class PostgresRequirementRepository(RequirementRepository):
                 select(Requirement.id)
                 .join(ExtractionRun, Requirement.run_id == ExtractionRun.id)
                 .where(
-                    Requirement.workspace_id == workspace_id,
                     Requirement.doc_id == doc_id,
                     Requirement.requirement_key == requirement_key,
                 )
@@ -345,12 +333,12 @@ class PostgresRequirementRepository(RequirementRepository):
             return result.scalar_one_or_none()
 
     async def get_requirement_id_for_rfp(
-        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID, requirement_key: str
+        self, rfp_id: uuid.UUID, requirement_key: str
     ) -> Optional[uuid.UUID]:
         """Return the requirement UUID for a key within the RFP's latest successful run."""
         async with self._session_factory() as session:
             run = await self._latest_successful_run_for_rfp(
-                session, workspace_id, rfp_id
+                session, rfp_id
             )
             if run is None:
                 return None
@@ -362,11 +350,11 @@ class PostgresRequirementRepository(RequirementRepository):
             return result.scalar_one_or_none()
 
     async def list_requirements_for_rfp(
-        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
+        self, rfp_id: uuid.UUID
     ) -> List[RequirementRecord]:
         async with self._session_factory() as session:
             run = await self._latest_successful_run_for_rfp(
-                session, workspace_id, rfp_id
+                session, rfp_id
             )
             if run is None:
                 return []
@@ -383,13 +371,12 @@ class PostgresRequirementRepository(RequirementRepository):
 
     async def get_requirement_for_rfp(
         self,
-        workspace_id: uuid.UUID,
         rfp_id: uuid.UUID,
         requirement_key: str,
     ) -> Optional[RequirementRecord]:
         async with self._session_factory() as session:
             run = await self._latest_successful_run_for_rfp(
-                session, workspace_id, rfp_id
+                session, rfp_id
             )
             if run is None:
                 return None
@@ -407,7 +394,6 @@ class PostgresRequirementRepository(RequirementRepository):
     async def _latest_successful_run_for_rfp(
         self,
         session,
-        workspace_id: uuid.UUID,
         rfp_id: uuid.UUID,
     ) -> Optional[ExtractionRun]:
         """Return the most recent completed ExtractionRun for an RFP.
@@ -420,7 +406,6 @@ class PostgresRequirementRepository(RequirementRepository):
         stmt = (
             select(ExtractionRun)
             .where(
-                ExtractionRun.workspace_id == workspace_id,
                 ExtractionRun.rfp_id == rfp_id,
                 ExtractionRun.status == "completed",
             )
@@ -440,14 +425,12 @@ class InMemoryRequirementRepository(RequirementRepository):
     def __init__(self) -> None:
         self._runs: dict[str, ExtractionRunRecord] = {}
         self._run_order: List[str] = []
-        self._run_workspaces: dict[str, uuid.UUID] = {}
         self._run_rfp_ids: dict[str, Optional[uuid.UUID]] = {}
         self._run_initiated_at: dict[str, datetime] = {}
         self._requirements: dict[str, List[RequirementRecord]] = {}
 
     async def create_run(
         self,
-        workspace_id: uuid.UUID,
         doc_id: str,
         rfp_id: Optional[uuid.UUID] = None,
         run_id: Optional[str] = None,
@@ -462,7 +445,6 @@ class InMemoryRequirementRepository(RequirementRepository):
             errors=[],
         )
         self._runs[run_id] = record
-        self._run_workspaces[run_id] = workspace_id
         self._run_rfp_ids[run_id] = rfp_id
         self._run_initiated_at[run_id] = datetime.now(timezone.utc)
         self._run_order.append(run_id)
@@ -471,7 +453,6 @@ class InMemoryRequirementRepository(RequirementRepository):
     async def save_requirements(
         self,
         run_id: str,
-        workspace_id: uuid.UUID,
         doc_id: str,
         requirements: List[ExtractedRequirement],
         document_id: Optional[uuid.UUID] = None,
@@ -509,53 +490,50 @@ class InMemoryRequirementRepository(RequirementRepository):
             record.status = "failed"
             record.errors = errors
 
-    def _latest_run_id(self, workspace_id: uuid.UUID, doc_id: str) -> Optional[str]:
+    def _latest_run_id(self, doc_id: str) -> Optional[str]:
         for run_id in reversed(self._run_order):
             record = self._runs[run_id]
-            if (
-                record.doc_id == doc_id
-                and self._run_workspaces.get(run_id) == workspace_id
-            ):
+            if record.doc_id == doc_id:
                 return run_id
         return None
 
     async def get_latest_run(
-        self, workspace_id: uuid.UUID, doc_id: str
+        self, doc_id: str
     ) -> Optional[ExtractionRunRecord]:
-        run_id = self._latest_run_id(workspace_id, doc_id)
+        run_id = self._latest_run_id(doc_id)
         return self._runs.get(run_id) if run_id else None
 
     async def list_requirements(
-        self, workspace_id: uuid.UUID, doc_id: str
+        self, doc_id: str
     ) -> List[RequirementRecord]:
-        run_id = self._latest_run_id(workspace_id, doc_id)
+        run_id = self._latest_run_id(doc_id)
         if run_id is None:
             return []
         return list(self._requirements.get(run_id, []))
 
     async def get_requirement(
-        self, workspace_id: uuid.UUID, doc_id: str, requirement_key: str
+        self, doc_id: str, requirement_key: str
     ) -> Optional[RequirementRecord]:
-        for req in await self.list_requirements(workspace_id, doc_id):
+        for req in await self.list_requirements(doc_id):
             if req.requirement_key == requirement_key:
                 return req
         return None
 
     async def get_requirement_id(
-        self, workspace_id: uuid.UUID, doc_id: str, requirement_key: str
+        self, doc_id: str, requirement_key: str
     ) -> Optional[uuid.UUID]:
         # In-memory doesn't have persistent UUIDs; generate deterministic one
         # based on the requirement key for consistency within a test run
-        for req in await self.list_requirements(workspace_id, doc_id):
+        for req in await self.list_requirements(doc_id):
             if req.requirement_key == requirement_key:
                 # Generate a deterministic UUID from the requirement key
                 return uuid.uuid5(uuid.NAMESPACE_DNS, requirement_key)
         return None
 
     async def get_requirement_id_for_rfp(
-        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID, requirement_key: str
+        self, rfp_id: uuid.UUID, requirement_key: str
     ) -> Optional[uuid.UUID]:
-        run_id = self._latest_successful_run_id_for_rfp(workspace_id, rfp_id)
+        run_id = self._latest_successful_run_id_for_rfp(rfp_id)
         if run_id is None:
             return None
         for req in self._requirements.get(run_id, []):
@@ -564,20 +542,19 @@ class InMemoryRequirementRepository(RequirementRepository):
         return None
 
     async def list_requirements_for_rfp(
-        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
+        self, rfp_id: uuid.UUID
     ) -> List[RequirementRecord]:
-        run_id = self._latest_successful_run_id_for_rfp(workspace_id, rfp_id)
+        run_id = self._latest_successful_run_id_for_rfp(rfp_id)
         if run_id is None:
             return []
         return list(self._requirements.get(run_id, []))
 
     async def get_requirement_for_rfp(
         self,
-        workspace_id: uuid.UUID,
         rfp_id: uuid.UUID,
         requirement_key: str,
     ) -> Optional[RequirementRecord]:
-        run_id = self._latest_successful_run_id_for_rfp(workspace_id, rfp_id)
+        run_id = self._latest_successful_run_id_for_rfp(rfp_id)
         if run_id is None:
             return None
         for r in self._requirements.get(run_id, []):
@@ -586,7 +563,7 @@ class InMemoryRequirementRepository(RequirementRepository):
         return None
 
     def _latest_successful_run_id_for_rfp(
-        self, workspace_id: uuid.UUID, rfp_id: uuid.UUID
+        self, rfp_id: uuid.UUID
     ) -> Optional[str]:
         candidates = []
         for run_id in self._run_order:
@@ -595,7 +572,6 @@ class InMemoryRequirementRepository(RequirementRepository):
                 record is not None
                 and record.rfp_id is not None
                 and uuid.UUID(record.rfp_id) == rfp_id
-                and self._run_workspaces.get(run_id) == workspace_id
                 and record.status == "completed"
             ):
                 initiated_at = self._run_initiated_at.get(run_id)

@@ -111,7 +111,7 @@ class FakeEmbedder(EmbeddingProvider):
         return vectors
 
 
-async def _add_doc(store: PostgreSQLVectorStore, doc_id: str, text: str, ws_uuid: uuid.UUID, source_type: str = "company_knowledge"):
+async def _add_doc(store: PostgreSQLVectorStore, doc_id: str, text: str, source_type: str = "company_knowledge"):
     """Helper to ingest a document."""
     embedder = FakeEmbedder()
     await ingest_document(
@@ -119,7 +119,6 @@ async def _add_doc(store: PostgreSQLVectorStore, doc_id: str, text: str, ws_uuid
         doc_id=doc_id,
         store=store,
         embedder=embedder,
-        workspace_id=str(ws_uuid),
         source_type=source_type,
     )
 
@@ -129,7 +128,7 @@ class TestHybridCacheInvalidation:
 
     async def test_ingest_invalidates_cache(self, db_engine, clean_tables):
         """After ingesting a new document, hybrid search finds it without manual cache invalidation."""
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
+        store_a = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Initial search - empty index
@@ -144,7 +143,7 @@ class TestHybridCacheInvalidation:
         assert len(results) == 0
 
         # Ingest a new company-knowledge document
-        await _add_doc(store_a, "doc-1", "Company policy document about refunds", WS_A)
+        await _add_doc(store_a, "doc-1", "Company policy document about refunds")
 
         # Search again - should find the new document without manual invalidation
         results = await retrieve(
@@ -158,15 +157,16 @@ class TestHybridCacheInvalidation:
         assert len(results) == 1
         assert "refunds" in results[0].record.text
 
-    async def test_ingest_invalidates_only_affected_workspace(self, db_engine, clean_tables):
-        """Ingesting into workspace A does not affect workspace B's cache."""
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        store_b = PostgreSQLVectorStore(workspace_id=WS_B)
+    async def test_ingest_invalidates_cache_for_all_store_instances(self, db_engine, clean_tables):
+        """Ingestion invalidates the BM25 cache for the source type across
+        store instances (single-company deployment: no per-workspace cache)."""
+        store_a = PostgreSQLVectorStore()
+        store_b = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add initial docs to both workspaces
-        await _add_doc(store_a, "doc-a", "Workspace A policy document", WS_A)
-        await _add_doc(store_b, "doc-b", "Workspace B policy document", WS_B)
+        await _add_doc(store_a, "doc-a", "Workspace A policy document")
+        await _add_doc(store_b, "doc-b", "Workspace B policy document")
 
         # Search both - both should have results
         results_a = await retrieve(
@@ -185,13 +185,14 @@ class TestHybridCacheInvalidation:
             source_type="company_knowledge",
             use_hybrid=True,
         )
-        assert len(results_a) == 1
-        assert len(results_b) == 1
+        assert len(results_a) == 2
+        assert len(results_b) == 2
 
-        # Ingest new doc into workspace A only
-        await _add_doc(store_a, "doc-a-2", "Another policy for workspace A", WS_A)
+        # Ingest new doc via store A only
+        await _add_doc(store_a, "doc-a-2", "Another policy document")
 
-        # Search again - workspace A should have 2 results, workspace B still 1
+        # Search again - ingestion invalidated the cache, so both store
+        # instances now see all three documents.
         results_a = await retrieve(
             query="policy",
             embedder=embedder,
@@ -208,18 +209,18 @@ class TestHybridCacheInvalidation:
             source_type="company_knowledge",
             use_hybrid=True,
         )
-        assert len(results_a) == 2
-        assert len(results_b) == 1
-        assert results_b[0].record.metadata.get("workspace_id") == str(WS_B)
+        assert len(results_a) == 3
+        assert len(results_b) == 3
+        assert "workspace_id" not in results_b[0].record.metadata
 
     async def test_ingest_invalidates_only_affected_source_type(self, db_engine, clean_tables):
         """Ingesting company_knowledge does not affect RFP source type cache."""
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add both company_knowledge and RFP docs
-        await _add_doc(store, "comp-1", "Company knowledge about refunds", WS_A, source_type="company_knowledge")
-        await _add_doc(store, "rfp-1", "RFP requirement for refunds", WS_A, source_type="rfp")
+        await _add_doc(store, "comp-1", "Company knowledge about refunds", source_type="company_knowledge")
+        await _add_doc(store, "rfp-1", "RFP requirement for refunds", source_type="rfp")
 
         # Search company_knowledge
         results_ck = await retrieve(
@@ -243,7 +244,7 @@ class TestHybridCacheInvalidation:
         assert len(results_rfp) == 1
 
         # Add new company_knowledge doc
-        await _add_doc(store, "comp-2", "Company knowledge about exchanges", WS_A, source_type="company_knowledge")
+        await _add_doc(store, "comp-2", "Company knowledge about exchanges", source_type="company_knowledge")
 
         # Search for "exchanges" - should find the new company_knowledge doc
         # Hybrid search may return multiple results (BM25 + dense fusion), so verify
@@ -273,11 +274,11 @@ class TestHybridCacheInvalidation:
 
     async def test_empty_ingest_deletes_and_invalidates(self, db_engine, clean_tables):
         """Ingesting empty text deletes existing doc and invalidates cache."""
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add a document
-        await _add_doc(store, "doc-1", "Policy document about refunds", WS_A)
+        await _add_doc(store, "doc-1", "Policy document about refunds")
 
         # Search - should find it
         results = await retrieve(
@@ -296,7 +297,6 @@ class TestHybridCacheInvalidation:
             doc_id="doc-1",
             store=store,
             embedder=embedder,
-            workspace_id=str(WS_A),
             source_type="company_knowledge",
         )
         assert count == 0
@@ -314,13 +314,13 @@ class TestHybridCacheInvalidation:
 
     async def test_rfp_docs_not_in_company_knowledge_results(self, db_engine, clean_tables):
         """RFP source passages are never returned in company_knowledge searches."""
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add RFP document (source_type="rfp")
-        await _add_doc(store, "rfp-1", "The system must support SAML 2.0 SSO", WS_A, source_type="rfp")
+        await _add_doc(store, "rfp-1", "The system must support SAML 2.0 SSO", source_type="rfp")
         # Add company_knowledge document
-        await _add_doc(store, "comp-1", "Our platform supports SAML 2.0 SSO for enterprise", WS_A, source_type="company_knowledge")
+        await _add_doc(store, "comp-1", "Our platform supports SAML 2.0 SSO for enterprise", source_type="company_knowledge")
 
         # Search company_knowledge - should only get company_knowledge result
         results = await retrieve(
@@ -350,11 +350,11 @@ class TestHybridCacheInvalidation:
 
     async def test_failed_ingestion_does_not_corrupt_cache(self, db_engine, clean_tables):
         """Failed ingestion (e.g., dimension mismatch) does not affect existing cache."""
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add initial document
-        await _add_doc(store, "doc-1", "Valid policy document", WS_A)
+        await _add_doc(store, "doc-1", "Valid policy document")
 
         # Search - works
         results = await retrieve(
@@ -383,7 +383,6 @@ class TestHybridCacheInvalidation:
                 doc_id="doc-2",
                 store=store,
                 embedder=bad_embedder,
-                workspace_id=str(WS_A),
                 source_type="company_knowledge",
             )
 
@@ -401,21 +400,21 @@ class TestHybridCacheInvalidation:
 
     async def test_cache_invalidation_function_directly(self, db_engine, clean_tables):
         """Test the invalidate_hybrid_cache function directly."""
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Create a service and populate cache
-        service = get_or_create_hybrid_service(embedder, store, str(WS_A), "company_knowledge", False)
+        service = get_or_create_hybrid_service(embedder, store, "company_knowledge", False)
         assert service is not None
 
         # Verify cache has entry - check internal cache
-        # Cache key format: (store_id, workspace_id, source_type, enable_reranking)
+        # Cache key format: (store_id, source_type, enable_reranking)
         store_id = id(store)
-        cache_key = (store_id, str(WS_A), "company_knowledge", False)
+        cache_key = (store_id, "company_knowledge", False)
         assert cache_key in _service_cache
 
         # Invalidate
-        invalidate_hybrid_cache(workspace_id=str(WS_A), source_type="company_knowledge")
+        invalidate_hybrid_cache(source_type="company_knowledge")
 
         # Cache entry should be removed
         assert cache_key not in _service_cache
@@ -433,11 +432,10 @@ class TestBm25RfpExclusion:
     """
 
     async def _create_rfp_with_doc(
-        self, session, workspace_id: uuid.UUID, doc_id: str, source_type: str = "rfp"
+        self, session, doc_id: str, source_type: str = "rfp"
     ) -> tuple[Rfp, Document]:
         """Create an Rfp row with a backing Document."""
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type=source_type,
             lifecycle_status="active",
@@ -447,7 +445,6 @@ class TestBm25RfpExclusion:
         await session.refresh(doc)
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             title="Test RFP",
             status="uploaded",
@@ -464,13 +461,13 @@ class TestBm25RfpExclusion:
         A document with source_type="rfp" but no corresponding Rfp row
         should not appear in company_knowledge BM25 index.
         """
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add legacy RFP document (source_type="rfp", no Rfp row)
-        await _add_doc(store, "legacy-rfp", "Legacy RFP content about SAML", WS_A, source_type="rfp")
+        await _add_doc(store, "legacy-rfp", "Legacy RFP content about SAML", source_type="rfp")
         # Add company_knowledge document
-        await _add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge")
+        await _add_doc(store, "comp-1", "Company knowledge about SAML", source_type="company_knowledge")
 
         # Search company_knowledge with hybrid (uses BM25)
         results = await retrieve(
@@ -493,17 +490,17 @@ class TestBm25RfpExclusion:
         A document with source_type="rfp" AND a corresponding Rfp row
         should not appear in company_knowledge BM25 index.
         """
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Create RFP with backing document via direct DB insert
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_doc(session, WS_A, "rfp-backed", source_type="rfp")
+            rfp, doc = await self._create_rfp_with_doc(session, "rfp-backed", source_type="rfp")
             await session.commit()
 
         # Add company_knowledge document
-        await _add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge")
+        await _add_doc(store, "comp-1", "Company knowledge about SAML", source_type="company_knowledge")
 
         # Search company_knowledge with hybrid
         results = await retrieve(
@@ -526,11 +523,11 @@ class TestBm25RfpExclusion:
         A document with source_type="company_knowledge" and no Rfp association
         should appear in company_knowledge BM25 index.
         """
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add ordinary company_knowledge document
-        await _add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge")
+        await _add_doc(store, "comp-1", "Company knowledge about SAML", source_type="company_knowledge")
 
         # Search company_knowledge with hybrid
         results = await retrieve(
@@ -553,17 +550,17 @@ class TestBm25RfpExclusion:
         A document with source_type="company_knowledge" BUT with an Rfp row
         should be excluded from company_knowledge BM25 index as a safety measure.
         """
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Create document with source_type="company_knowledge" but link to Rfp
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_doc(session, WS_A, "inconsistent", source_type="company_knowledge")
+            rfp, doc = await self._create_rfp_with_doc(session, "inconsistent", source_type="company_knowledge")
             await session.commit()
 
         # Add normal company_knowledge document
-        await _add_doc(store, "comp-1", "Normal company knowledge", WS_A, source_type="company_knowledge")
+        await _add_doc(store, "comp-1", "Normal company knowledge", source_type="company_knowledge")
 
         # Search company_knowledge with hybrid
         results = await retrieve(
@@ -579,22 +576,20 @@ class TestBm25RfpExclusion:
         assert len(results) == 1
         assert results[0].record.metadata.get("doc_id") == "comp-1"
 
-    async def test_bm25_workspace_isolation(self, db_engine, clean_tables):
-        """Case E: Workspace isolation - document from another workspace excluded.
-
-        A company_knowledge document from workspace B should not appear
-        in workspace A's BM25 index.
+    async def test_bm25_includes_all_company_documents(self, db_engine, clean_tables):
+        """Case E: Single-company deployment - every active company_knowledge
+        document in the database is included in the BM25 index, regardless
+        of which store instance ingested it.
         """
-        store_a = PostgreSQLVectorStore(workspace_id=WS_A)
-        store_b = PostgreSQLVectorStore(workspace_id=WS_B)
+        store_a = PostgreSQLVectorStore()
+        store_b = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
-        # Add company_knowledge document to workspace B
-        await _add_doc(store_b, "comp-b", "Workspace B company knowledge about SAML", WS_B, source_type="company_knowledge")
-        # Add company_knowledge document to workspace A
-        await _add_doc(store_a, "comp-a", "Workspace A company knowledge", WS_A, source_type="company_knowledge")
+        # Add company_knowledge documents via both store instances
+        await _add_doc(store_b, "comp-b", "Company knowledge B about SAML", source_type="company_knowledge")
+        await _add_doc(store_a, "comp-a", "Company knowledge A about SAML", source_type="company_knowledge")
 
-        # Search workspace A with hybrid
+        # Search with hybrid
         results = await retrieve(
             query="company",
             embedder=embedder,
@@ -604,35 +599,28 @@ class TestBm25RfpExclusion:
             use_hybrid=True,
         )
 
-        # Should only get workspace A's document
-        assert len(results) == 1
-        assert results[0].record.metadata.get("doc_id") == "comp-a"
-        assert results[0].record.metadata.get("workspace_id") == str(WS_A)
+        # Both documents are returned; no workspace scoping exists anymore.
+        assert {r.record.metadata.get("doc_id") for r in results} == {"comp-a", "comp-b"}
+        assert all("workspace_id" not in r.record.metadata for r in results)
 
-    def test_bm25_sync_path_excludes_rfp_associated(self, db_engine, clean_tables):
-        """Verify sync BM25 index building (_ensure_bm25_index) excludes Rfp-associated documents.
-
-        This tests the synchronous code path directly by invoking the internal
-        _ensure_bm25_index method via the hybrid service.
-        """
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+    async def test_bm25_path_excludes_rfp_associated(self, db_engine, clean_tables):
+        """Verify BM25 index building excludes Rfp-associated documents
+        on the async retrieval path."""
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Create RFP with backing document
         factory = get_async_session_factory()
-        async def setup():
-            async with factory() as session:
-                rfp, doc = await self._create_rfp_with_doc(session, WS_A, "sync-rfp", source_type="rfp")
-                await session.commit()
-        import asyncio
-        asyncio.run(setup())
+        async with factory() as session:
+            rfp, doc = await self._create_rfp_with_doc(session, "sync-rfp", source_type="rfp")
+            await session.commit()
 
         # Add company_knowledge document
-        asyncio.run(_add_doc(store, "comp-1", "Company knowledge about SAML", WS_A, source_type="company_knowledge"))
+        await _add_doc(store, "comp-1", "Company knowledge about SAML", source_type="company_knowledge")
 
-        # Force sync BM25 index build via hybrid search (sync path)
+        # Search via hybrid retrieval (async path)
         from app.rag.hybrid_retrieval import retrieve
-        results = retrieve(
+        results = await retrieve(
             query="SAML",
             embedder=embedder,
             store=store,
@@ -659,12 +647,12 @@ class TestBm25LifecycleFilter:
 
     async def test_bm25_excludes_trashed_documents(self, db_engine, clean_tables):
         """Trashed documents should not appear in BM25 search results."""
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add active company_knowledge document
-        await _add_doc(store, "doc-1", "Active policy document about refunds", WS_A)
-        await _add_doc(store, "doc-2", "Another active policy", WS_A)
+        await _add_doc(store, "doc-1", "Active policy document about refunds")
+        await _add_doc(store, "doc-2", "Another active policy")
 
         # Search - should find both
         results = await retrieve(
@@ -678,7 +666,7 @@ class TestBm25LifecycleFilter:
         assert len(results) == 2
 
         # Trash doc-1
-        trash_result = await trash_document("doc-1", WS_A)
+        trash_result = await trash_document("doc-1")
         assert trash_result is not None
         assert trash_result["trashed"] is True
 
@@ -696,12 +684,12 @@ class TestBm25LifecycleFilter:
 
     async def test_bm25_includes_restored_documents(self, db_engine, clean_tables):
         """Restored documents should appear in BM25 search results again."""
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add document and trash it
-        await _add_doc(store, "doc-1", "Policy document about refunds", WS_A)
-        await trash_document("doc-1", WS_A)
+        await _add_doc(store, "doc-1", "Policy document about refunds")
+        await trash_document("doc-1")
 
         # Search - should find nothing (trashed)
         results = await retrieve(
@@ -715,7 +703,7 @@ class TestBm25LifecycleFilter:
         assert len(results) == 0
 
         # Restore the document
-        restore_result = await restore_document("doc-1", WS_A)
+        restore_result = await restore_document("doc-1")
         assert restore_result is not None
         assert restore_result["restored"] is True
 
@@ -733,13 +721,13 @@ class TestBm25LifecycleFilter:
 
     async def test_bm25_excludes_permanently_deleted_documents(self, db_engine, clean_tables):
         """Permanently deleted documents should not appear in BM25 search results."""
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add document, trash it, then permanently delete
-        await _add_doc(store, "doc-1", "Policy document about refunds", WS_A)
-        await trash_document("doc-1", WS_A)
-        delete_result = await permanently_delete_document("doc-1", WS_A)
+        await _add_doc(store, "doc-1", "Policy document about refunds")
+        await trash_document("doc-1")
+        delete_result = await permanently_delete_document("doc-1")
         assert delete_result is not None
         assert delete_result["deleted"] is True
 
@@ -756,7 +744,7 @@ class TestBm25LifecycleFilter:
 
     async def test_bm25_lifecycle_filter_async_path(self, db_engine, clean_tables):
         """Verify async BM25 index building (_async_ensure_bm25_index) excludes trashed documents."""
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add document and trash it via direct DB
@@ -764,7 +752,6 @@ class TestBm25LifecycleFilter:
         async with factory() as session:
             from app.models.document import Document
             doc = Document(
-                workspace_id=WS_A,
                 doc_id="trashed-doc",
                 source_type="company_knowledge",
                 lifecycle_status="trashed",
@@ -784,7 +771,7 @@ class TestBm25LifecycleFilter:
             await session.commit()
 
         # Add active document
-        await _add_doc(store, "active-doc", "Active document about SAML", WS_A)
+        await _add_doc(store, "active-doc", "Active document about SAML")
 
         # Use async hybrid search (async path)
         results = await retrieve(
@@ -819,18 +806,18 @@ class TestRerankerRfpExclusion:
         should be excluded during retrieval (both dense and BM25), so the
         reranker never sees it.
         """
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Create RFP with backing document that has source_type="company_knowledge"
         factory = get_async_session_factory()
         async with factory() as session:
-            rfp, doc = await self._create_rfp_with_doc(session, WS_A, "rerank-rfp", source_type="company_knowledge")
+            rfp, doc = await self._create_rfp_with_doc(session, "rerank-rfp", source_type="company_knowledge")
             await session.commit()
             rfp_doc_id = doc.id
 
         # Add normal company_knowledge document
-        await _add_doc(store, "comp-1", "Normal company knowledge about SAML authentication", WS_A, source_type="company_knowledge")
+        await _add_doc(store, "comp-1", "Normal company knowledge about SAML authentication", source_type="company_knowledge")
 
         # Search with hybrid + reranking enabled
         # This tests that the reranker only receives the normal company_knowledge document
@@ -860,14 +847,14 @@ class TestRerankerRfpExclusion:
         This is a sanity check that the existing source_type filter works
         with reranking enabled.
         """
-        store = PostgreSQLVectorStore(workspace_id=WS_A)
+        store = PostgreSQLVectorStore()
         embedder = FakeEmbedder()
 
         # Add RFP document (source_type="rfp")
-        await _add_doc(store, "rfp-doc", "RFP document about SAML requirements", WS_A, source_type="rfp")
+        await _add_doc(store, "rfp-doc", "RFP document about SAML requirements", source_type="rfp")
 
         # Add normal company_knowledge document
-        await _add_doc(store, "comp-1", "Company knowledge about SAML implementation", WS_A, source_type="company_knowledge")
+        await _add_doc(store, "comp-1", "Company knowledge about SAML implementation", source_type="company_knowledge")
 
         # Search with hybrid + reranking enabled
         results = await retrieve(
@@ -886,13 +873,12 @@ class TestRerankerRfpExclusion:
         assert results[0].record.metadata.get("source_type") == "company_knowledge"
 
     # Helper method from TestBm25RfpExclusion
-    async def _create_rfp_with_doc(self, session, workspace_id, doc_id, source_type="rfp"):
+    async def _create_rfp_with_doc(self, session, doc_id, source_type="rfp"):
         from app.models.rfp import Rfp
         from app.models.document import Document
         import uuid
 
         doc = Document(
-            workspace_id=workspace_id,
             doc_id=doc_id,
             source_type=source_type,
             lifecycle_status="active",
@@ -902,7 +888,6 @@ class TestRerankerRfpExclusion:
         await session.refresh(doc)
 
         rfp = Rfp(
-            workspace_id=workspace_id,
             document_id=doc.id,
             status="uploaded",
         )

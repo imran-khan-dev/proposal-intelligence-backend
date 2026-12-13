@@ -35,11 +35,6 @@ class EvidenceRetrievalRun(Base):
         primary_key=True,
         default=uuid.uuid4,
     )
-    workspace_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        nullable=False,
-        index=True,
-    )
     requirement_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("requirements.id", ondelete="CASCADE"),
@@ -132,11 +127,6 @@ class EvidenceRecord(Base):
         nullable=False,
         index=True,
     )
-    workspace_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        nullable=False,
-        index=True,
-    )
     # Source document in company knowledge base
     source_doc_id: Mapped[str] = mapped_column(
         String(255),
@@ -215,11 +205,6 @@ class DraftGenerationRun(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
-    )
-    workspace_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        nullable=False,
-        index=True,
     )
     requirement_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

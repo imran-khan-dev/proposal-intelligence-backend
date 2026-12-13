@@ -15,7 +15,6 @@ from app.ai.factory import get_rfp_provider
 from app.ai.embedding_factory import get_embedding_provider
 from app.ai.error_handling import handle_ai_exception
 from app.core.database import get_async_session_factory
-from app.core.workspace import resolve_workspace_id, workspace_id_str
 from app.modules.drafting.repository import PostgresDraftingRepository
 from app.modules.drafting.export import (
     ExportFormat,
@@ -64,24 +63,22 @@ logger = logging.getLogger(__name__)
 
 async def _enrich_citation_verifications_with_source_status(
     citations: list,
-    workspace_id: uuid.UUID,
 ) -> list:
     """Enrich citation verification responses with current source document status.
 
     Collects unique source_doc_id values from citations, performs a single batch
-    query on Document table scoped to the workspace, and maps each citation to
+    query on Document table by stable ``doc_id``, and maps each citation to
     its source's current lifecycle_status.
 
-    Source availability is resolved using the workspace-scoped stable
+    Source availability is resolved using the scoped stable
     ``Document.doc_id`` (not the Document UUID). Known limitation: if a document
     is permanently deleted and another document is later ingested with the same
-    workspace and ``doc_id``, historical citations may resolve to the replacement
+    ``doc_id``, historical citations may resolve to the replacement
     document's current status. This does not mean the original source has been
     restored.
 
     Args:
         citations: List of citation dicts from stored draft runs (must have 'source_doc_id' key).
-        workspace_id: UUID of the workspace to scope the Document lookup.
 
     Returns:
         List of CitationVerificationResponse with source_document_status populated.
@@ -110,7 +107,6 @@ async def _enrich_citation_verifications_with_source_status(
         factory = get_async_session_factory()
         async with factory() as session:
             stmt = select(Document.doc_id, Document.lifecycle_status).where(
-                Document.workspace_id == workspace_id,
                 Document.doc_id.in_(source_doc_ids),
             )
             result = await session.execute(stmt)
@@ -139,30 +135,18 @@ async def _enrich_citation_verifications_with_source_status(
                 verified=bool(c.get("verified")),
                 reason=c.get("reason", ""),
                 source_doc_id=source_doc_id,
-                workspace_id=c.get("workspace_id"),
                 source_document_status=source_document_status,
             )
         )
     return enriched
 
 
-def _resolve_workspace_id(workspace_id: Optional[str] = None) -> uuid.UUID:
-    """Return the server-resolved workspace; never trust client input."""
-    if workspace_id:
-        if isinstance(workspace_id, uuid.UUID):
-            return workspace_id
-        try:
-            return uuid.UUID(workspace_id)
-        except (ValueError, AttributeError):
-            return resolve_workspace_id()
-    return resolve_workspace_id()
 
-
-def _scoped_store(workspace_id: uuid.UUID):
-    """Return a workspace-scoped vector store for reading source chunks."""
+def _get_store():
+    """Return a vector store for reading source chunks."""
     store = get_vector_store()
     if isinstance(store, PostgreSQLVectorStore):
-        store = PostgreSQLVectorStore(workspace_id=workspace_id)
+        store = PostgreSQLVectorStore()
     return store
 
 
@@ -185,7 +169,6 @@ def _citation_verifications_from_stored(citations: list) -> list:
                 verified=bool(c.get("verified")),
                 reason=c.get("reason", ""),
                 source_doc_id=c.get("source_doc_id"),
-                workspace_id=c.get("workspace_id"),
                 source_document_status=None,
             )
         )
@@ -194,7 +177,6 @@ def _citation_verifications_from_stored(citations: list) -> list:
 
 async def start_drafting_controller(
     request: StartDraftingRequest,
-    workspace_id: Optional[str] = None,
 ) -> StartDraftingResponse:
     """Start evidence retrieval and draft generation for all requirements of an extracted RFP.
 
@@ -209,12 +191,11 @@ async def start_drafting_controller(
 
     Execution is synchronous and bounded (no background jobs).
     """
-    ws_uuid = _resolve_workspace_id(workspace_id)
 
     # Get the extracted requirements for this document
     req_repo = PostgresRequirementRepository()
     try:
-        requirements = await list_requirements(request.doc_id, ws_uuid, req_repo)
+        requirements = await list_requirements(request.doc_id, req_repo)
     except Exception as exc:
         logger.exception("Failed to list requirements for %s", request.doc_id)
         raise HTTPException(
@@ -237,7 +218,6 @@ async def start_drafting_controller(
     async with factory() as session:
         # First, check if document has ANY RFP association (regardless of status)
         stmt_any = select(Rfp).where(
-            Rfp.workspace_id == ws_uuid,
             Rfp.document_id.is_not(None),
         ).join(Document, Rfp.document_id == Document.id).where(
             Document.doc_id == request.doc_id,
@@ -261,7 +241,6 @@ async def start_drafting_controller(
             rfp_id = any_rfp.id
             # Create parent EvaluationRun for this drafting attempt
             evaluation_run = EvaluationRun(
-                workspace_id=ws_uuid,
                 rfp_id=rfp_id,
                 status="running",
                 started_at=datetime.now(timezone.utc),
@@ -272,12 +251,11 @@ async def start_drafting_controller(
             evaluation_run_id = evaluation_run.id
         # If no RFP association at all, proceed with legacy drafting (evaluation_run_id stays None)
 
-    # Query all document_ids associated with RFP records in this workspace
+    # Query all document_ids associated with RFP records
     # for defense-in-depth citation verification
     rfp_document_ids: set[uuid.UUID] = set()
     async with factory() as session:
         stmt_rfp_docs = select(Rfp.document_id).where(
-            Rfp.workspace_id == ws_uuid,
             Rfp.document_id.is_not(None),
         )
         result_rfp_docs = await session.execute(stmt_rfp_docs)
@@ -292,7 +270,7 @@ async def start_drafting_controller(
 
     # Initialize repositories and providers
     drafting_repo = PostgresDraftingRepository()
-    store = _scoped_store(ws_uuid)
+    store = _get_store()
     embedder = get_embedding_provider()
     try:
         provider = get_rfp_provider()
@@ -314,7 +292,7 @@ async def start_drafting_controller(
         for req in requirements:
             try:
                 # Get the requirement's database UUID
-                requirement_id = await req_repo.get_requirement_id(ws_uuid, request.doc_id, req.requirement_key)
+                requirement_id = await req_repo.get_requirement_id(request.doc_id, req.requirement_key)
                 if requirement_id is None:
                     raise ValueError(f"Requirement {req.requirement_key} not found in database")
 
@@ -329,7 +307,6 @@ async def start_drafting_controller(
 
                 # Create evidence retrieval run
                 evidence_run = await drafting_repo.create_evidence_run(
-                    workspace_id=ws_uuid,
                     requirement_id=requirement_id,
                     query_text=retrieval_query,
                     evaluation_run_id=evaluation_run_id,
@@ -339,7 +316,6 @@ async def start_drafting_controller(
                 # Retrieve evidence
                 passages = await retrieve_evidence_for_requirement(
                     requirement_text=req.text,
-                    workspace_id=ws_uuid,
                     embedder=embedder,
                     store=store,
                     section_title=req.section_title,
@@ -357,7 +333,6 @@ async def start_drafting_controller(
 
                 # Create draft generation run
                 draft_run = await drafting_repo.create_draft_run(
-                    workspace_id=ws_uuid,
                     requirement_id=requirement_id,
                     retrieval_run_id=evidence_run.run_id,
                     evaluation_run_id=evaluation_run_id,
@@ -379,7 +354,7 @@ async def start_drafting_controller(
                 # (M3.3). Runs after generation; the draft answer is preserved and
                 # failed citations are reported, not discarded.
                 draft.citation_verifications = verify_citations(
-                    draft.citations, passages, ws_uuid, rfp_document_ids
+                    draft.citations, passages, rfp_document_ids
                 )
 
                 # Assign a conservative compliance status from verified evidence
@@ -490,15 +465,13 @@ async def start_drafting_controller(
 
 async def list_drafts_controller(
     doc_id: str,
-    workspace_id: Optional[str] = None,
 ) -> DraftListResponse:
     """List all draft responses for a document's requirements."""
-    ws_uuid = _resolve_workspace_id(workspace_id)
 
     # Get requirements for this document
     req_repo = PostgresRequirementRepository()
     try:
-        requirements = await list_requirements(doc_id, ws_uuid, req_repo)
+        requirements = await list_requirements(doc_id, req_repo)
     except Exception as exc:
         logger.exception("Failed to list requirements for %s", doc_id)
         raise HTTPException(
@@ -514,12 +487,11 @@ async def list_drafts_controller(
 
     for req in requirements:
         try:
-            requirement_id = await req_repo.get_requirement_id(ws_uuid, doc_id, req.requirement_key)
+            requirement_id = await req_repo.get_requirement_id(doc_id, req.requirement_key)
             if requirement_id is None:
                 continue
 
             draft_run = await drafting_repo.get_latest_draft_run(
-                workspace_id=ws_uuid,
                 requirement_id=requirement_id,
             )
             if draft_run and draft_run.draft_answer is not None:
@@ -552,7 +524,7 @@ async def list_drafts_controller(
                         uncertainty=draft_run.uncertainty,
                         uncertainty_notes=draft_run.uncertainty_notes,
                         citation_verifications=await _enrich_citation_verifications_with_source_status(
-                            draft_run.citations, ws_uuid
+                            draft_run.citations
                         ),
                         compliance_status=draft_run.compliance_status or "needs_review",
                         compliance_rationale=draft_run.compliance_rationale
@@ -568,15 +540,13 @@ async def list_drafts_controller(
 async def get_draft_controller(
     doc_id: str,
     requirement_key: str,
-    workspace_id: Optional[str] = None,
 ) -> SingleDraftResponse:
     """Retrieve a single requirement's draft with full evidence and run details."""
-    ws_uuid = _resolve_workspace_id(workspace_id)
 
     # Get the requirement
     req_repo = PostgresRequirementRepository()
     try:
-        requirement = await req_repo.get_requirement(ws_uuid, doc_id, requirement_key)
+        requirement = await req_repo.get_requirement(doc_id, requirement_key)
     except Exception as exc:
         logger.exception("Failed to get requirement %s for %s", requirement_key, doc_id)
         raise HTTPException(
@@ -589,7 +559,7 @@ async def get_draft_controller(
             detail=f"Requirement '{requirement_key}' not found for document '{doc_id}'",
         )
 
-    requirement_id = await req_repo.get_requirement_id(ws_uuid, doc_id, requirement_key)
+    requirement_id = await req_repo.get_requirement_id(doc_id, requirement_key)
     if requirement_id is None:
         raise HTTPException(
             status_code=404,
@@ -600,13 +570,11 @@ async def get_draft_controller(
 
     # Get latest draft run
     draft_run = await drafting_repo.get_latest_draft_run(
-        workspace_id=ws_uuid,
         requirement_id=requirement_id,
     )
 
     # Get latest evidence run
     evidence_run = await drafting_repo.get_latest_evidence_run(
-        workspace_id=ws_uuid,
         requirement_id=requirement_id,
     )
 
@@ -665,7 +633,7 @@ async def get_draft_controller(
             uncertainty=draft_run.uncertainty,
             uncertainty_notes=draft_run.uncertainty_notes,
             citation_verifications=await _enrich_citation_verifications_with_source_status(
-                draft_run.citations, ws_uuid
+                draft_run.citations
             ),
             compliance_status=draft_run.compliance_status or "needs_review",
             compliance_rationale=draft_run.compliance_rationale
@@ -703,14 +671,12 @@ async def get_draft_controller(
 
 async def get_drafting_status_controller(
     doc_id: str,
-    workspace_id: Optional[str] = None,
 ) -> DraftingStatusResponse:
     """Report drafting status and errors for a document."""
-    ws_uuid = _resolve_workspace_id(workspace_id)
 
     req_repo = PostgresRequirementRepository()
     try:
-        requirements = await list_requirements(doc_id, ws_uuid, req_repo)
+        requirements = await list_requirements(doc_id, req_repo)
     except Exception as exc:
         logger.exception("Failed to list requirements for %s", doc_id)
         raise HTTPException(
@@ -727,12 +693,12 @@ async def get_drafting_status_controller(
     draft_runs_failed = 0
 
     for req in requirements:
-        requirement_id = await req_repo.get_requirement_id(ws_uuid, doc_id, req.requirement_key)
+        requirement_id = await req_repo.get_requirement_id(doc_id, req.requirement_key)
         if requirement_id is None:
             continue
 
         # Check evidence run
-        evidence_run = await drafting_repo.get_latest_evidence_run(ws_uuid, requirement_id)
+        evidence_run = await drafting_repo.get_latest_evidence_run(requirement_id)
         if evidence_run:
             if evidence_run.status == "completed":
                 evidence_runs_completed += 1
@@ -740,7 +706,7 @@ async def get_drafting_status_controller(
                 evidence_runs_failed += 1
 
         # Check draft run
-        draft_run = await drafting_repo.get_latest_draft_run(ws_uuid, requirement_id)
+        draft_run = await drafting_repo.get_latest_draft_run(requirement_id)
         if draft_run:
             if draft_run.status == "completed":
                 draft_runs_completed += 1
@@ -772,13 +738,11 @@ async def edit_answer_controller(
     doc_id: str,
     requirement_key: str,
     request: EditAnswerRequest,
-    workspace_id: Optional[str] = None,
 ) -> EditAnswerResponse:
-    ws_uuid = _resolve_workspace_id(workspace_id)
 
     req_repo = PostgresRequirementRepository()
     try:
-        requirement = await req_repo.get_requirement(ws_uuid, doc_id, requirement_key)
+        requirement = await req_repo.get_requirement(doc_id, requirement_key)
     except Exception as exc:
         logger.exception("Failed to get requirement %s for %s", requirement_key, doc_id)
         raise HTTPException(status_code=500, detail=f"Failed to get requirement: {exc}") from exc
@@ -786,18 +750,17 @@ async def edit_answer_controller(
     if requirement is None:
         raise HTTPException(status_code=404, detail=f"Requirement '{requirement_key}' not found for document '{doc_id}'")
 
-    requirement_id = await req_repo.get_requirement_id(ws_uuid, doc_id, requirement_key)
+    requirement_id = await req_repo.get_requirement_id(doc_id, requirement_key)
     if requirement_id is None:
         raise HTTPException(status_code=404, detail=f"Requirement '{requirement_key}' not found in database")
 
     drafting_repo = PostgresDraftingRepository()
-    draft_run = await drafting_repo.get_latest_draft_run(workspace_id=ws_uuid, requirement_id=requirement_id)
+    draft_run = await drafting_repo.get_latest_draft_run(requirement_id=requirement_id)
     if draft_run is None or draft_run.draft_answer is None:
         raise HTTPException(status_code=404, detail=f"No completed draft found for requirement '{requirement_key}'")
 
     try:
         updated_run = await drafting_repo.update_edited_answer(
-            workspace_id=ws_uuid,
             run_id=draft_run.run_id,
             edited_answer=request.edited_answer,
         )
@@ -825,7 +788,6 @@ async def edit_answer_controller(
 
 async def export_rfp_controller(rfp_id: str, format: str) -> Response:
     """Export an RFP's drafts as a downloadable DOCX or PDF (internal review)."""
-    ws_uuid = _resolve_workspace_id()
 
     # Validate format early
     try:
@@ -835,7 +797,7 @@ async def export_rfp_controller(rfp_id: str, format: str) -> Response:
 
     # Fetch and validate RFP
     try:
-        rfp = await get_rfp(uuid.UUID(rfp_id), ws_uuid)
+        rfp = await get_rfp(uuid.UUID(rfp_id))
     except Exception as exc:
         logger.exception("Failed to fetch RFP %s", rfp_id)
         raise HTTPException(status_code=500, detail=f"Failed to fetch RFP: {exc}") from exc
@@ -852,7 +814,7 @@ async def export_rfp_controller(rfp_id: str, format: str) -> Response:
     drafting_repo = PostgresDraftingRepository()
 
     try:
-        export_doc = await build_export_document(rfp, ws_uuid, req_repo, drafting_repo)
+        export_doc = await build_export_document(rfp, req_repo, drafting_repo)
     except RfpNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:

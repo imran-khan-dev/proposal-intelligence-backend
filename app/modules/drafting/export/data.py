@@ -27,7 +27,7 @@ class ExportError(Exception):
 
 
 class RfpNotFoundError(ExportError):
-    """The RFP is missing, cross-workspace, trashed, or permanently deleted."""
+    """The RFP is missing, trashed, or permanently deleted."""
 
 
 class UnsupportedFormatError(ExportError):
@@ -122,7 +122,6 @@ def _citations_for_run(
 
 async def build_export_document(
     rfp: dict,
-    workspace_id: uuid.UUID,
     req_repo: RequirementRepository,
     drafting_repo: DraftingRepository,
 ) -> ExportDocument:
@@ -134,7 +133,7 @@ async def build_export_document(
     rfp_id = rfp["rfp_id"]
     doc_id = rfp.get("doc_id") or ""
     requirements: List[RequirementRecord] = await req_repo.list_requirements_for_rfp(
-        workspace_id, uuid.UUID(rfp_id)
+        uuid.UUID(rfp_id)
     )
 
     export_requirements: List[ExportRequirement] = []
@@ -142,14 +141,14 @@ async def build_export_document(
         # Resolve the requirement id from the exact successful run that supplied
         # the exported requirements (never by doc_id + key alone).
         requirement_id = await req_repo.get_requirement_id_for_rfp(
-            workspace_id, uuid.UUID(rfp_id), req.requirement_key
+            uuid.UUID(rfp_id), req.requirement_key
         )
         draft_run: Optional[DraftGenerationRunRecord] = None
         if requirement_id is not None:
             # Use the latest *completed* draft so a newer failed/in-progress
             # attempt cannot replace the last successful answer.
             draft_run = await drafting_repo.get_latest_completed_draft_run(
-                workspace_id, requirement_id
+                requirement_id
             )
 
         evidence: List[EvidenceRecordRecord] = []

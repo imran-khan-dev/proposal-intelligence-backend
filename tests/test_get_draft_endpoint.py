@@ -30,7 +30,6 @@ def mock_requirement():
     """Create a mock RequirementRecord."""
     return RequirementRecord(
         requirement_id=uuid.uuid4(),
-        workspace_id=uuid.uuid4(),
         doc_id="test-doc",
         requirement_key="REQ-001",
         text="The system shall provide authentication",
@@ -54,7 +53,6 @@ def mock_evidence_run():
     """Create a mock EvidenceRetrievalRunRecord (as returned by repository)."""
     return EvidenceRetrievalRunRecord(
         run_id=uuid.uuid4(),
-        workspace_id=uuid.uuid4(),
         requirement_id=uuid.uuid4(),
         query_text="authentication system",
         status="completed",
@@ -71,7 +69,6 @@ def mock_draft_run():
     """Create a mock DraftGenerationRunRecord (as returned by repository)."""
     return DraftGenerationRunRecord(
         run_id=uuid.uuid4(),
-        workspace_id=uuid.uuid4(),
         requirement_id=uuid.uuid4(),
         retrieval_run_id=uuid.uuid4(),
         draft_answer="We will implement OAuth2 authentication",
@@ -105,7 +102,6 @@ def mock_evidence_records():
         MagicMock(
             id=uuid.uuid4(),
             run_id=uuid.uuid4(),
-            workspace_id=uuid.uuid4(),
             source_doc_id="doc_1",
             source_filename="auth_guide.pdf",
             chunk_id="chunk_1",
@@ -145,7 +141,6 @@ async def test_get_draft_controller_serializes_retrieval_run(mock_requirement, m
         response = await get_draft_controller(
             doc_id="test-doc",
             requirement_key="REQ-001",
-            workspace_id=None,
         )
         
         # Verify response structure
@@ -198,7 +193,6 @@ async def test_get_draft_controller_handles_missing_evidence_run(mock_requiremen
         response = await get_draft_controller(
             doc_id="test-doc",
             requirement_key="REQ-001",
-            workspace_id=None,
         )
         
         assert isinstance(response, SingleDraftResponse)
@@ -229,7 +223,6 @@ async def test_get_draft_controller_handles_missing_draft_run(mock_requirement, 
         response = await get_draft_controller(
             doc_id="test-doc",
             requirement_key="REQ-001",
-            workspace_id=None,
         )
         
         assert isinstance(response, SingleDraftResponse)
@@ -245,7 +238,6 @@ def mock_draft_run_legacy_integrity():
     """Create a mock DraftGenerationRunRecord with NULL integrity (legacy draft)."""
     return DraftGenerationRunRecord(
         run_id=uuid.uuid4(),
-        workspace_id=uuid.uuid4(),
         requirement_id=uuid.uuid4(),
         retrieval_run_id=uuid.uuid4(),
         draft_answer="Legacy draft answer",
@@ -275,7 +267,6 @@ def mock_draft_run_partially_composed():
     """Create a mock DraftGenerationRunRecord with partially_composed integrity."""
     return DraftGenerationRunRecord(
         run_id=uuid.uuid4(),
-        workspace_id=uuid.uuid4(),
         requirement_id=uuid.uuid4(),
         retrieval_run_id=uuid.uuid4(),
         draft_answer="Partially composed answer",
@@ -323,7 +314,6 @@ async def test_get_draft_controller_legacy_integrity_fallback_both_locations(
         response = await get_draft_controller(
             doc_id="test-doc",
             requirement_key="REQ-001",
-            workspace_id=None,
         )
 
         assert isinstance(response, SingleDraftResponse)
@@ -355,7 +345,6 @@ async def test_get_draft_controller_non_null_integrity_preserved_both_locations(
         response = await get_draft_controller(
             doc_id="test-doc",
             requirement_key="REQ-001",
-            workspace_id=None,
         )
 
         assert isinstance(response, SingleDraftResponse)
@@ -387,7 +376,6 @@ async def test_get_draft_controller_other_integrity_values_unchanged(
         response = await get_draft_controller(
             doc_id="test-doc",
             requirement_key="REQ-001",
-            workspace_id=None,
         )
 
         assert isinstance(response, SingleDraftResponse)

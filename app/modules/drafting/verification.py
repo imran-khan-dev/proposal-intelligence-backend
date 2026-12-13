@@ -8,8 +8,6 @@ For every citation it verifies all of the following:
 
 * the ``evidence_id`` belongs to the evidence retrieved for the requirement;
 * the cited ``excerpt`` is an exact substring of the stored source passage;
-* the source passage belongs to the current workspace (it must carry workspace
-  metadata and that metadata must match the current workspace);
 * the source passage is company knowledge, not an RFP source.
 
 A per-citation result (``verified`` / ``failed`` plus a concise reason) is
@@ -39,8 +37,6 @@ logger = logging.getLogger(__name__)
 REASON_VERIFIED = "verified"
 REASON_EVIDENCE_ID_NOT_FOUND = "evidence_id not among retrieved evidence"
 REASON_EXCERPT_NOT_IN_PASSAGE = "excerpt not found in source passage"
-REASON_WORKSPACE_UNKNOWN = "evidence has no workspace metadata"
-REASON_WRONG_WORKSPACE = "evidence belongs to another workspace"
 REASON_RFP_SOURCE = "citation points to an RFP source, not company knowledge"
 REASON_NOT_COMPANY_KNOWLEDGE = "source is not company knowledge"
 REASON_RFP_ASSOCIATED = "citation points to an RFP-associated document"
@@ -56,7 +52,6 @@ class CitationVerificationResult:
         verified: ``True`` when every check passed, ``False`` otherwise.
         reason: Concise machine-readable reason (see ``REASON_*`` constants).
         source_doc_id: Source document id of the matched passage, if any.
-        workspace_id: Workspace id recorded on the matched passage, if any.
     """
 
     evidence_id: str
@@ -64,13 +59,11 @@ class CitationVerificationResult:
     verified: bool
     reason: str
     source_doc_id: Optional[str] = None
-    workspace_id: Optional[str] = None
 
 
 def _verify_single(
     citation: EvidenceCitation,
     by_chunk_id: dict,
-    workspace_id: uuid.UUID,
     rfp_document_ids: set[uuid.UUID],
 ) -> CitationVerificationResult:
     """Verify one citation against the retrieved passages."""
@@ -87,7 +80,6 @@ def _verify_single(
         )
 
     source_doc_id = passage.source_doc_id
-    passage_ws = passage.metadata.get("workspace_id")
 
     # Excerpt must be an exact substring of the stored source passage.
     if excerpt not in passage.text:
@@ -97,29 +89,6 @@ def _verify_single(
             verified=False,
             reason=REASON_EXCERPT_NOT_IN_PASSAGE,
             source_doc_id=source_doc_id,
-            workspace_id=passage_ws,
-        )
-
-    # Workspace isolation: the passage must record a workspace and it must
-    # match the current one. A passage without workspace metadata cannot be
-    # confirmed to belong to this workspace, so it fails verification.
-    if passage_ws is None:
-        return CitationVerificationResult(
-            evidence_id=evidence_id,
-            excerpt=excerpt,
-            verified=False,
-            reason=REASON_WORKSPACE_UNKNOWN,
-            source_doc_id=source_doc_id,
-            workspace_id=passage_ws,
-        )
-    if str(passage_ws) != str(workspace_id):
-        return CitationVerificationResult(
-            evidence_id=evidence_id,
-            excerpt=excerpt,
-            verified=False,
-            reason=REASON_WRONG_WORKSPACE,
-            source_doc_id=source_doc_id,
-            workspace_id=passage_ws,
         )
 
     # Source type: only company knowledge may back a draft citation.
@@ -131,7 +100,6 @@ def _verify_single(
             verified=False,
             reason=REASON_RFP_SOURCE,
             source_doc_id=source_doc_id,
-            workspace_id=passage_ws,
         )
     if source_type != COMPANY_KNOWLEDGE_SOURCE_TYPE:
         return CitationVerificationResult(
@@ -140,7 +108,6 @@ def _verify_single(
             verified=False,
             reason=REASON_NOT_COMPANY_KNOWLEDGE,
             source_doc_id=source_doc_id,
-            workspace_id=passage_ws,
         )
 
     # Defense-in-depth: check if the document is associated with an RFP record
@@ -161,7 +128,6 @@ def _verify_single(
                 verified=False,
                 reason=REASON_RFP_ASSOCIATED,
                 source_doc_id=source_doc_id,
-                workspace_id=passage_ws,
             )
 
     return CitationVerificationResult(
@@ -170,14 +136,12 @@ def _verify_single(
         verified=True,
         reason=REASON_VERIFIED,
         source_doc_id=source_doc_id,
-        workspace_id=passage_ws,
     )
 
 
 def verify_citations(
     citations: List[EvidenceCitation],
     passages: List[EvidencePassage],
-    workspace_id: uuid.UUID,
     rfp_document_ids: set[uuid.UUID],
 ) -> List[CitationVerificationResult]:
     """Verify every citation against the evidence retrieved for a requirement.
@@ -185,12 +149,11 @@ def verify_citations(
     Args:
         citations: The draft's citations (one result is returned per citation).
         passages: The evidence passages retrieved for this requirement.
-        workspace_id: The current workspace UUID.
         rfp_document_ids: Set of document UUIDs associated with RFP records in
-            the workspace. Citations pointing to these documents will fail
+            Citations pointing to these documents will fail
             verification even if their source_type is "company_knowledge"
             (defense-in-depth against inconsistent records). Pass an empty set
-            if no RFP-associated documents exist in the workspace.
+            if no RFP-associated documents exist.
 
     Returns:
         A list of :class:`CitationVerificationResult`, one per input citation,
@@ -199,6 +162,6 @@ def verify_citations(
     """
     by_chunk_id = {p.chunk_id: p for p in passages if p.chunk_id}
     return [
-        _verify_single(citation, by_chunk_id, workspace_id, rfp_document_ids)
+        _verify_single(citation, by_chunk_id, rfp_document_ids)
         for citation in citations
     ]

@@ -29,8 +29,6 @@ from app.modules.drafting.verification import (
     REASON_RFP_ASSOCIATED,
     REASON_RFP_SOURCE,
     REASON_VERIFIED,
-    REASON_WORKSPACE_UNKNOWN,
-    REASON_WRONG_WORKSPACE,
     verify_citations,
 )
 from app.modules.drafting.semantic_verification import (
@@ -39,22 +37,18 @@ from app.modules.drafting.semantic_verification import (
     SemanticVerificationModel,
 )
 from app.requirements.schema import RequirementRecord
-from app.rag.store import InMemoryVectorStore, VectorRecord
+from app.rag.store import VectorRecord
+from tests.fakes import InMemoryVectorStore
 
-WS_A = uuid.UUID("550e8400-e29b-41d4-a716-446655440001")
-WS_B = uuid.UUID("550e8400-e29b-41d4-a716-446655440002")
 
 
 def _passage(
     chunk_id="chunk_1",
     text="Our platform supports SAML 2.0 single sign-on for enterprise customers.",
-    workspace_id="550e8400-e29b-41d4-a716-446655440001",
     source_type="company_knowledge",
     doc_id="comp_doc",
 ) -> EvidencePassage:
     metadata = {"doc_id": doc_id, "source_type": source_type}
-    if workspace_id is not None:
-        metadata["workspace_id"] = workspace_id
     return EvidencePassage(
         text=text,
         score=0.9,
@@ -77,61 +71,49 @@ def _citation(evidence_id="chunk_1", excerpt="SAML 2.0 single sign-on") -> Evide
 
 class TestVerifyCitations:
     def test_valid_citation_verified(self):
-        results = verify_citations([_citation()], [_passage()], WS_A, rfp_document_ids=set())
+        results = verify_citations([_citation()], [_passage()], rfp_document_ids=set())
         assert len(results) == 1
         assert results[0].verified is True
         assert results[0].reason == REASON_VERIFIED
         assert results[0].source_doc_id == "comp_doc"
 
     def test_fabricated_evidence_id_fails(self):
-        results = verify_citations([_citation(evidence_id="chunk_999")], [_passage()], WS_A, rfp_document_ids=set())
+        results = verify_citations([_citation(evidence_id="chunk_999")], [_passage()], rfp_document_ids=set())
         assert len(results) == 1
         assert results[0].verified is False
         assert results[0].reason == REASON_EVIDENCE_ID_NOT_FOUND
 
     def test_altered_excerpt_fails(self):
         altered = _citation(excerpt="We are ISO 9001 certified")
-        results = verify_citations([altered], [_passage()], WS_A, rfp_document_ids=set())
+        results = verify_citations([altered], [_passage()], rfp_document_ids=set())
         assert results[0].verified is False
         assert results[0].reason == REASON_EXCERPT_NOT_IN_PASSAGE
 
-    def test_wrong_workspace_fails(self):
-        # Passage belongs to WS_B but we verify against WS_A.
-        results = verify_citations([_citation()], [_passage(workspace_id=str(WS_B))], WS_A, rfp_document_ids=set())
-        assert results[0].verified is False
-        assert results[0].reason == REASON_WRONG_WORKSPACE
 
     def test_rfp_source_fails(self):
         results = verify_citations(
-            [_citation()], [_passage(source_type="rfp")], WS_A, rfp_document_ids=set()
+            [_citation()], [_passage(source_type="rfp")], rfp_document_ids=set()
         )
         assert results[0].verified is False
         assert results[0].reason == REASON_RFP_SOURCE
 
     def test_missing_source_type_fails(self):
         results = verify_citations(
-            [_citation()], [_passage(source_type=None)], WS_A, rfp_document_ids=set()
+            [_citation()], [_passage(source_type=None)], rfp_document_ids=set()
         )
         assert results[0].verified is False
         assert results[0].reason == REASON_NOT_COMPANY_KNOWLEDGE
 
-    def test_missing_workspace_metadata_fails(self):
-        # No workspace metadata -> cannot confirm workspace ownership -> fail.
-        results = verify_citations(
-            [_citation()], [_passage(workspace_id=None)], WS_A, rfp_document_ids=set()
-        )
-        assert results[0].verified is False
-        assert results[0].reason == REASON_WORKSPACE_UNKNOWN
 
     def test_no_citations_returns_empty(self):
-        assert verify_citations([], [_passage()], WS_A, rfp_document_ids=set()) == []
+        assert verify_citations([], [_passage()], rfp_document_ids=set()) == []
 
     def test_one_result_per_citation_in_order(self):
         citations = [
             _citation(evidence_id="chunk_1", excerpt="SAML 2.0 single sign-on"),
             _citation(evidence_id="chunk_999", excerpt="anything"),
         ]
-        results = verify_citations(citations, [_passage()], WS_A, rfp_document_ids=set())
+        results = verify_citations(citations, [_passage()], rfp_document_ids=set())
         assert len(results) == 2
         assert results[0].evidence_id == "chunk_1"
         assert results[0].verified is True
@@ -141,7 +123,7 @@ class TestVerifyCitations:
     def test_does_not_discard_failed_citations(self):
         # A failed citation is still present in the results (not dropped).
         results = verify_citations(
-            [_citation(evidence_id="ghost"), _citation()], [_passage()], WS_A, rfp_document_ids=set()
+            [_citation(evidence_id="ghost"), _citation()], [_passage()], rfp_document_ids=set()
         )
         assert [r.evidence_id for r in results] == ["ghost", "chunk_1"]
         assert [r.verified for r in results] == [False, True]
@@ -160,7 +142,6 @@ class TestRfpAssociationVerification:
         rfp_doc_id = uuid.uuid4()
         passage = _passage(
             chunk_id="chunk_1",
-            workspace_id=str(WS_A),
             source_type="company_knowledge",
             doc_id=str(rfp_doc_id),
         )
@@ -168,7 +149,7 @@ class TestRfpAssociationVerification:
         passage.metadata["document_id"] = str(rfp_doc_id)
 
         results = verify_citations(
-            [_citation()], [passage], WS_A, rfp_document_ids={rfp_doc_id}
+            [_citation()], [passage], rfp_document_ids={rfp_doc_id}
         )
         assert len(results) == 1
         assert results[0].verified is False
@@ -181,14 +162,13 @@ class TestRfpAssociationVerification:
         rfp_doc_id = uuid.uuid4()
         passage = _passage(
             chunk_id="chunk_1",
-            workspace_id=str(WS_A),
             source_type="company_knowledge",
             doc_id=str(ordinary_doc_id),
         )
         passage.metadata["document_id"] = str(ordinary_doc_id)
 
         results = verify_citations(
-            [_citation()], [passage], WS_A, rfp_document_ids={rfp_doc_id}
+            [_citation()], [passage], rfp_document_ids={rfp_doc_id}
         )
         assert len(results) == 1
         assert results[0].verified is True
@@ -199,14 +179,13 @@ class TestRfpAssociationVerification:
         rfp_doc_id = uuid.uuid4()
         passage = _passage(
             chunk_id="chunk_1",
-            workspace_id=str(WS_A),
             source_type="company_knowledge",
             doc_id="some_doc",
         )
         # No document_id in metadata
 
         results = verify_citations(
-            [_citation()], [passage], WS_A, rfp_document_ids={rfp_doc_id}
+            [_citation()], [passage], rfp_document_ids={rfp_doc_id}
         )
         assert len(results) == 1
         assert results[0].verified is True
@@ -217,14 +196,13 @@ class TestRfpAssociationVerification:
         rfp_doc_id = uuid.uuid4()
         passage = _passage(
             chunk_id="chunk_1",
-            workspace_id=str(WS_A),
             source_type="rfp",
             doc_id=str(rfp_doc_id),
         )
         passage.metadata["document_id"] = str(rfp_doc_id)
 
         results = verify_citations(
-            [_citation()], [passage], WS_A, rfp_document_ids={rfp_doc_id}
+            [_citation()], [passage], rfp_document_ids={rfp_doc_id}
         )
         assert len(results) == 1
         assert results[0].verified is False
@@ -287,7 +265,6 @@ class TestServiceAttachesVerification:
                     "doc_id": "comp_doc",
                     "chunk_index": 0,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             )
@@ -306,7 +283,6 @@ class TestServiceAttachesVerification:
 
         result = await draft_for_requirement(
             requirement=_make_requirement(),
-            workspace_id=WS_A,
             embedder=embedder,
             store=store,
             provider=provider,
@@ -337,7 +313,6 @@ class TestServiceAttachesVerification:
                 metadata={
                     "doc_id": "rfp_doc",
                     "chunk_index": 0,
-                    "workspace_id": str(WS_A),
                     "source_type": "rfp",
                 },
             )
@@ -353,7 +328,6 @@ class TestServiceAttachesVerification:
 
         result = await draft_for_requirement(
             requirement=_make_requirement(),
-            workspace_id=WS_A,
             embedder=embedder,
             store=store,
             provider=provider,
@@ -365,12 +339,15 @@ class TestServiceAttachesVerification:
         assert result.draft.evidence_found is False
 
     @pytest.mark.asyncio
-    async def test_missing_workspace_metadata_fails_and_is_exposed(self):
-        """Missing workspace metadata fails verification; the draft answer and
-        citation are preserved and the failure is exposed via storage/API."""
+    async def test_chunk_without_workspace_metadata_verifies_and_is_exposed(self):
+        """Chunks carry no workspace metadata in the single-company model.
+
+        Verification no longer depends on workspace metadata: a
+        company-knowledge chunk without it verifies normally, and the
+        verified outcome is preserved through storage/API exposure."""
         query = "The system must support SAML 2.0 single sign-on."
         store = InMemoryVectorStore()
-        # Company-knowledge chunk WITHOUT workspace_id metadata.
+        # Company-knowledge chunk (no workspace metadata exists anymore).
         store.add([
             VectorRecord(
                 id="chunk_1",
@@ -398,7 +375,6 @@ class TestServiceAttachesVerification:
 
         result = await draft_for_requirement(
             requirement=_make_requirement(),
-            workspace_id=WS_A,
             embedder=embedder,
             store=store,
             provider=provider,
@@ -413,15 +389,15 @@ class TestServiceAttachesVerification:
         )
         assert result.draft.integrity == "no_supported_content"
         assert len(result.draft.citations) == 1
-        # Verification fails with the workspace-unknown reason.
+        # Verification passes without any workspace metadata.
         assert len(result.draft.citation_verifications) == 1
-        assert result.draft.citation_verifications[0].verified is False
-        assert result.draft.citation_verifications[0].reason == REASON_WORKSPACE_UNKNOWN
+        assert result.draft.citation_verifications[0].verified is True
+        assert result.draft.citation_verifications[0].reason == REASON_VERIFIED
 
-        # Persist through the storage path and confirm the failure is stored.
+        # Persist through the storage path and confirm the outcome is stored.
         repo = InMemoryDraftingRepository()
         req_id = uuid.uuid4()
-        run = await repo.create_draft_run(WS_A, req_id, None)
+        run = await repo.create_draft_run(req_id, None)
         await repo.complete_draft_run(run.run_id, result.draft)
         stored = await repo.get_draft_run(run.run_id)
         assert stored is not None
@@ -431,14 +407,14 @@ class TestServiceAttachesVerification:
         )
         assert stored.integrity == "no_supported_content"
         assert len(stored.citations) == 1
-        assert stored.citations[0]["verified"] is False
-        assert stored.citations[0]["reason"] == REASON_WORKSPACE_UNKNOWN
+        assert stored.citations[0]["verified"] is True
+        assert stored.citations[0]["reason"] == REASON_VERIFIED
 
         # Exposed through the API response builder.
         exposed = _citation_verifications_from_stored(stored.citations)
         assert len(exposed) == 1
-        assert exposed[0].verified is False
-        assert exposed[0].reason == REASON_WORKSPACE_UNKNOWN
+        assert exposed[0].verified is True
+        assert exposed[0].reason == REASON_VERIFIED
         assert exposed[0].evidence_id == "chunk_1"
 
 
@@ -455,7 +431,7 @@ class TestRfpDocumentIdsRequired:
         citation = _citation()
         
         # Must provide rfp_document_ids (empty set is valid)
-        results = verify_citations([citation], [passage], WS_A, rfp_document_ids=set())
+        results = verify_citations([citation], [passage], rfp_document_ids=set())
         assert len(results) == 1
         assert results[0].verified is True
 
@@ -466,7 +442,7 @@ class TestRfpDocumentIdsRequired:
         passage.metadata["document_id"] = str(rfp_doc_id)
         
         # Empty set means no RFP docs to check against
-        results = verify_citations([_citation()], [passage], WS_A, rfp_document_ids=set())
+        results = verify_citations([_citation()], [passage], rfp_document_ids=set())
         assert len(results) == 1
         assert results[0].verified is True
 
@@ -480,7 +456,7 @@ class TestRfpDocumentIdsRequired:
         by_chunk_id = {passage.chunk_id: passage}
         
         # Must provide rfp_document_ids (empty set is valid)
-        result = _verify_single(citation, by_chunk_id, WS_A, rfp_document_ids=set())
+        result = _verify_single(citation, by_chunk_id, rfp_document_ids=set())
         assert result.verified is True
         assert result.reason == REASON_VERIFIED
 
@@ -498,7 +474,6 @@ class TestRfpDocumentIdsRequired:
                     "doc_id": "comp_doc",
                     "chunk_index": 0,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             )
@@ -517,7 +492,6 @@ class TestRfpDocumentIdsRequired:
         with pytest.raises(ValueError, match="rfp_document_ids is required"):
             await draft_for_requirement(
                 requirement=_make_requirement(),
-                workspace_id=WS_A,
                 embedder=embedder,
                 store=store,
                 provider=provider,
@@ -539,7 +513,6 @@ class TestRfpDocumentIdsRequired:
                     "doc_id": "comp_doc",
                     "chunk_index": 0,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             )
@@ -558,7 +531,6 @@ class TestRfpDocumentIdsRequired:
         with pytest.raises(ValueError, match="rfp_document_ids is required"):
             await draft_for_all_requirements(
                 requirements=[_make_requirement()],
-                workspace_id=WS_A,
                 embedder=embedder,
                 store=store,
                 provider=provider,
@@ -580,7 +552,6 @@ class TestRfpDocumentIdsRequired:
                     "doc_id": "comp_doc",
                     "chunk_index": 0,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             )
@@ -598,7 +569,6 @@ class TestRfpDocumentIdsRequired:
 
         result = await draft_for_requirement(
             requirement=_make_requirement(),
-            workspace_id=WS_A,
             embedder=embedder,
             store=store,
             provider=provider,
@@ -621,7 +591,6 @@ class TestRfpDocumentIdsRequired:
                     "doc_id": "comp_doc",
                     "chunk_index": 0,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             )
@@ -640,7 +609,6 @@ class TestRfpDocumentIdsRequired:
         rfp_doc_id = uuid.uuid4()
         result = await draft_for_requirement(
             requirement=_make_requirement(),
-            workspace_id=WS_A,
             embedder=embedder,
             store=store,
             provider=provider,
@@ -663,7 +631,6 @@ class TestRfpDocumentIdsRequired:
                     "doc_id": "comp_doc",
                     "chunk_index": 0,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             )
@@ -681,7 +648,6 @@ class TestRfpDocumentIdsRequired:
 
         results = await draft_for_all_requirements(
             requirements=[_make_requirement()],
-            workspace_id=WS_A,
             embedder=embedder,
             store=store,
             provider=provider,
@@ -703,7 +669,7 @@ class TestInMemoryComposedAnswerPersistence:
 
         repo = InMemoryDraftingRepository()
         req_id = uuid.uuid4()
-        run = await repo.create_draft_run(WS_A, req_id, None)
+        run = await repo.create_draft_run(req_id, None)
 
         # Different values for composed_answer and draft_answer
         draft = RequirementDraft(
@@ -735,7 +701,7 @@ class TestInMemoryComposedAnswerPersistence:
 
         repo = InMemoryDraftingRepository()
         req_id = uuid.uuid4()
-        run = await repo.create_draft_run(WS_A, req_id, None)
+        run = await repo.create_draft_run(req_id, None)
 
         fail_closed_msg = (
             "No supported composed content; compliance cannot be determined "
@@ -771,7 +737,7 @@ class TestInMemoryComposedAnswerPersistence:
 
         repo = InMemoryDraftingRepository()
         req_id = uuid.uuid4()
-        run = await repo.create_draft_run(WS_A, req_id, None)
+        run = await repo.create_draft_run(req_id, None)
 
         fail_closed_msg = (
             "No supported composed content; compliance cannot be determined "
@@ -807,7 +773,7 @@ class TestInMemoryComposedAnswerPersistence:
 
         repo = InMemoryDraftingRepository()
         req_id = uuid.uuid4()
-        run = await repo.create_draft_run(WS_A, req_id, None)
+        run = await repo.create_draft_run(req_id, None)
 
         composed = "Supported claim A only."
         draft = RequirementDraft(
@@ -850,7 +816,7 @@ class TestInMemoryComposedAnswerPersistence:
 
         repo = InMemoryDraftingRepository()
         req_id = uuid.uuid4()
-        run = await repo.create_draft_run(WS_A, req_id, None)
+        run = await repo.create_draft_run(req_id, None)
 
         draft = RequirementDraft(
             requirement_id=req_id,
@@ -872,7 +838,6 @@ class TestInMemoryComposedAnswerPersistence:
 
         # Edit the answer
         updated = await repo.update_edited_answer(
-            workspace_id=WS_A,
             run_id=run.run_id,
             edited_answer="User edited answer.",
         )
@@ -979,7 +944,6 @@ class TestServiceCompositionIntegrityGates:
                     "doc_id": "comp_doc",
                     "chunk_index": 0,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             )
@@ -988,7 +952,6 @@ class TestServiceCompositionIntegrityGates:
 
         result = await draft_for_requirement(
             requirement=_make_requirement(),
-            workspace_id=WS_A,
             embedder=embedder,
             store=store,
             provider=provider,
@@ -1057,7 +1020,6 @@ class TestServiceCompositionIntegrityGates:
                     "doc_id": "comp_doc",
                     "chunk_index": 0,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             )
@@ -1066,7 +1028,6 @@ class TestServiceCompositionIntegrityGates:
 
         result = await draft_for_requirement(
             requirement=_make_requirement(),
-            workspace_id=WS_A,
             embedder=embedder,
             store=store,
             provider=provider,
@@ -1148,7 +1109,6 @@ class TestServiceCompositionIntegrityGates:
                     "doc_id": "comp_doc",
                     "chunk_index": 0,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             ),
@@ -1160,7 +1120,6 @@ class TestServiceCompositionIntegrityGates:
                     "doc_id": "comp_doc",
                     "chunk_index": 1,
                     "source_filename": "company.pdf",
-                    "workspace_id": str(WS_A),
                     "source_type": "company_knowledge",
                 },
             ),
@@ -1169,7 +1128,6 @@ class TestServiceCompositionIntegrityGates:
 
         result = await draft_for_requirement(
             requirement=_make_requirement(),
-            workspace_id=WS_A,
             embedder=embedder,
             store=store,
             provider=provider,

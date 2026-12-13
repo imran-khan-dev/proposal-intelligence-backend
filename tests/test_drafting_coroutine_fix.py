@@ -74,7 +74,6 @@ async def test_retrieve_evidence_for_requirement_is_async_and_returns_list(mock_
         # Call the async function
         passages = await retrieve_evidence_for_requirement(
             requirement_text="The system shall provide authentication",
-            workspace_id=ws_id,
             embedder=mock_embedder,
             store=mock_store,
             section_title="Authentication",
@@ -106,7 +105,6 @@ async def test_retrieve_evidence_for_requirement_empty_result(mock_store, mock_e
         
         passages = await retrieve_evidence_for_requirement(
             requirement_text="The system shall provide authentication",
-            workspace_id=ws_id,
             embedder=mock_embedder,
             store=mock_store,
             top_k=5,
@@ -127,7 +125,6 @@ async def test_retrieve_evidence_for_requirement_propagates_error(mock_store, mo
         with pytest.raises(RuntimeError, match="Vector store unavailable"):
             await retrieve_evidence_for_requirement(
                 requirement_text="The system shall provide authentication",
-                workspace_id=ws_id,
                 embedder=mock_embedder,
                 store=mock_store,
                 top_k=5,
