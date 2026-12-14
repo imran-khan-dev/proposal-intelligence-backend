@@ -20,6 +20,24 @@ class DocumentIngestResponse(BaseModel):
     )
 
 
+class DocumentIngestResult(BaseModel):
+    """Per-file result for bulk document ingestion."""
+
+    filename: str = Field(..., description="Original uploaded filename")
+    doc_id: Optional[str] = Field(
+        None, description="Document ID (null if ingestion failed before ID creation)"
+    )
+    chunk_count: int = Field(0, description="Number of chunks created and stored")
+    status: str = Field(..., description="Processing status: completed or failed")
+    error: Optional[str] = Field(None, description="Error message when status is failed")
+
+
+class DocumentBulkIngestResponse(BaseModel):
+    """Response body for bulk document ingestion."""
+
+    results: List[DocumentIngestResult] = Field(
+        default_factory=list, description="Per-file ingestion results in upload order"
+    )
 class DocumentChunkResponse(BaseModel):
     """A stored chunk together with its source reference."""
 

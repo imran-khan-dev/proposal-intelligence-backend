@@ -3,7 +3,7 @@
 import logging
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import HTTPException, UploadFile
 
@@ -50,56 +50,63 @@ def _resolve_store_and_embedder():
     return store, embedder
 
 
-async def ingest_document_controller(
-    file: UploadFile) -> DocumentIngestResponse:
-    """Validate an uploaded document, ingest it into the vector store, and return the result.
+async def _ingest_one_document(
+    file: UploadFile,
+    store,
+    embedder,
+) -> dict:
+    """Ingest a single uploaded document and return a result dict.
 
-    Supports ``.pdf``, ``.txt`` and ``.md``. PDFs are extracted page by page
-    with absolute character offsets so every stored chunk carries a traceable
-    source reference.  """
+    Never raises for per-document failures; instead returns ``status="failed"``
+    with an ``error`` message and an appropriate ``status_code``. The
+    uploaded file is always closed before returning.
+    """
+    result = {
+        "filename": file.filename or "",
+        "doc_id": None,
+        "chunk_count": 0,
+        "status": "failed",
+        "error": None,
+        "status_code": 400,
+    }
+
     # --- Validate file type ---
     suffix = Path(file.filename).suffix.lower() if file.filename else ""
     if suffix not in SUPPORTED_EXTENSIONS:
         await file.close()
         suffix_display = suffix or "(no extension)"
-        raise HTTPException(
-            status_code=415,
-            detail=(
-                f"Unsupported file type '{suffix_display}'. "
-                f"Supported extensions: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
-            ),
+        result["error"] = (
+            f"Unsupported file type '{suffix_display}'. "
+            f"Supported extensions: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
         )
+        result["status_code"] = 415
+        return result
 
     # --- Read file content ---
     try:
         content = await file.read()
     except Exception as exc:
         await file.close()
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to read uploaded file: {exc}",
-        ) from exc
+        result["error"] = f"Failed to read uploaded file: {exc}"
+        result["status_code"] = 400
+        return result
     finally:
         await file.close()
 
     # --- Validate content ---
     if not content or not content.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="File is empty or contains no text content",
-        )
+        result["error"] = "File is empty or contains no text content"
+        result["status_code"] = 400
+        return result
 
     doc_id = derive_doc_id(file.filename)
     source_filename = file.filename or ""
-
-    # --- Resolve singletons (vector store + embedder) ---
-    store, embedder = _resolve_store_and_embedder()
+    result["doc_id"] = doc_id
 
     pages = None
     text = ""
 
     if suffix == ".pdf":
-        # Extract PDF page by page with absolute character offsets.
         from app.modules.documents.service import (
             _extract_pdf_pages_from_bytes,
         )
@@ -108,25 +115,22 @@ async def ingest_document_controller(
         try:
             pages = _extract_pdf_pages_from_bytes(content, source_filename)
         except ValueError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=str(exc),
-            ) from exc
+            result["error"] = str(exc)
+            result["status_code"] = 422
+            return result
 
         text = build_normalized_text(pages)
         if not text.strip():
-            raise HTTPException(
-                status_code=422,
-                detail="No extractable text found in PDF",
-            )
+            result["error"] = "No extractable text found in PDF"
+            result["status_code"] = 422
+            return result
     else:
         text = read_text_content(content)
 
     if not text or not text.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="File is empty or contains no text content",
-        )
+        result["error"] = "File is empty or contains no text content"
+        result["status_code"] = 400
+        return result
 
     metadata = {"source_filename": source_filename}
 
@@ -144,28 +148,64 @@ async def ingest_document_controller(
         )
     except ValueError as exc:
         logger.warning("Document ingestion validation failed: %s", exc)
-        raise HTTPException(
-            status_code=422,
-            detail=str(exc),
-        ) from exc
+        result["error"] = str(exc)
+        result["status_code"] = 422
+        return result
     except RuntimeError as exc:
         logger.warning("Embedding or provider error during ingestion: %s", exc)
-        raise HTTPException(
-            status_code=502,
-            detail=str(exc),
-        ) from exc
+        result["error"] = str(exc)
+        result["status_code"] = 502
+        return result
     except Exception as exc:
         logger.exception("Unexpected error during document ingestion")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Ingestion failed: {exc}",
-        ) from exc
+        result["error"] = f"Ingestion failed: {exc}"
+        result["status_code"] = 500
+        return result
 
-    return DocumentIngestResponse(
-        doc_id=doc_id,
-        chunk_count=chunk_count,
-        message=f"Successfully ingested '{doc_id}' ({chunk_count} chunks)",
+    result["status"] = "completed"
+    result["chunk_count"] = chunk_count
+    result["error"] = None
+    result["status_code"] = None
+    return result
+
+
+async def ingest_document_controller(
+    file: UploadFile) -> DocumentIngestResponse:
+    """Validate and ingest a single document (legacy single-file mode)."""
+    store, embedder = _resolve_store_and_embedder()
+    outcome = await _ingest_one_document(file, store, embedder)
+    if outcome["status"] != "completed":
+        raise HTTPException(
+            status_code=outcome["status_code"],
+            detail=outcome["error"],
         )
+    return DocumentIngestResponse(
+        doc_id=outcome["doc_id"],
+        chunk_count=outcome["chunk_count"],
+        message=f"Successfully ingested '{outcome['doc_id']}' ({outcome['chunk_count']} chunks)",
+    )
+
+
+async def ingest_documents_controller(
+    files: List[UploadFile],
+) -> "DocumentBulkIngestResponse":
+    """Ingest multiple documents, returning per-file results."""
+    from app.modules.documents.schema import DocumentBulkIngestResponse, DocumentIngestResult
+
+    store, embedder = _resolve_store_and_embedder()
+    results = []
+    for f in files:
+        outcome = await _ingest_one_document(f, store, embedder)
+        results.append(
+            DocumentIngestResult(
+                filename=outcome["filename"],
+                doc_id=outcome["doc_id"],
+                chunk_count=outcome["chunk_count"],
+                status=outcome["status"],
+                error=outcome["error"],
+            )
+        )
+    return DocumentBulkIngestResponse(results=results)
 
 
 async def list_documents_controller(

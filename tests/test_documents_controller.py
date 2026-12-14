@@ -27,15 +27,146 @@ def is_valid_uuid(val: str) -> bool:
     except ValueError:
         return False
 
+
 from app.modules.documents.controller import (
     get_document_chunks_controller,
     get_document_controller,
     ingest_document_controller,
+    ingest_documents_controller,
     list_documents_controller,
     permanently_delete_document_controller,
     restore_document_controller,
     trash_document_controller,
 )
+
+
+class TestBulkIngestDocumentsController:
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_multiple_successful_files(self):
+        store = MagicMock()
+        embedder = MagicMock()
+        f1 = _make_upload_file("a.txt", b"alpha content", "text/plain")
+        f2 = _make_upload_file("b.txt", b"beta content", "text/plain")
+
+        with patch(
+            "app.modules.documents.controller._resolve_store_and_embedder",
+            return_value=(store, embedder),
+        ), patch(
+            "app.modules.documents.controller.ingest_document_from_text",
+            new=AsyncMock(return_value=2),
+        ):
+            resp = self._run(ingest_documents_controller([f1, f2]))
+
+        assert len(resp.results) == 2
+        assert [r.status for r in resp.results] == ["completed", "completed"]
+        assert resp.results[0].filename == "a.txt"
+        assert resp.results[1].filename == "b.txt"
+        assert is_valid_uuid(resp.results[0].doc_id)
+        assert is_valid_uuid(resp.results[1].doc_id)
+        assert resp.results[0].doc_id != resp.results[1].doc_id
+        assert [r.chunk_count for r in resp.results] == [2, 2]
+
+    def test_failure_does_not_block_subsequent_files(self):
+        store = MagicMock()
+        embedder = MagicMock()
+        f1 = _make_upload_file("bad.txt", b"bad content", "text/plain")
+        f2 = _make_upload_file("good.txt", b"good content", "text/plain")
+
+        with patch(
+            "app.modules.documents.controller._resolve_store_and_embedder",
+            return_value=(store, embedder),
+        ), patch(
+            "app.modules.documents.controller.ingest_document_from_text",
+            new=AsyncMock(side_effect=[RuntimeError("boom"), 3]),
+        ):
+            resp = self._run(ingest_documents_controller([f1, f2]))
+
+        assert resp.results[0].status == "failed"
+        assert resp.results[0].error is not None
+        assert resp.results[1].status == "completed"
+        assert resp.results[1].chunk_count == 3
+
+    def test_invalid_extension_and_empty_file_reported(self):
+        store = MagicMock()
+        embedder = MagicMock()
+        f1 = _make_upload_file("image.png", b"\x89PNG", "image/png")
+        f2 = _make_upload_file("empty.txt", b"", "text/plain")
+
+        with patch(
+            "app.modules.documents.controller._resolve_store_and_embedder",
+            return_value=(store, embedder),
+        ):
+            resp = self._run(ingest_documents_controller([f1, f2]))
+
+        assert resp.results[0].status == "failed"
+        assert resp.results[0].doc_id is None
+        assert resp.results[1].status == "failed"
+        assert resp.results[1].doc_id is None
+
+    def test_all_files_closed_on_success_and_failure(self):
+        store = MagicMock()
+        embedder = MagicMock()
+        f1 = _make_upload_file("a.txt", b"alpha", "text/plain")
+        f2 = _make_upload_file("b.txt", b"beta", "text/plain")
+
+        with patch(
+            "app.modules.documents.controller._resolve_store_and_embedder",
+            return_value=(store, embedder),
+        ), patch(
+            "app.modules.documents.controller.ingest_document_from_text",
+            new=AsyncMock(side_effect=[RuntimeError("boom"), 1]),
+        ):
+            self._run(ingest_documents_controller([f1, f2]))
+
+        assert f1.close.await_count == 1
+        assert f2.close.await_count == 1
+
+    def test_single_file_mode_still_works(self):
+        store = MagicMock()
+        embedder = MagicMock()
+        file = _make_upload_file("notes.txt", b"hello notes content", "text/plain")
+
+        with patch(
+            "app.modules.documents.controller._resolve_store_and_embedder",
+            return_value=(store, embedder),
+        ), patch(
+            "app.modules.documents.controller.ingest_document_from_text",
+            new=AsyncMock(return_value=3),
+        ):
+            resp = self._run(ingest_document_controller(file))
+
+        assert is_valid_uuid(resp.doc_id)
+        assert resp.chunk_count == 3
+
+
+class TestIngestRouteValidation:
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    def test_neither_parameter(self):
+        from app.modules.documents.route import ingest_document_route
+
+        with pytest.raises(HTTPException) as exc_info:
+            self._run(ingest_document_route(file=None, files=None))
+        assert exc_info.value.status_code == 400
+
+    def test_both_parameters(self):
+        from app.modules.documents.route import ingest_document_route
+
+        f1 = _make_upload_file("a.txt", b"a", "text/plain")
+        f2 = _make_upload_file("b.txt", b"b", "text/plain")
+        with pytest.raises(HTTPException) as exc_info:
+            self._run(ingest_document_route(file=f1, files=[f2]))
+        assert exc_info.value.status_code == 400
+
+    def test_empty_files_list(self):
+        from app.modules.documents.route import ingest_document_route
+
+        with pytest.raises(HTTPException) as exc_info:
+            self._run(ingest_document_route(file=None, files=[]))
+        assert exc_info.value.status_code == 400
 
 
 def _make_upload_file(filename: str, content: bytes, content_type: str):
