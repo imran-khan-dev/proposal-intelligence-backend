@@ -1,7 +1,7 @@
 """Evidence retrieval service for requirement-level company knowledge lookup.
 
 For each extracted requirement, builds a focused retrieval query and searches
-the company knowledge base (workspace-scoped) for relevant evidence passages.
+the company knowledge base (scoped) for relevant evidence passages.
 """
 
 from __future__ import annotations
@@ -13,8 +13,7 @@ from typing import List, Optional
 
 from app.ai.embeddings import EmbeddingProvider
 from app.ai.embedding_factory import get_embedding_provider
-from app.core.workspace import resolve_workspace_id
-from app.rag.hybrid_retrieval import retrieve, retrieve
+from app.rag.hybrid_retrieval import retrieve
 from app.rag.store import SearchResult, VectorStore
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
@@ -56,11 +55,11 @@ class EvidencePassage:
     metadata: dict
 
 
-def _scoped_vector_store(workspace_id: uuid.UUID) -> VectorStore:
-    """Return a workspace-scoped vector store for the company knowledge base."""
+def _get_vector_store() -> VectorStore:
+    """Return a vector store for the company knowledge base."""
     store = get_vector_store()
     if isinstance(store, PostgreSQLVectorStore):
-        store = PostgreSQLVectorStore(workspace_id=workspace_id)
+        store = PostgreSQLVectorStore()
     return store
 
 
@@ -113,9 +112,8 @@ def _search_result_to_passage(
     )
 
 
-def retrieve_evidence_for_requirement(
+async def retrieve_evidence_for_requirement(
     requirement_text: str,
-    workspace_id: uuid.UUID,
     embedder: EmbeddingProvider,
     store: VectorStore,
     section_title: Optional[str] = None,
@@ -127,9 +125,8 @@ def retrieve_evidence_for_requirement(
 
     Args:
         requirement_text: The requirement text to find evidence for.
-        workspace_id: The workspace UUID (scopes the search).
         embedder: Embedding provider for query embedding.
-        store: Workspace-scoped vector store.
+        store: Vector store.
         section_title: Optional section title for context.
         section_path: Optional section path for context.
         category: Optional requirement category for context.
@@ -162,7 +159,7 @@ def retrieve_evidence_for_requirement(
         # Retrieve using the existing retrieval pipeline. The source-type
         # filter guarantees only company knowledge is searched, independent of
         # document ID naming, so RFP source passages can never be returned.
-        results = retrieve(
+        results = await retrieve(
             query=query,
             embedder=embedder,
             store=store,
@@ -177,9 +174,8 @@ def retrieve_evidence_for_requirement(
         ]
 
         logger.info(
-            "Retrieved %d evidence passages for requirement (workspace=%s)",
+            "Retrieved %d evidence passages for requirement",
             len(passages),
-            workspace_id,
         )
         return passages
 
@@ -192,7 +188,6 @@ def retrieve_evidence_for_requirement(
 
 async def retrieve_evidence_for_requirement_async(
     requirement_text: str,
-    workspace_id: uuid.UUID,
     embedder: Optional[EmbeddingProvider] = None,
     store: Optional[VectorStore] = None,
     section_title: Optional[str] = None,
@@ -207,7 +202,7 @@ async def retrieve_evidence_for_requirement_async(
     if embedder is None:
         embedder = get_embedding_provider()
     if store is None:
-        store = _scoped_vector_store(workspace_id)
+        store = _get_vector_store()
 
     if not requirement_text or not requirement_text.strip():
         logger.warning("Empty requirement text provided for retrieval")
@@ -243,9 +238,8 @@ async def retrieve_evidence_for_requirement_async(
         ]
 
         logger.info(
-            "Retrieved %d evidence passages for requirement (workspace=%s)",
+            "Retrieved %d evidence passages for requirement",
             len(passages),
-            workspace_id,
         )
         return passages
 

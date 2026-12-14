@@ -24,7 +24,10 @@ from app.models.drafting import (
 )
 from app.modules.drafting.generation import EvidenceCitation, RequirementDraft, UncertaintyLevel
 from app.modules.drafting.retrieval import EvidencePassage
-from app.modules.drafting.schema import DraftGenerationRunRecord
+from app.modules.drafting.schema import (
+    DraftGenerationRunRecord,
+    EvidenceRetrievalRunRecord,
+)
 from app.modules.drafting.service import DraftingResult
 from app.requirements.schema import RequirementRecord
 
@@ -37,7 +40,6 @@ class DraftingRepository(ABC):
     @abstractmethod
     async def create_evidence_run(
         self,
-        workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         query_text: str,
         evaluation_run_id: Optional[uuid.UUID] = None,
@@ -69,7 +71,7 @@ class DraftingRepository(ABC):
 
     @abstractmethod
     async def get_latest_evidence_run(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> Optional["EvidenceRetrievalRunRecord"]:
         """Get the latest evidence run for a requirement."""
         ...
@@ -86,7 +88,6 @@ class DraftingRepository(ABC):
     @abstractmethod
     async def create_draft_run(
         self,
-        workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         retrieval_run_id: Optional[uuid.UUID],
         evaluation_run_id: Optional[uuid.UUID] = None,
@@ -117,21 +118,21 @@ class DraftingRepository(ABC):
 
     @abstractmethod
     async def get_latest_draft_run(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> Optional["DraftGenerationRunRecord"]:
         """Get the latest draft run for a requirement."""
         ...
 
     @abstractmethod
     async def get_latest_completed_draft_run(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> Optional["DraftGenerationRunRecord"]:
         """Get the latest completed draft run for a requirement."""
         ...
 
     @abstractmethod
     async def list_draft_runs_for_requirement(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> List["DraftGenerationRunRecord"]:
         """List all draft runs for a requirement (for history)."""
         ...
@@ -139,7 +140,6 @@ class DraftingRepository(ABC):
     @abstractmethod
     async def update_edited_answer(
         self,
-        workspace_id: uuid.UUID,
         run_id: uuid.UUID,
         edited_answer: str,
     ) -> "DraftGenerationRunRecord":
@@ -154,23 +154,9 @@ from typing import List, Optional
 from datetime import datetime
 
 
-class EvidenceRetrievalRunRecord(BaseModel):
-    run_id: uuid.UUID
-    workspace_id: uuid.UUID
-    requirement_id: uuid.UUID
-    query_text: str
-    status: str
-    evidence_count: int
-    errors: List[str] = Field(default_factory=list)
-    created_at: datetime
-    updated_at: datetime
-    evaluation_run_id: Optional[uuid.UUID] = None
-
-
 class EvidenceRecordRecord(BaseModel):
     id: uuid.UUID
     run_id: uuid.UUID
-    workspace_id: uuid.UUID
     source_doc_id: str
     source_filename: Optional[str]
     chunk_id: Optional[str]
@@ -216,7 +202,6 @@ def _citations_with_verification(draft: RequirementDraft) -> List[dict]:
 def _evidence_run_to_record(run: EvidenceRetrievalRun) -> EvidenceRetrievalRunRecord:
     return EvidenceRetrievalRunRecord(
         run_id=run.id,
-        workspace_id=run.workspace_id,
         requirement_id=run.requirement_id,
         query_text=run.query_text,
         status=run.status,
@@ -232,7 +217,6 @@ def _evidence_to_record(ev: EvidenceRecord) -> EvidenceRecordRecord:
     return EvidenceRecordRecord(
         id=ev.id,
         run_id=ev.run_id,
-        workspace_id=ev.workspace_id,
         source_doc_id=ev.source_doc_id,
         source_filename=ev.source_filename,
         chunk_id=ev.chunk_id,
@@ -251,7 +235,6 @@ def _evidence_to_record(ev: EvidenceRecord) -> EvidenceRecordRecord:
 def _draft_run_to_record(run: DraftGenerationRun) -> DraftGenerationRunRecord:
     return DraftGenerationRunRecord(
         run_id=run.id,
-        workspace_id=run.workspace_id,
         requirement_id=run.requirement_id,
         retrieval_run_id=run.retrieval_run_id,
         draft_answer=run.draft_answer,
@@ -288,14 +271,12 @@ class PostgresDraftingRepository(DraftingRepository):
 
     async def create_evidence_run(
         self,
-        workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         query_text: str,
         evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> EvidenceRetrievalRunRecord:
         async with self._session_factory() as session:
             run = EvidenceRetrievalRun(
-                workspace_id=workspace_id,
                 requirement_id=requirement_id,
                 query_text=query_text,
                 status="running",
@@ -324,7 +305,6 @@ class PostgresDraftingRepository(DraftingRepository):
                     session.add(
                         EvidenceRecord(
                             run_id=run_id,
-                            workspace_id=run.workspace_id,
                             source_doc_id=passage.source_doc_id,
                             source_filename=passage.source_filename,
                             chunk_id=passage.chunk_id,
@@ -356,13 +336,12 @@ class PostgresDraftingRepository(DraftingRepository):
             return _evidence_run_to_record(run) if run else None
 
     async def get_latest_evidence_run(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> Optional[EvidenceRetrievalRunRecord]:
         async with self._session_factory() as session:
             stmt = (
                 select(EvidenceRetrievalRun)
                 .where(
-                    EvidenceRetrievalRun.workspace_id == workspace_id,
                     EvidenceRetrievalRun.requirement_id == requirement_id,
                 )
                 .order_by(EvidenceRetrievalRun.created_at.desc())
@@ -388,14 +367,12 @@ class PostgresDraftingRepository(DraftingRepository):
 
     async def create_draft_run(
         self,
-        workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         retrieval_run_id: Optional[uuid.UUID],
         evaluation_run_id: Optional[uuid.UUID] = None,
     ) -> DraftGenerationRunRecord:
         async with self._session_factory() as session:
             run = DraftGenerationRun(
-                workspace_id=workspace_id,
                 requirement_id=requirement_id,
                 retrieval_run_id=retrieval_run_id,
                 evaluation_run_id=evaluation_run_id,
@@ -458,13 +435,12 @@ class PostgresDraftingRepository(DraftingRepository):
             return _draft_run_to_record(run) if run else None
 
     async def get_latest_draft_run(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> Optional[DraftGenerationRunRecord]:
         async with self._session_factory() as session:
             stmt = (
                 select(DraftGenerationRun)
                 .where(
-                    DraftGenerationRun.workspace_id == workspace_id,
                     DraftGenerationRun.requirement_id == requirement_id,
                 )
                 .order_by(
@@ -478,13 +454,12 @@ class PostgresDraftingRepository(DraftingRepository):
             return _draft_run_to_record(run) if run else None
 
     async def get_latest_completed_draft_run(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> Optional[DraftGenerationRunRecord]:
         async with self._session_factory() as session:
             stmt = (
                 select(DraftGenerationRun)
                 .where(
-                    DraftGenerationRun.workspace_id == workspace_id,
                     DraftGenerationRun.requirement_id == requirement_id,
                     DraftGenerationRun.status == "completed",
                 )
@@ -499,13 +474,12 @@ class PostgresDraftingRepository(DraftingRepository):
             return _draft_run_to_record(run) if run else None
 
     async def list_draft_runs_for_requirement(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> List[DraftGenerationRunRecord]:
         async with self._session_factory() as session:
             stmt = (
                 select(DraftGenerationRun)
                 .where(
-                    DraftGenerationRun.workspace_id == workspace_id,
                     DraftGenerationRun.requirement_id == requirement_id,
                 )
                 .order_by(DraftGenerationRun.created_at.desc())
@@ -515,7 +489,6 @@ class PostgresDraftingRepository(DraftingRepository):
 
     async def update_edited_answer(
         self,
-        workspace_id: uuid.UUID,
         run_id: uuid.UUID,
         edited_answer: str,
     ) -> DraftGenerationRunRecord:
@@ -523,8 +496,6 @@ class PostgresDraftingRepository(DraftingRepository):
             run = await session.get(DraftGenerationRun, run_id)
             if run is None:
                 raise ValueError(f"Draft run {run_id} not found")
-            if run.workspace_id != workspace_id:
-                raise ValueError(f"Draft run {run_id} does not belong to workspace {workspace_id}")
             run.edited_answer = edited_answer
             run.updated_at = datetime.now(timezone.utc)
             await session.commit()
@@ -546,7 +517,6 @@ class InMemoryDraftingRepository(DraftingRepository):
 
     async def create_evidence_run(
         self,
-        workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         query_text: str,
         evaluation_run_id: Optional[uuid.UUID] = None,
@@ -554,7 +524,6 @@ class InMemoryDraftingRepository(DraftingRepository):
         run_id = uuid.uuid4()
         record = EvidenceRetrievalRunRecord(
             run_id=run_id,
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             query_text=query_text,
             status="running",
@@ -583,7 +552,6 @@ class InMemoryDraftingRepository(DraftingRepository):
                 EvidenceRecordRecord(
                     id=uuid.uuid4(),
                     run_id=run_id,
-                    workspace_id=record.workspace_id,
                     source_doc_id=p.source_doc_id,
                     source_filename=p.source_filename,
                     chunk_id=p.chunk_id,
@@ -613,10 +581,10 @@ class InMemoryDraftingRepository(DraftingRepository):
         return self._evidence_runs.get(run_id)
 
     async def get_latest_evidence_run(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> Optional[EvidenceRetrievalRunRecord]:
         for run in reversed(list(self._evidence_runs.values())):
-            if run.workspace_id == workspace_id and run.requirement_id == requirement_id:
+            if run.requirement_id == requirement_id:
                 return run
         return None
 
@@ -629,7 +597,6 @@ class InMemoryDraftingRepository(DraftingRepository):
 
     async def create_draft_run(
         self,
-        workspace_id: uuid.UUID,
         requirement_id: uuid.UUID,
         retrieval_run_id: Optional[uuid.UUID],
         evaluation_run_id: Optional[uuid.UUID] = None,
@@ -637,7 +604,6 @@ class InMemoryDraftingRepository(DraftingRepository):
         run_id = uuid.uuid4()
         record = DraftGenerationRunRecord(
             run_id=run_id,
-            workspace_id=workspace_id,
             requirement_id=requirement_id,
             retrieval_run_id=retrieval_run_id,
             evaluation_run_id=evaluation_run_id,
@@ -698,7 +664,7 @@ class InMemoryDraftingRepository(DraftingRepository):
         return self._draft_runs.get(run_id)
 
     async def get_latest_draft_run(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> Optional[DraftGenerationRunRecord]:
         # Filter and sort by created_at DESC, then run_id DESC (tie-breaker)
         # This matches PostgreSQL ordering contract.
@@ -706,8 +672,7 @@ class InMemoryDraftingRepository(DraftingRepository):
             run
             for run in self._draft_runs.values()
             if (
-                run.workspace_id == workspace_id
-                and run.requirement_id == requirement_id
+                run.requirement_id == requirement_id
             )
         ]
         if not matching:
@@ -730,7 +695,7 @@ class InMemoryDraftingRepository(DraftingRepository):
         return matching[0]
 
     async def get_latest_completed_draft_run(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> Optional[DraftGenerationRunRecord]:
         # Filter and sort by created_at DESC, then run_id DESC (tie-breaker)
         # This matches PostgreSQL ordering contract.
@@ -738,8 +703,7 @@ class InMemoryDraftingRepository(DraftingRepository):
             run
             for run in self._draft_runs.values()
             if (
-                run.workspace_id == workspace_id
-                and run.requirement_id == requirement_id
+                run.requirement_id == requirement_id
                 and run.status == "completed"
             )
         ]
@@ -763,24 +727,21 @@ class InMemoryDraftingRepository(DraftingRepository):
         return matching[0]
 
     async def list_draft_runs_for_requirement(
-        self, workspace_id: uuid.UUID, requirement_id: uuid.UUID
+        self, requirement_id: uuid.UUID
     ) -> List[DraftGenerationRunRecord]:
         return [
             r for r in self._draft_runs.values()
-            if r.workspace_id == workspace_id and r.requirement_id == requirement_id
+            if r.requirement_id == requirement_id
         ]
 
     async def update_edited_answer(
         self,
-        workspace_id: uuid.UUID,
         run_id: uuid.UUID,
         edited_answer: str,
     ) -> DraftGenerationRunRecord:
         record = self._draft_runs.get(run_id)
         if record is None:
             raise ValueError(f"Draft run {run_id} not found")
-        if record.workspace_id != workspace_id:
-            raise ValueError(f"Draft run {run_id} does not belong to workspace {workspace_id}")
         record.edited_answer = edited_answer
         record.updated_at = datetime.now(timezone.utc)
         return record

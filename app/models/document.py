@@ -27,11 +27,6 @@ class Document(Base):
         primary_key=True,
         default=uuid.uuid4,
     )
-    workspace_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        nullable=False,
-        index=True,
-    )
     doc_id: Mapped[str] = mapped_column(
         String(255),
         nullable=False,
@@ -40,7 +35,7 @@ class Document(Base):
         String(500),
         nullable=True,
     )
-    # Distinguishes document categories sharing the same workspace-scoped
+    # Distinguishes document categories sharing the same
     # vector store (e.g. ``"rfp"`` vs ``"company_knowledge"``).  Requirement
     # drafting only retrieves ``company_knowledge`` documents.
     source_type: Mapped[str] = mapped_column(
@@ -94,8 +89,8 @@ class Document(Base):
 
     # Constraints
     __table_args__ = (
-        UniqueConstraint("workspace_id", "doc_id", name="uq_documents_workspace_doc_id"),
+        UniqueConstraint("doc_id", name="uq_documents_doc_id"),
     )
 
     def __repr__(self) -> str:
-        return f"<Document(id={self.id}, workspace_id={self.workspace_id}, doc_id={self.doc_id})>"
+        return f"<Document(id={self.id}, doc_id={self.doc_id})>"

@@ -13,7 +13,6 @@ from typing import List, Optional
 
 from app.ai.embeddings import EmbeddingProvider
 from app.ai.embedding_factory import get_embedding_provider
-from app.core.workspace import resolve_workspace_id
 from app.modules.drafting.generation import (
     RequirementDraft,
     UncertaintyLevel,
@@ -48,17 +47,16 @@ class DraftingResult:
     evidence_count: int
 
 
-def _scoped_vector_store(workspace_id: uuid.UUID) -> VectorStore:
-    """Return a workspace-scoped vector store for the company knowledge base."""
+def _get_vector_store() -> VectorStore:
+    """Return a vector store for the company knowledge base."""
     store = get_vector_store()
     if isinstance(store, PostgreSQLVectorStore):
-        store = PostgreSQLVectorStore(workspace_id=workspace_id)
+        store = PostgreSQLVectorStore()
     return store
 
 
 async def draft_for_requirement(
     requirement: RequirementRecord,
-    workspace_id: uuid.UUID,
     embedder: Optional[EmbeddingProvider] = None,
     store: Optional[VectorStore] = None,
     provider=None,
@@ -71,19 +69,18 @@ async def draft_for_requirement(
 
     Args:
         requirement: The extracted requirement (from M2).
-        workspace_id: Workspace UUID for scoping.
         embedder: Embedding provider (optional, uses singleton if None).
-        store: Vector store (optional, creates workspace-scoped if None).
+        store: Vector store (optional, creates store if None).
         provider: AI provider for draft generation (optional, uses RFP provider if None).
         top_k: Maximum evidence passages to retrieve.
-        rfp_document_ids: Set of document UUIDs associated with RFP records in
-            the workspace. Citation verification will reject citations to these
+        rfp_document_ids: Set of document UUIDs associated with RFP records.
+            Citation verification will reject citations to these
             documents even if their source_type is "company_knowledge"
             (defense-in-depth against inconsistent records). This parameter is
             required. Callers with database access MUST query Rfp.document_id
             and pass the set. Callers without database access MUST pass an
-            empty set if they know no RFP-associated documents exist in the
-            workspace. Passing None is not allowed.
+            empty set if they know no RFP-associated documents exist.
+            Passing None is not allowed.
 
     Returns:
         DraftingResult with the draft, evidence, and metadata.
@@ -92,7 +89,7 @@ async def draft_for_requirement(
     if embedder is None:
         embedder = get_embedding_provider()
     if store is None:
-        store = _scoped_vector_store(workspace_id)
+        store = _get_vector_store()
 
     if rfp_document_ids is None:
         raise ValueError(
@@ -112,9 +109,8 @@ async def draft_for_requirement(
     )
 
     # Retrieve evidence
-    passages = retrieve_evidence_for_requirement(
+    passages = await retrieve_evidence_for_requirement(
         requirement_text=requirement.text,
-        workspace_id=workspace_id,
         embedder=embedder,
         store=store,
         section_title=requirement.section_title,
@@ -137,7 +133,7 @@ async def draft_for_requirement(
     # Independently verify each citation against the retrieved evidence
     # (M3.3). This runs after generation and never alters the draft answer.
     draft.citation_verifications = verify_citations(
-        draft.citations, passages, workspace_id, rfp_document_ids
+        draft.citations, passages, rfp_document_ids
     )
 
     # Semantic verification of claims against their grounded evidence
@@ -211,7 +207,6 @@ async def draft_for_requirement(
 
 async def draft_for_all_requirements(
     requirements: List[RequirementRecord],
-    workspace_id: uuid.UUID,
     embedder: Optional[EmbeddingProvider] = None,
     store: Optional[VectorStore] = None,
     provider=None,
@@ -225,13 +220,12 @@ async def draft_for_all_requirements(
 
     Args:
         requirements: List of extracted requirements from M2.
-        workspace_id: Workspace UUID for scoping.
         embedder: Embedding provider (optional).
         store: Vector store (optional).
         provider: AI provider for draft generation (optional).
         top_k: Maximum evidence passages per requirement.
-        rfp_document_ids: Set of document UUIDs associated with RFP records in
-            the workspace. Passed to draft_for_requirement for defense-in-depth
+        rfp_document_ids: Set of document UUIDs associated with RFP records.
+            Passed to draft_for_requirement for defense-in-depth
             citation verification. This parameter is required. Callers with
             database access MUST query Rfp.document_id and pass the set.
             Callers without database access MUST pass an empty set if they
@@ -253,7 +247,6 @@ async def draft_for_all_requirements(
         try:
             result = await draft_for_requirement(
                 requirement=req,
-                workspace_id=workspace_id,
                 embedder=embedder,
                 store=store,
                 provider=provider,

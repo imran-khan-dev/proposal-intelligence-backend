@@ -282,7 +282,6 @@ def _build_record_metadata(
     character_end: int,
     source_filename: Optional[str],
     section_path: Optional[str],
-    workspace_id: Optional[str],
     source_type: str = "rfp",
     extra: Optional[dict] = None,
 ) -> dict:
@@ -298,8 +297,6 @@ def _build_record_metadata(
         metadata["source_filename"] = source_filename
     if section_path is not None:
         metadata["section_path"] = section_path
-    if workspace_id is not None:
-        metadata["workspace_id"] = str(workspace_id)
     if extra:
         metadata.update(extra)
     return metadata
@@ -315,7 +312,6 @@ def ingest_document(
     metadata: Optional[dict] = None,
     pages: Optional[List[dict]] = None,
     source_filename: Optional[str] = None,
-    workspace_id: Optional[str] = None,
     source_type: str = "rfp",
 ) -> int:
     """Ingest a document into the vector store (synchronous version).
@@ -339,8 +335,6 @@ def ingest_document(
             When provided, chunks are produced per-page with absolute
             character offsets and page numbers.
         source_filename: Original filename of the source document.
-        workspace_id: Workspace identifier for isolation, stored in chunk
-            metadata.
         source_type: Document category stored in chunk metadata and used to
             scope retrieval (e.g. ``"rfp"`` or ``"company_knowledge"``).
             Defaults to ``"rfp"`` so RFP ingestion is never accidentally
@@ -366,7 +360,6 @@ def ingest_document(
             metadata=metadata,
             pages=pages,
             source_filename=source_filename,
-            workspace_id=workspace_id,
             source_type=source_type,
         )
 
@@ -397,7 +390,6 @@ async def _ingest_document_async(
     metadata: Optional[dict] = None,
     pages: Optional[List[dict]] = None,
     source_filename: Optional[str] = None,
-    workspace_id: Optional[str] = None,
     source_type: str = "rfp",
 ) -> int:
     """Internal async implementation of document ingestion.
@@ -407,12 +399,10 @@ async def _ingest_document_async(
     # Handle empty/whitespace text - remove existing chunks and return 0
     if not text or not text.strip():
         delete_filter = {"doc_id": doc_id}
-        if workspace_id is not None:
-            delete_filter["workspace_id"] = workspace_id
         if await store.count() > 0:
             await store.delete_by_metadata(delete_filter)
-            # Invalidate hybrid retrieval cache for this workspace/source_type
-            invalidate_hybrid_cache(workspace_id=workspace_id, source_type=source_type)
+            # Invalidate hybrid retrieval cache for this source_type
+            invalidate_hybrid_cache(source_type=source_type)
         return 0
 
     # Build page-aware chunks with absolute offsets when pages are provided.
@@ -437,12 +427,10 @@ async def _ingest_document_async(
 
     if not text_chunks:
         delete_filter = {"doc_id": doc_id}
-        if workspace_id is not None:
-            delete_filter["workspace_id"] = workspace_id
         if await store.count() > 0:
             await store.delete_by_metadata(delete_filter)
-            # Invalidate hybrid retrieval cache for this workspace/source_type
-            invalidate_hybrid_cache(workspace_id=workspace_id, source_type=source_type)
+            # Invalidate hybrid retrieval cache for this source_type
+            invalidate_hybrid_cache(source_type=source_type)
         return 0
 
     chunk_texts = [chunk.text for chunk in text_chunks]
@@ -487,7 +475,6 @@ async def _ingest_document_async(
             character_end=chunk.character_end,
             source_filename=source_filename,
             section_path=chunk.section_path,
-            workspace_id=workspace_id,
             source_type=source_type,
             extra=chunk.metadata,
         )
@@ -501,19 +488,15 @@ async def _ingest_document_async(
         )
 
     # Step 5: Delete old chunks for this doc_id (only after successful embedding).
-    # Scope by workspace_id so re-ingesting the same doc_id in another workspace
-    # cannot delete that workspace's chunks.
     delete_filter = {"doc_id": doc_id}
-    if workspace_id is not None:
-        delete_filter["workspace_id"] = workspace_id
     await store.delete_by_metadata(delete_filter)
 
     # Step 6: Add new chunks
     await store.add(records)
 
-    # Invalidate hybrid retrieval cache for this workspace/source_type
+    # Invalidate hybrid retrieval cache for this source_type
     # so subsequent searches rebuild the BM25 index with fresh data.
-    invalidate_hybrid_cache(workspace_id=workspace_id, source_type=source_type)
+    invalidate_hybrid_cache(source_type=source_type)
     return len(records)
 
 
@@ -527,7 +510,6 @@ async def ingest_document(
     metadata: Optional[dict] = None,
     pages: Optional[List[dict]] = None,
     source_filename: Optional[str] = None,
-    workspace_id: Optional[str] = None,
     source_type: str = "rfp",
 ) -> int:
     """Ingest a document into the vector store (async version for FastAPI).
@@ -544,52 +526,5 @@ async def ingest_document(
         metadata=metadata,
         pages=pages,
         source_filename=source_filename,
-        workspace_id=workspace_id,
         source_type=source_type,
     )
-    if store.dimension is not None and new_dim != store.dimension:
-        raise ValueError(
-            f"Embedding dimension mismatch: store has {store.dimension}, "
-            f"new embeddings have {new_dim}"
-        )
-
-    # Step 4: Build VectorRecord objects with source-reference metadata
-    records: List[VectorRecord] = []
-    for i, (chunk, embedding) in enumerate(zip(text_chunks, embeddings)):
-        record_metadata = _build_record_metadata(
-            doc_id=doc_id,
-            chunk_index=i,
-            page_number=chunk.page_number,
-            character_start=chunk.character_start,
-            character_end=chunk.character_end,
-            source_filename=source_filename,
-            section_path=chunk.section_path,
-            workspace_id=workspace_id,
-            source_type=source_type,
-            extra=chunk.metadata,
-        )
-        records.append(
-            VectorRecord(
-                id=f"{doc_id}_chunk_{i}",
-                text=chunk.text,
-                embedding=embedding,
-                metadata=record_metadata,
-            )
-        )
-
-    # Step 5: Delete old chunks for this doc_id (only after successful embedding).
-    # Scope by workspace_id so re-ingesting the same doc_id in another workspace
-    # cannot delete that workspace's chunks.
-    delete_filter = {"doc_id": doc_id}
-    if workspace_id is not None:
-        delete_filter["workspace_id"] = workspace_id
-    await store.delete_by_metadata(delete_filter)
-
-    # Step 6: Add new chunks
-    await store.add(records)
-
-    # Invalidate hybrid retrieval cache for this workspace/source_type
-    # so subsequent searches rebuild the BM25 index with fresh data.
-    invalidate_hybrid_cache(workspace_id=workspace_id, source_type=source_type)
-
-    return len(records)

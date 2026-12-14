@@ -44,7 +44,6 @@ async def extract_from_pages(
     doc_id: str,
     filename: str,
     pages: List[dict],
-    workspace_id: uuid.UUID,
     repo: RequirementRepository,
     provider=None,
     document_id: Optional[uuid.UUID] = None,
@@ -70,13 +69,12 @@ async def extract_from_pages(
             errors=[],
         )
     else:
-        run = await repo.create_run(workspace_id, doc_id, rfp_id=rfp_id)
+        run = await repo.create_run(doc_id, rfp_id=rfp_id)
     try:
         doc = _parser.parse(doc_id, filename, pages)
         requirements = extract_requirements(doc, provider=provider)
         await repo.save_requirements(
             run.run_id,
-            workspace_id,
             doc_id,
             requirements,
             document_id=document_id,
@@ -98,7 +96,6 @@ async def extract_from_pages(
 async def extract_from_chunks(
     doc_id: str,
     chunks: List[dict],
-    workspace_id: uuid.UUID,
     repo: RequirementRepository,
     provider=None,
     filename: Optional[str] = None,
@@ -126,7 +123,6 @@ async def extract_from_chunks(
         doc_id=doc_id,
         filename=filename,
         pages=pages,
-        workspace_id=workspace_id,
         repo=repo,
         provider=provider,
         document_id=document_id,
@@ -145,36 +141,32 @@ def _first_source_filename(chunks: List[dict]) -> Optional[str]:
 
 async def list_requirements(
     doc_id: str,
-    workspace_id: uuid.UUID,
     repo: RequirementRepository,
 ) -> List[RequirementRecord]:
     """Return the requirements for a document's latest run."""
-    return await repo.list_requirements(workspace_id, doc_id)
+    return await repo.list_requirements(doc_id)
 
 
 async def get_status(
     doc_id: str,
-    workspace_id: uuid.UUID,
     repo: RequirementRepository,
 ) -> Optional[ExtractionRunRecord]:
     """Return the latest extraction run status for a document, or ``None``."""
-    return await repo.get_latest_run(workspace_id, doc_id)
+    return await repo.get_latest_run(doc_id)
 
 
 async def list_requirements_for_rfp(
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
     repo: RequirementRepository,
 ) -> List[RequirementRecord]:
-    """Return requirements associated with an RFP in a workspace."""
-    return await repo.list_requirements_for_rfp(workspace_id, rfp_id)
+    """Return requirements associated with an RFP."""
+    return await repo.list_requirements_for_rfp(rfp_id)
 
 
 async def get_requirement_for_rfp(
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
     requirement_key: str,
     repo: RequirementRepository,
 ) -> Optional[RequirementRecord]:
     """Return a single requirement for an RFP, or ``None``."""
-    return await repo.get_requirement_for_rfp(workspace_id, rfp_id, requirement_key)
+    return await repo.get_requirement_for_rfp(rfp_id, requirement_key)

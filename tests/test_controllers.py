@@ -23,9 +23,9 @@ async def test_rfp_controller_rate_limit_error():
     mock_response = create_mock_response(429)
     exc = openai.RateLimitError("Rate limit exceeded", response=mock_response, body=None)
     
-    with patch('app.modules.rfp_analyze.service.extract_pdf_text', return_value="dummy text"), \
-         patch('app.modules.rfp_analyze.service.analyze_text', side_effect=exc):
+    with patch('app.modules.rfp.controller.analyze_rfp_async', new=AsyncMock(side_effect=exc)):
         file = MagicMock(spec=UploadFile)
+        file.filename = "test_rfp.pdf"
         file.content_type = "application/pdf"
         file.read = AsyncMock(side_effect=[b"dummy pdf content", b""])
         file.close = AsyncMock()
@@ -46,9 +46,9 @@ async def test_rfp_controller_authentication_error():
     mock_request = create_mock_request()
     exc.request = mock_request  # Set request attribute manually because constructor doesn't take it
     
-    with patch('app.modules.rfp_analyze.service.extract_pdf_text', return_value="dummy text"), \
-         patch('app.modules.rfp_analyze.service.analyze_text', side_effect=exc):
+    with patch('app.modules.rfp.controller.analyze_rfp_async', new=AsyncMock(side_effect=exc)):
         file = MagicMock(spec=UploadFile)
+        file.filename = "test_rfp.pdf"
         file.content_type = "application/pdf"
         file.read = AsyncMock(side_effect=[b"dummy pdf content", b""])
         file.close = AsyncMock()
@@ -66,9 +66,9 @@ async def test_rfp_controller_authentication_error():
 async def test_rfp_controller_timeout_error():
     exc = RuntimeError("Timeout occurred")
     
-    with patch('app.modules.rfp_analyze.service.extract_pdf_text', return_value="dummy text"), \
-         patch('app.modules.rfp_analyze.service.analyze_text', side_effect=exc):
+    with patch('app.modules.rfp.controller.analyze_rfp_async', new=AsyncMock(side_effect=exc)):
         file = MagicMock(spec=UploadFile)
+        file.filename = "test_rfp.pdf"
         file.content_type = "application/pdf"
         file.read = AsyncMock(side_effect=[b"dummy pdf content", b""])
         file.close = AsyncMock()
@@ -86,9 +86,9 @@ async def test_rfp_controller_timeout_error():
 async def test_rfp_controller_service_unavailable():
     exc = RuntimeError("Service unavailable")
     
-    with patch('app.modules.rfp_analyze.service.extract_pdf_text', return_value="dummy text"), \
-         patch('app.modules.rfp_analyze.service.analyze_text', side_effect=exc):
+    with patch('app.modules.rfp.controller.analyze_rfp_async', new=AsyncMock(side_effect=exc)):
         file = MagicMock(spec=UploadFile)
+        file.filename = "test_rfp.pdf"
         file.content_type = "application/pdf"
         file.read = AsyncMock(side_effect=[b"dummy pdf content", b""])
         file.close = AsyncMock()
@@ -106,9 +106,9 @@ async def test_rfp_controller_service_unavailable():
 async def test_rfp_controller_internal_error():
     exc = RuntimeError("Internal error")
     
-    with patch('app.modules.rfp_analyze.service.extract_pdf_text', return_value="dummy text"), \
-         patch('app.modules.rfp_analyze.service.analyze_text', side_effect=exc):
+    with patch('app.modules.rfp.controller.analyze_rfp_async', new=AsyncMock(side_effect=exc)):
         file = MagicMock(spec=UploadFile)
+        file.filename = "test_rfp.pdf"
         file.content_type = "application/pdf"
         file.read = AsyncMock(side_effect=[b"dummy pdf content", b""])
         file.close = AsyncMock()

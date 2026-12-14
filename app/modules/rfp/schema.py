@@ -15,6 +15,16 @@ class RFPAnalysis(BaseModel):
     submission_requirements: list[str] = []
 
 
+class RfpAnalyzeResponse(BaseModel):
+    """Response body for POST /api/rfp/analyze."""
+
+    rfp_id: str = Field(..., description="RFP identifier")
+    doc_id: str = Field(..., description="Backing document ID")
+    analysis: RFPAnalysis = Field(..., description="Structured RFP analysis")
+    status: str = Field(..., description="RFP lifecycle status")
+    processing_status: str = Field(..., description="Analysis pipeline status")
+
+
 class RfpResponse(BaseModel):
     """Response body for RFP detail retrieval."""
 
@@ -37,16 +47,13 @@ class RfpResponse(BaseModel):
     permanently_deleted_at: Optional[datetime] = Field(
         None, description="UTC timestamp when the RFP was permanently deleted"
     )
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the RFP belongs to"
-    )
 
 
 class RfpListResponse(BaseModel):
     """Response body for GET /api/rfp."""
 
     rfps: List[RfpResponse] = Field(
-        default_factory=list, description="RFPs in the requested workspace"
+        default_factory=list, description="RFPs"
     )
 
 
@@ -61,9 +68,6 @@ class RfpUploadResponse(BaseModel):
     )
     chunk_count: int = Field(
         ..., description="Number of chunks ingested into the vector store"
-    )
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the RFP belongs to"
     )
 
 
@@ -84,9 +88,6 @@ class RfpTrashResponse(BaseModel):
     )
     retention_expires_at: Optional[datetime] = Field(
         None, description="UTC timestamp when trash retention expires"
-    )
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the RFP belongs to"
     )
 
 
@@ -111,9 +112,6 @@ class RfpRestoreResponse(BaseModel):
     permanently_deleted_at: Optional[datetime] = Field(
         None, description="UTC timestamp when the RFP was permanently deleted"
     )
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the RFP belongs to"
-    )
 
 
 class RfpPermanentDeleteResponse(BaseModel):
@@ -123,7 +121,4 @@ class RfpPermanentDeleteResponse(BaseModel):
     doc_id: str = Field(..., description="Backing document ID")
     deleted: bool = Field(
         ..., description="True when the RFP was permanently deleted"
-    )
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the RFP belonged to"
     )

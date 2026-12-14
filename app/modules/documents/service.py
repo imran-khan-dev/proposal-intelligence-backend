@@ -66,7 +66,6 @@ async def ingest_document_from_text(
     metadata: Optional[dict] = None,
     pages: Optional[List[dict]] = None,
     source_filename: Optional[str] = None,
-    workspace_id: Optional[str] = None,
     source_type: str = "rfp",
 ) -> int:
     """Validate and ingest document text into a vector store (async version).
@@ -85,7 +84,6 @@ async def ingest_document_from_text(
         pages: Optional list of page segment dicts (see
             :func:`app.rag.ingest.chunk_pages`).
         source_filename: Original filename of the source document.
-        workspace_id: Workspace identifier for isolation, stored in chunk
             metadata.
         source_type: Document category (e.g. ``"rfp"`` or
             ``"company_knowledge"``). Defaults to ``"rfp"``.
@@ -107,7 +105,6 @@ async def ingest_document_from_text(
         metadata=metadata,
         pages=pages,
         source_filename=source_filename,
-        workspace_id=workspace_id,
         source_type=source_type,
     )
 
@@ -116,22 +113,19 @@ async def ingest_document_from_text(
 # ---------------------------------------------------------------------------
 
 async def list_documents(
-    store: VectorStore, workspace_id: Optional[str] = None
-) -> List[dict]:
-    """List ingested documents, optionally scoped to a workspace."""
-    return await store.list_documents(workspace_id=workspace_id)
+    store: VectorStore) -> List[dict]:
+    """List ingested documents, ."""
+    return await store.list_documents()
 
 async def get_document(
-    store: VectorStore, doc_id: str, workspace_id: Optional[str] = None
-) -> Optional[dict]:
-    """Get metadata for a single document, optionally scoped to a workspace."""
-    return await store.get_document(doc_id, workspace_id=workspace_id)
+    store: VectorStore, doc_id: str) -> Optional[dict]:
+    """Get metadata for a single document, ."""
+    return await store.get_document(doc_id)
 
 async def get_document_chunks(
-    store: VectorStore, doc_id: str, workspace_id: Optional[str] = None
-) -> List[dict]:
+    store: VectorStore, doc_id: str) -> List[dict]:
     """Get all chunks for a document with their source references."""
-    return await store.get_document_chunks(doc_id, workspace_id=workspace_id)
+    return await store.get_document_chunks(doc_id)
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +135,6 @@ async def get_document_chunks(
 
 async def trash_document(
     doc_id: str,
-    workspace_id: uuid.UUID,
 ) -> Optional[dict]:
     """Trash an active company document.
 
@@ -150,16 +143,15 @@ async def trash_document(
     ``trashed_at``.  The document record and its chunks are preserved.
 
     Only active ``company_knowledge`` documents can be trashed through this
-    operation.  RFP-backed documents, documents belonging to another
-    workspace, and already-trashed documents are not modified.
+    operation.  RFP-backed documents and already-trashed documents
+    are not modified.
 
     Args:
         doc_id: Document ID to trash.
-        workspace_id: Workspace UUID the document belongs to.
 
     Returns:
         A dict with document lifecycle info when the document exists, or
-        ``None`` when no document matches ``doc_id`` in ``workspace_id``.
+        ``None`` when no document matches ``doc_id``.
         The dict includes a ``trashed`` key: ``True`` when the document was
         newly trashed, ``False`` when it was already trashed (retention
         period is not reset).
@@ -168,7 +160,6 @@ async def trash_document(
    
     async with factory() as session:
         stmt = select(Document).where(
-            Document.workspace_id == workspace_id,
             Document.doc_id == doc_id,
         )
         result = await session.execute(stmt)
@@ -202,7 +193,6 @@ async def trash_document(
                 "lifecycle_status": document.lifecycle_status,
                 "trashed_at": document.trashed_at,
                 "retention_expires_at": document.retention_expires_at,
-                "workspace_id": str(document.workspace_id),
             }
 
         document.lifecycle_status = "trashed"
@@ -212,8 +202,8 @@ async def trash_document(
         await session.commit()
         await session.refresh(document)
 
-        # Invalidate BM25 cache for this workspace/source_type
-        invalidate_hybrid_cache(workspace_id=str(workspace_id), source_type="company_knowledge")
+        # Invalidate BM25 cache for this source_type
+        invalidate_hybrid_cache(source_type="company_knowledge")
 
         return {
             "doc_id": document.doc_id,
@@ -221,13 +211,11 @@ async def trash_document(
             "lifecycle_status": document.lifecycle_status,
             "trashed_at": document.trashed_at,
             "retention_expires_at": document.retention_expires_at,
-            "workspace_id": str(document.workspace_id),
         }
 
 
 async def restore_document(
     doc_id: str,
-    workspace_id: uuid.UUID,
 ) -> Optional[dict]:
     """Restore a trashed company document to active.
 
@@ -237,15 +225,14 @@ async def restore_document(
     its chunks, and its stored file are preserved.
 
     Only trashed ``company_knowledge`` documents that are not associated with
-    an ``Rfp`` and belong to the requested workspace can be restored.
+    an ``Rfp`` can be restored.
 
     Args:
         doc_id: Document ID to restore.
-        workspace_id: Workspace UUID the document belongs to.
 
     Returns:
         A dict with document lifecycle info when the document exists, or
-        ``None`` when no document matches ``doc_id`` in ``workspace_id``.
+        ``None`` when no document matches ``doc_id``.
         The dict includes a ``restored`` key: ``True`` when the document was
         newly restored, ``False`` when it was already active (no unrelated
         fields changed).
@@ -253,7 +240,6 @@ async def restore_document(
     factory = get_async_session_factory()
     async with factory() as session:
         stmt = select(Document).where(
-            Document.workspace_id == workspace_id,
             Document.doc_id == doc_id,
         )
         result = await session.execute(stmt)
@@ -289,7 +275,6 @@ async def restore_document(
                 "trashed_at": document.trashed_at,
                 "retention_expires_at": document.retention_expires_at,
                 "permanently_deleted_at": document.permanently_deleted_at,
-                "workspace_id": str(document.workspace_id),
             }
 
         document.lifecycle_status = "active"
@@ -299,8 +284,8 @@ async def restore_document(
         await session.commit()
         await session.refresh(document)
 
-        # Invalidate BM25 cache for this workspace/source_type
-        invalidate_hybrid_cache(workspace_id=str(workspace_id), source_type="company_knowledge")
+        # Invalidate BM25 cache for this source_type
+        invalidate_hybrid_cache(source_type="company_knowledge")
 
         return {
             "doc_id": document.doc_id,
@@ -309,19 +294,17 @@ async def restore_document(
             "trashed_at": document.trashed_at,
             "retention_expires_at": document.retention_expires_at,
             "permanently_deleted_at": document.permanently_deleted_at,
-            "workspace_id": str(document.workspace_id),
         }
 
 
 async def permanently_delete_document(
     doc_id: str,
-    workspace_id: uuid.UUID,
 ) -> Optional[dict]:
     """Permanently delete a trashed company document.
 
     Removes the document record and its associated chunks.  The document must
     be in ``trashed`` lifecycle status and must not be associated with an
-    ``Rfp``.  The document's workspace must match ``workspace_id``.
+    ``Rfp``.
 
     There is no persistent file-storage abstraction in this codebase: uploaded
     files are read into memory, processed into chunks and embeddings, and
@@ -343,18 +326,16 @@ async def permanently_delete_document(
 
     Args:
         doc_id: Document ID to permanently delete.
-        workspace_id: Workspace UUID the document belongs to.
 
     Returns:
         A dict with ``doc_id`` and ``deleted=True`` when the document was
         successfully deleted, or ``None`` when the document is missing or
-        ineligible (wrong workspace, not trashed, not company_knowledge, or
+        ineligible (not trashed, not company_knowledge, or
         RFP-backed).
     """
     factory = get_async_session_factory()
     async with factory() as session:
         stmt = select(Document).where(
-            Document.workspace_id == workspace_id,
             Document.doc_id == doc_id,
         )
         result = await session.execute(stmt)
@@ -414,11 +395,10 @@ async def permanently_delete_document(
 
         await session.commit()
 
-        # Invalidate BM25 cache for this workspace/source_type
-        invalidate_hybrid_cache(workspace_id=str(workspace_id), source_type="company_knowledge")
+        # Invalidate BM25 cache for this source_type
+        invalidate_hybrid_cache(source_type="company_knowledge")
 
         return {
             "doc_id": doc_id,
             "deleted": True,
-            "workspace_id": str(workspace_id),
         }

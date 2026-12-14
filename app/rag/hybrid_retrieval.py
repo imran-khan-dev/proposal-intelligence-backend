@@ -1,8 +1,8 @@
 """Hybrid retrieval service using Retrieval Stack components with PostgreSQL backend.
 
 This module adapts the Retrieval Stack's BM25, Hybrid Search (RRF), and Reranking
-components to work with the PostgreSQL vector store, preserving workspace isolation
-and source-type filtering at the database level.
+components to work with the PostgreSQL vector store, preserving
+source-type filtering at the database level.
 """
  
 from __future__ import annotations
@@ -44,7 +44,7 @@ class HybridRetrievalService:
     """Hybrid retrieval combining BM25 keyword search with dense vector search.
 
     Uses Retrieval Stack components for BM25 indexing, RRF fusion, and reranking,
-    while leveraging PostgreSQL for persistence, workspace isolation, and
+    while leveraging PostgreSQL for persistence and
     source-type filtering.
 
     The service builds an in-memory BM25 index from PostgreSQL data on demand
@@ -79,7 +79,6 @@ class HybridRetrievalService:
         self._dense_searcher = None  # Uses PostgreSQL directly
 
         self._reranker: Optional[Reranker] = None
-        self._indexed_workspace_id: Optional[str] = None
         self._indexed_source_type: Optional[str] = None
 
         if reranker_provider is not None:
@@ -87,14 +86,12 @@ class HybridRetrievalService:
 
     def _ensure_bm25_index(
         self,
-        workspace_id: Optional[str] = None,
         source_type: Optional[str] = None,
         force_rebuild: bool = False,
     ) -> None:
         """Build or refresh the BM25 index from PostgreSQL data.
 
         Args:
-            workspace_id: Workspace to scope the index to.
             source_type: Source type filter (e.g., "company_knowledge").
             force_rebuild: Force rebuilding the index even if cached.
         """
@@ -103,7 +100,6 @@ class HybridRetrievalService:
             not force_rebuild
             and self._cache_bm25_index
             and self._bm25_index is not None
-            and self._indexed_workspace_id == workspace_id
             and self._indexed_source_type == source_type
         ):
             return
@@ -119,7 +115,7 @@ class HybridRetrievalService:
 
             return
 
-        # Use the store's internal method to get all chunks for the workspace/source_type
+        # Get all chunks for the source_type
         # We need to access the database directly to fetch all chunks
         import asyncio
         import uuid
@@ -132,17 +128,9 @@ class HybridRetrievalService:
 
         async def _fetch_chunks() -> List[VectorRecord]:
             factory = get_async_session_factory()
-            target_workspace_id = None
-            if workspace_id:
-                try:
-                    target_workspace_id = uuid.UUID(workspace_id) if isinstance(workspace_id, str) else workspace_id
-                except (ValueError, TypeError):
-                    target_workspace_id = None
 
             async with factory() as session:
                 stmt = select(DocumentChunk).join(Document, DocumentChunk.document_id == Document.id)
-                if target_workspace_id:
-                    stmt = stmt.where(Document.workspace_id == target_workspace_id)
                 if source_type:
                     stmt = stmt.where(Document.source_type == source_type)
                 # Only include active documents (exclude trashed, permanently_deleted, etc.)
@@ -161,8 +149,6 @@ class HybridRetrievalService:
                 records = []
                 for chunk in chunks:
                     metadata = dict(chunk.chunk_metadata or {})
-                    if chunk.workspace_id and "workspace_id" not in metadata:
-                        metadata["workspace_id"] = str(chunk.workspace_id)
                     records.append(
                         VectorRecord(
                             id=str(chunk.id),
@@ -209,13 +195,11 @@ class HybridRetrievalService:
 
 
 
-        self._indexed_workspace_id = workspace_id
         self._indexed_source_type = source_type
 
         logger.info(
-            "Built BM25 index with %d chunks (workspace=%s, source_type=%s)",
+            "Built BM25 index with %d chunks (source_type=%s)",
             len(chunks),
-            workspace_id,
             source_type,
         )
 
@@ -223,7 +207,6 @@ class HybridRetrievalService:
         self,
         query: str,
         k: int = 5,
-        workspace_id: Optional[str] = None,
         source_type: Optional[str] = None,
         bm25_top_k: int = 20,
         dense_top_k: int = 20,
@@ -235,7 +218,6 @@ class HybridRetrievalService:
         Args:
             query: Search query text.
             k: Number of final results to return.
-            workspace_id: Workspace to search within.
             source_type: Source type filter (e.g., "company_knowledge").
             bm25_top_k: Number of BM25 candidates to retrieve.
             dense_top_k: Number of dense candidates to retrieve from PostgreSQL.
@@ -250,7 +232,6 @@ class HybridRetrievalService:
 
         # Ensure BM25 index is built
         self._ensure_bm25_index(
-            workspace_id=workspace_id,
             source_type=source_type,
             force_rebuild=force_rebuild_index,
         )
@@ -365,7 +346,6 @@ class HybridRetrievalService:
         self,
         query: str,
         k: int = 5,
-        workspace_id: Optional[str] = None,
         source_type: Optional[str] = None,
         bm25_top_k: int = 20,
         dense_top_k: int = 20,
@@ -377,7 +357,6 @@ class HybridRetrievalService:
         Args:
             query: Search query text.
             k: Number of final results to return.
-            workspace_id: Workspace to search within.
             source_type: Source type filter (e.g., "company_knowledge").
             bm25_top_k: Number of BM25 candidates to retrieve.
             dense_top_k: Number of dense candidates to retrieve from PostgreSQL.
@@ -392,7 +371,6 @@ class HybridRetrievalService:
 
         # Ensure BM25 index is built (async version)
         await self._async_ensure_bm25_index(
-            workspace_id=workspace_id,
             source_type=source_type,
             force_rebuild=force_rebuild_index,
         )
@@ -505,7 +483,6 @@ class HybridRetrievalService:
 
     async def _async_ensure_bm25_index(
         self,
-        workspace_id: Optional[str] = None,
         source_type: Optional[str] = None,
         force_rebuild: bool = False,
     ) -> None:
@@ -514,7 +491,6 @@ class HybridRetrievalService:
             not force_rebuild
             and self._cache_bm25_index
             and self._bm25_index is not None
-            and self._indexed_workspace_id == workspace_id
             and self._indexed_source_type == source_type
         ):
             return
@@ -538,17 +514,9 @@ class HybridRetrievalService:
         from app.models.rfp import Rfp
 
         factory = get_async_session_factory()
-        target_workspace_id = None
-        if workspace_id:
-            try:
-                target_workspace_id = uuid.UUID(workspace_id) if isinstance(workspace_id, str) else workspace_id
-            except (ValueError, TypeError):
-                target_workspace_id = None
 
         async with factory() as session:
             stmt = select(DocumentChunk).join(Document, DocumentChunk.document_id == Document.id)
-            if target_workspace_id:
-                stmt = stmt.where(Document.workspace_id == target_workspace_id)
             if source_type:
                 stmt = stmt.where(Document.source_type == source_type)
             # Only include active documents (exclude trashed, permanently_deleted, etc.)
@@ -567,8 +535,6 @@ class HybridRetrievalService:
             records = []
             for chunk in chunks:
                 metadata = dict(chunk.chunk_metadata or {})
-                if chunk.workspace_id and "workspace_id" not in metadata:
-                    metadata["workspace_id"] = str(chunk.workspace_id)
                 records.append(
                     VectorRecord(
                         id=str(chunk.id),
@@ -590,13 +556,11 @@ class HybridRetrievalService:
         self._bm25_searcher = BM25Searcher(self._bm25_index)
 
 
-        self._indexed_workspace_id = workspace_id
         self._indexed_source_type = source_type
 
         logger.info(
-            "Built BM25 index with %d chunks (workspace=%s, source_type=%s)",
+            "Built BM25 index with %d chunks (source_type=%s)",
             len(chunks_rs),
-            workspace_id,
             source_type,
         )
 
@@ -604,31 +568,28 @@ class HybridRetrievalService:
         """Invalidate the cached BM25 index, forcing rebuild on next search."""
         self._bm25_index = None
         self._bm25_searcher = None
-        self._indexed_workspace_id = None
         self._indexed_source_type = None
 
 
 # Module-level cache of HybridRetrievalService instances
-# Key: (store_id, workspace_id, source_type, enable_reranking)
+# Key: (store_id, source_type, enable_reranking)
 _service_cache: dict[tuple, HybridRetrievalService] = {}
 _cache_lock = threading.Lock()
 
 
 def _get_cache_key(
     store: VectorStore,
-    workspace_id: Optional[str],
     source_type: Optional[str],
     enable_reranking: bool,
 ) -> tuple:
     """Generate a cache key for the service."""
     store_id = id(store)
-    return (store_id, workspace_id, source_type, enable_reranking)
+    return (store_id, source_type, enable_reranking)
 
 
 def get_or_create_hybrid_service(
     embedder: EmbeddingProvider,
     store: VectorStore,
-    workspace_id: Optional[str] = None,
     source_type: Optional[str] = None,
     enable_reranking: bool = False,
 ) -> Optional[HybridRetrievalService]:
@@ -640,7 +601,7 @@ def get_or_create_hybrid_service(
     if not isinstance(store, PostgreSQLVectorStore):
         return None
 
-    key = _get_cache_key(store, workspace_id, source_type, enable_reranking)
+    key = _get_cache_key(store, source_type, enable_reranking)
 
     with _cache_lock:
         if key in _service_cache:
@@ -657,31 +618,27 @@ def get_or_create_hybrid_service(
 
 
 def invalidate_hybrid_cache(
-    workspace_id: Optional[str] = None,
     source_type: Optional[str] = None,
 ) -> None:
-    """Invalidate cached BM25 indexes for the given workspace/source_type.
+    """Invalidate cached BM25 indexes for the given source_type.
 
     This should be called after document ingestion, deletion, or update
     to ensure the next search rebuilds the index with the latest data.
 
     Args:
-        workspace_id: Workspace to invalidate. If None, invalidates all workspaces.
         source_type: Source type to invalidate. If None, invalidates all source types.
     """
     with _cache_lock:
         keys_to_remove = []
         for key, service in _service_cache.items():
-            cached_workspace_id = key[1]
-            cached_source_type = key[2]
-            if (workspace_id is None or cached_workspace_id == workspace_id) and \
-               (source_type is None or cached_source_type == source_type):
+            cached_source_type = key[1]
+            if (source_type is None or cached_source_type == source_type):
                 service.invalidate_index()
                 keys_to_remove.append(key)
         for key in keys_to_remove:
             del _service_cache[key]
         if keys_to_remove:
-            logger.info("Invalidated hybrid retrieval cache for workspace=%s, source_type=%s", workspace_id, source_type)
+            logger.info("Invalidated hybrid retrieval cache for source_type=%s", source_type)
 
 
 def create_hybrid_retrieval_service(
@@ -732,7 +689,7 @@ def retrieve(
     """Retrieve relevant chunks for a query using hybrid search when available.
 
     Thin orchestration over :class:`HybridRetrievalService` with a dense-only
-    fallback. Workspace id is extracted from the store when available.
+    fallback.
     """
     if not query or not query.strip():
         raise ValueError("Query must not be empty")
@@ -742,16 +699,10 @@ def retrieve(
 
     # Try hybrid search if requested and available
     if use_hybrid:
-        workspace_id = None
-        if hasattr(store, "_workspace_id_str"):
-            workspace_id = store._workspace_id_str
-        elif hasattr(store, "_workspace_id"):
-            workspace_id = str(store._workspace_id)
 
         hybrid_service = get_or_create_hybrid_service(
             embedder=embedder,
             store=store,
-            workspace_id=workspace_id,
             source_type=source_type,
             enable_reranking=enable_reranking,
         )
@@ -760,7 +711,6 @@ def retrieve(
                 return hybrid_service.search_hybrid(
                     query=query,
                     k=top_k,
-                    workspace_id=workspace_id,
                     source_type=source_type,
                     bm25_top_k=20,
                     dense_top_k=20,
@@ -806,16 +756,10 @@ async def retrieve(
 
     # Try hybrid search if requested and available
     if use_hybrid:
-        workspace_id = None
-        if hasattr(store, "_workspace_id_str"):
-            workspace_id = store._workspace_id_str
-        elif hasattr(store, "_workspace_id"):
-            workspace_id = str(store._workspace_id)
 
         hybrid_service = get_or_create_hybrid_service(
             embedder=embedder,
             store=store,
-            workspace_id=workspace_id,
             source_type=source_type,
             enable_reranking=enable_reranking,
         )
@@ -824,7 +768,6 @@ async def retrieve(
                 return await hybrid_service.search_hybrid(
                     query=query,
                     k=top_k,
-                    workspace_id=workspace_id,
                     source_type=source_type,
                     bm25_top_k=20,
                     dense_top_k=20,

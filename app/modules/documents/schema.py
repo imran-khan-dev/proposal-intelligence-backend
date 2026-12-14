@@ -18,9 +18,6 @@ class DocumentIngestResponse(BaseModel):
     message: str = Field(
         ..., description="Human-readable status message"
     )
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the document was ingested into"
-    )
 
 
 class DocumentChunkResponse(BaseModel):
@@ -46,9 +43,6 @@ class DocumentChunkResponse(BaseModel):
     source_filename: Optional[str] = Field(
         None, description="Original filename of the source document"
     )
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the document belongs to"
-    )
 
 
 class DocumentResponse(BaseModel):
@@ -60,9 +54,6 @@ class DocumentResponse(BaseModel):
     )
     title: Optional[str] = Field(None, description="Document title")
     chunk_count: int = Field(..., description="Number of chunks stored")
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the document belongs to"
-    )
     pages: List[int] = Field(
         default_factory=list,
         description="1-based page numbers present in the document",
@@ -103,9 +94,6 @@ class DocumentTrashResponse(BaseModel):
     retention_expires_at: Optional[datetime] = Field(
         None, description="UTC timestamp when the trash retention expires"
     )
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the document belongs to"
-    )
 
 
 class DocumentRestoreResponse(BaseModel):
@@ -128,9 +116,6 @@ class DocumentRestoreResponse(BaseModel):
     permanently_deleted_at: Optional[datetime] = Field(
         None, description="UTC timestamp when the document was permanently deleted"
     )
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the document belongs to"
-    )
 
 
 class DocumentPermanentDeleteResponse(BaseModel):
@@ -140,7 +125,4 @@ class DocumentPermanentDeleteResponse(BaseModel):
     deleted: bool = Field(
         ...,
         description="True when the document was permanently deleted",
-    )
-    workspace_id: Optional[str] = Field(
-        None, description="Workspace the document belongs to"
     )

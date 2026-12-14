@@ -7,14 +7,20 @@ from pypdf import PdfReader
 from sqlalchemy import select, text
 
 from app.ai.factory import get_rfp_provider
+from app.ai.embedding_factory import get_embedding_provider
 from app.core.database import get_async_session_factory
 from app.models.document import Document
 from app.models.evaluation_run import EvaluationRun
 from app.models.extraction_run import ExtractionRun
 from app.models.rfp import Rfp
+from app.rag.ingest import (
+    build_normalized_text,
+    extract_pdf_pages,
+)
+from app.rag.store_factory import get_vector_store
+from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 from app.requirements.repository import PostgresRequirementRepository
 from app.requirements.service import extract_from_chunks
-from app.rag.ingest import build_normalized_text
 from app.modules.rfp.schema import RFPAnalysis
 from app.requirements.parsing import reconstruct_pages_from_chunks
 from app.requirements.repository import RequirementRepository
@@ -80,11 +86,279 @@ def analyze_text(rfp_text: str) -> RFPAnalysis:
 
 
 # ---------------------------------------------------------------------------
+# RFP Analyze with Persistence (upload + analyze)
+# ---------------------------------------------------------------------------
+
+async def analyze_rfp_async(
+    file_path: str,
+    source_filename: str,
+) -> tuple[RFPAnalysis, uuid.UUID]:
+    """Upload, persist, and analyze an RFP document.
+
+    This function:
+    1. Creates a Document record with source_type="rfp"
+    2. Creates an Rfp record linked to the Document
+    3. Ingests the document into the vector store (chunks + embeddings)
+    4. Runs AI analysis
+    5. Extracts and persists requirements
+    6. Updates RFP processing_status and analysis_metadata
+
+    If analysis fails after initial persistence, the Document and Rfp records
+    are retained with processing_status="failed" so the user can retry without
+    re-uploading.
+
+    Args:
+        file_path: Path to the uploaded PDF file.
+        source_filename: Original filename of the uploaded PDF.
+
+    Returns:
+        Tuple of (RFPAnalysis, rfp_id).
+
+    Raises:
+        ValueError: If PDF has no extractable text.
+        RuntimeError: If AI provider or embedding fails.
+    """
+    # Generate unique doc_id for this upload
+    doc_id = str(uuid.uuid4())
+    rfp_id = uuid.uuid4()
+
+    # Extract pages from PDF first (needed for both ingestion and analysis)
+    pages = extract_pdf_pages(file_path)
+    if not pages:
+        raise ValueError("PDF contains no pages")
+
+    # Build normalized text for AI analysis
+    text = build_normalized_text(pages)
+    if not text or not text.strip():
+        raise ValueError("No extractable text found in PDF")
+
+    factory = get_async_session_factory()
+
+    # --- Step 1: Create Document and Rfp records ---
+    async with factory() as session:
+        document = Document(
+            doc_id=doc_id,
+            source_type="rfp",
+            source_filename=source_filename,
+            title=source_filename,  # Use filename as initial title
+        )
+        session.add(document)
+        await session.flush()
+
+        rfp = Rfp(
+            id=rfp_id,
+            title=source_filename,
+            document_id=document.id,
+            status="uploaded",
+            processing_status="pending",
+            analysis_metadata={},
+        )
+        session.add(rfp)
+        await session.commit()
+        await session.refresh(document)
+        await session.refresh(rfp)
+
+    doc_db_id = document.id
+
+    # --- Step 2: Ingest document into vector store ---
+    try:
+        # Get vector store and embedder
+        store = get_vector_store()
+        if isinstance(store, PostgreSQLVectorStore):
+            store = PostgreSQLVectorStore()
+        embedder = get_embedding_provider()
+
+        # Convert pages to chunk dicts for ingestion
+        # We'll use the existing ingest_document function which handles chunking + embedding
+        from app.rag.ingest import _ingest_document_async
+
+        await _ingest_document_async(
+            text=text,
+            doc_id=doc_id,
+            store=store,
+            embedder=embedder,
+            pages=pages,
+            source_filename=source_filename,
+            source_type="rfp",
+        )
+    except Exception as exc:
+        # Ingestion failed - mark RFP as failed and re-raise
+        await _set_rfp_failed(rfp_id, f"INGESTION_FAILED: {exc}")
+        raise RuntimeError(f"Document ingestion failed: {exc}") from exc
+
+    # --- Step 3: Run AI analysis ---
+    try:
+        analysis = analyze_text(text)
+    except Exception as exc:
+        # AI analysis failed - mark RFP as failed but keep Document/Rfp records
+        await _set_rfp_failed(rfp_id, f"ANALYSIS_FAILED: {exc}")
+        raise RuntimeError(f"AI analysis failed: {exc}") from exc
+
+    # --- Step 4: Extract and persist requirements ---
+    try:
+        repo = PostgresRequirementRepository()
+
+        # Get chunks from the vector store for requirement extraction
+        from app.models.document_chunk import DocumentChunk
+        from app.models.document import Document as DocumentModel
+
+        async with factory() as session:
+            stmt = (
+                select(DocumentChunk)
+                .join(DocumentModel, DocumentChunk.document_id == DocumentModel.id)
+                .where(
+                    DocumentModel.doc_id == doc_id,
+                    DocumentModel.id == doc_db_id,
+                )
+                .order_by(DocumentChunk.chunk_index)
+            )
+            result = await session.execute(stmt)
+            chunks = result.scalars().all()
+
+        if not chunks:
+            await _set_rfp_failed(rfp_id, "NO_CHUNKS_FOUND")
+            raise ValueError("No chunks found after ingestion")
+
+        # Convert chunks to format expected by extract_from_chunks
+        chunk_dicts = [
+            {
+                "chunk_id": str(chunk.id),
+                "doc_id": doc_id,
+                "chunk_index": chunk.chunk_index,
+                "text": chunk.text,
+                "page_number": chunk.chunk_metadata.get("page_number", 1),
+                "character_start": chunk.chunk_metadata.get("character_start"),
+                "character_end": chunk.chunk_metadata.get("character_end"),
+                "source_filename": chunk.chunk_metadata.get("source_filename"),
+            }
+            for chunk in chunks
+        ]
+
+        # Create an ExtractionRun for this analysis attempt
+        attempt_id = uuid.uuid4()
+        initiated_at = datetime.now(timezone.utc)
+
+        async with factory() as session:
+            run = ExtractionRun(
+                id=attempt_id,
+                rfp_id=rfp_id,
+                document_id=doc_db_id,
+                doc_id=doc_id,
+                status="running",
+                requirement_count=0,
+                errors=[],
+                initiated_at=initiated_at,
+            )
+            session.add(run)
+            # Update RFP with current attempt
+            stmt = select(Rfp).where(Rfp.id == rfp_id)
+            result = await session.execute(stmt)
+            rfp_db = result.scalar_one_or_none()
+            if rfp_db:
+                rfp_db.current_attempt_id = attempt_id
+                rfp_db.processing_status = "analyzing"
+            await session.commit()
+
+        # Extract requirements using the existing pipeline
+        await extract_from_chunks(
+            doc_id=doc_id,
+            chunks=chunk_dicts,
+            repo=repo,
+            filename=source_filename,
+            document_id=doc_db_id,
+            rfp_id=rfp_id,
+            run_id=str(attempt_id),
+        )
+
+        # --- Step 5: Mark success and update RFP ---
+        await _finalize_rfp_success(
+            repo=repo,
+            attempt_id=attempt_id,
+            initiated_at=initiated_at,
+            requirement_count=len(analysis.requirements),
+            rfp_id=rfp_id,
+            analysis=analysis,
+        )
+
+    except Exception as exc:
+        # Requirement extraction failed - mark RFP as failed
+        await _set_rfp_failed(rfp_id, f"EXTRACTION_FAILED: {exc}")
+        raise RuntimeError(f"Requirement extraction failed: {exc}") from exc
+
+    return analysis, rfp_id, doc_id
+
+
+async def _set_rfp_failed(
+    rfp_id: uuid.UUID,
+    error_code: str,
+) -> None:
+    """Mark RFP as failed with error metadata."""
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = select(Rfp).where(Rfp.id == rfp_id)
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+        if rfp:
+            rfp.processing_status = "failed"
+            rfp.analysis_metadata = {
+                "error_code": error_code,
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            rfp.current_attempt_id = None
+            await session.commit()
+
+
+async def _finalize_rfp_success(
+    repo: PostgresRequirementRepository,
+    attempt_id: uuid.UUID,
+    initiated_at: datetime,
+    requirement_count: int,
+    rfp_id: uuid.UUID,
+    analysis: RFPAnalysis,
+) -> None:
+    """Mark extraction run as completed and RFP as analyzed."""
+    try:
+        await repo.complete_run(str(attempt_id), requirement_count)
+    except Exception:
+        pass
+
+    factory = get_async_session_factory()
+    async with factory() as session:
+        stmt = select(Rfp).where(Rfp.id == rfp_id).with_for_update()
+        result = await session.execute(stmt)
+        rfp = result.scalar_one_or_none()
+        if rfp and rfp.current_attempt_id == attempt_id:
+            rfp.processing_status = "completed"
+            rfp.analysis_metadata = {
+                "title": analysis.title,
+                "client": analysis.client,
+                "deadline": analysis.deadline,
+                "budget": analysis.budget,
+                "requirement_count": len(analysis.requirements),
+                "deliverable_count": len(analysis.deliverables),
+                "evaluation_criteria_count": len(analysis.evaluation_criteria),
+                "submission_requirement_count": len(analysis.submission_requirements),
+                "analyzed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            rfp.current_attempt_id = None
+            # Update title and issuing_organization from analysis if available
+            if analysis.title:
+                rfp.title = analysis.title
+            if analysis.client:
+                rfp.issuing_organization = analysis.client
+            # Also update the backing Document's title
+            if rfp.document:
+                if analysis.title:
+                    rfp.document.title = analysis.title
+            await session.commit()
+
+
+# ---------------------------------------------------------------------------
 # RFP resource management (list / get)
 # ---------------------------------------------------------------------------
 
-async def list_rfps(workspace_id: uuid.UUID) -> List[dict]:
-    """List non-trashed, non-permanently-deleted RFPs for a workspace.
+async def list_rfps() -> List[dict]:
+    """List non-trashed, non-permanently-deleted RFPs.
 
     Only RFPs with ``status != "trashed"`` and ``permanently_deleted_at IS NULL``
     are returned, so trashed RFPs are invisible to the listing.
@@ -97,7 +371,6 @@ async def list_rfps(workspace_id: uuid.UUID) -> List[dict]:
             select(Rfp)
             .options(selectinload(Rfp.document))
             .where(
-                Rfp.workspace_id == workspace_id,
                 Rfp.status != "trashed",
                 Rfp.permanently_deleted_at.is_(None),
             )
@@ -117,7 +390,6 @@ async def list_rfps(workspace_id: uuid.UUID) -> List[dict]:
             "trashed_at": rfp.trashed_at,
             "retention_expires_at": rfp.retention_expires_at,
             "permanently_deleted_at": rfp.permanently_deleted_at,
-            "workspace_id": str(rfp.workspace_id),
         }
         for rfp in rfps
     ]
@@ -125,12 +397,10 @@ async def list_rfps(workspace_id: uuid.UUID) -> List[dict]:
 
 async def get_rfp(
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
 ) -> Optional[dict]:
-    """Get RFP detail, workspace-scoped.
+    """Get RFP detail.
 
-    Returns None when no RFP matches the given ID in the requested workspace,
-    without revealing whether the RFP exists in another workspace.
+    Returns None when no RFP matches the given ID.
     """
     from sqlalchemy.orm import selectinload
 
@@ -142,7 +412,6 @@ async def get_rfp(
             .options(selectinload(Rfp.document))
             .where(
                 Rfp.id == rfp_id,
-                Rfp.workspace_id == workspace_id,
             )
         )
         result = await session.execute(stmt)
@@ -161,7 +430,6 @@ async def get_rfp(
         "trashed_at": rfp.trashed_at,
         "retention_expires_at": rfp.retention_expires_at,
         "permanently_deleted_at": rfp.permanently_deleted_at,
-        "workspace_id": str(rfp.workspace_id),
     }
 
 
@@ -172,7 +440,6 @@ async def get_rfp(
 
 async def trash_rfp(
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
 ) -> Optional[dict]:
     """Trash an RFP and synchronize its backing Document lifecycle.
 
@@ -189,11 +456,10 @@ async def trash_rfp(
 
     Args:
         rfp_id: RFP UUID to trash.
-        workspace_id: Workspace UUID the RFP belongs to.
 
     Returns:
         A dict with RFP lifecycle info when the RFP exists, or ``None`` when
-        no RFP matches ``rfp_id`` in ``workspace_id``, the RFP is
+        no RFP matches ``rfp_id``, the RFP is
         permanently deleted, or the RFP is not in ``uploaded`` status.
         The dict includes a ``trashed`` key: ``True`` when the RFP was
         newly trashed, ``False`` when it was already trashed (retention
@@ -208,7 +474,6 @@ async def trash_rfp(
             .options(selectinload(Rfp.document))
             .where(
                 Rfp.id == rfp_id,
-                Rfp.workspace_id == workspace_id,
             )
         )
         result = await session.execute(stmt)
@@ -234,7 +499,6 @@ async def trash_rfp(
                 "processing_status": rfp.processing_status,
                 "trashed_at": rfp.trashed_at,
                 "retention_expires_at": rfp.retention_expires_at,
-                "workspace_id": str(rfp.workspace_id),
             }
 
         # Only uploaded RFPs can be trashed.
@@ -266,13 +530,11 @@ async def trash_rfp(
             "processing_status": rfp.processing_status,
             "trashed_at": rfp.trashed_at,
             "retention_expires_at": rfp.retention_expires_at,
-            "workspace_id": str(rfp.workspace_id),
         }
 
 
 async def restore_rfp(
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
 ) -> Optional[dict]:
     """Restore a trashed RFP and synchronize its backing Document lifecycle.
 
@@ -289,11 +551,10 @@ async def restore_rfp(
 
     Args:
         rfp_id: RFP UUID to restore.
-        workspace_id: Workspace UUID the RFP belongs to.
 
     Returns:
         A dict with RFP lifecycle info when the RFP exists, or ``None`` when
-        no RFP matches ``rfp_id`` in ``workspace_id``, the RFP is
+        no RFP matches ``rfp_id``, the RFP is
         permanently deleted, or the RFP is not in ``trashed`` status.
         The dict includes a ``restored`` key: ``True`` when the RFP was
         newly restored, ``False`` when it was already active (no unrelated
@@ -308,7 +569,6 @@ async def restore_rfp(
             .options(selectinload(Rfp.document))
             .where(
                 Rfp.id == rfp_id,
-                Rfp.workspace_id == workspace_id,
             )
         )
         result = await session.execute(stmt)
@@ -337,7 +597,6 @@ async def restore_rfp(
                     "trashed_at": rfp.trashed_at,
                     "retention_expires_at": rfp.retention_expires_at,
                     "permanently_deleted_at": rfp.permanently_deleted_at,
-                    "workspace_id": str(rfp.workspace_id),
                 }
             # Ineligible status (not trashed, not uploaded).
             return None
@@ -368,7 +627,6 @@ async def restore_rfp(
             "trashed_at": rfp.trashed_at,
             "retention_expires_at": rfp.retention_expires_at,
             "permanently_deleted_at": rfp.permanently_deleted_at,
-            "workspace_id": str(rfp.workspace_id),
         }
 
 
@@ -379,7 +637,6 @@ async def restore_rfp(
 
 async def permanently_delete_rfp(
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
 ) -> Optional[dict]:
     """Permanently delete a trashed RFP and its backing Document.
 
@@ -389,8 +646,7 @@ async def permanently_delete_rfp(
     1. Delete the RFP's ``EvaluationRun`` records.
     2. Set ``Requirement.rfp_id`` to ``NULL`` (and ``Requirement.document_id``
        to ``NULL`` so requirements survive Document deletion) for all
-       requirements linked to this RFP, preserving them and their
-       ``workspace_id`` association.
+       requirements linked to this RFP, preserving them.
     3. Delete the ``Rfp`` row.
     4. Delete the backing ``Document`` row; associated chunks are removed via
        the established ORM cascade and DB-level ``ON DELETE CASCADE``.
@@ -417,12 +673,11 @@ async def permanently_delete_rfp(
 
     Args:
         rfp_id: RFP UUID to permanently delete.
-        workspace_id: Workspace UUID the RFP belongs to.
 
     Returns:
-        A dict with ``rfp_id``, ``doc_id``, ``deleted=True``, and
-        ``workspace_id`` when the RFP was successfully deleted, or ``None``
-        when no RFP matches ``rfp_id`` in ``workspace_id``, the RFP is not
+        A dict with ``rfp_id``, ``doc_id``, and ``deleted=True``
+        when the RFP was successfully deleted, or ``None``
+        when no RFP matches ``rfp_id``, the RFP is not
         trashed, or the RFP is already permanently deleted.
     """
     from sqlalchemy.orm import selectinload
@@ -434,7 +689,6 @@ async def permanently_delete_rfp(
             .options(selectinload(Rfp.document))
             .where(
                 Rfp.id == rfp_id,
-                Rfp.workspace_id == workspace_id,
             )
         )
         result = await session.execute(stmt)
@@ -464,7 +718,7 @@ async def permanently_delete_rfp(
 
         # 2. Set Requirement.rfp_id to NULL (and document_id to NULL so
         # requirements survive backing Document deletion), preserving
-        # requirements and their workspace_id association.  Execute via the
+        # requirements.  Execute via the
         # underlying DBAPI connection to guarantee immediate execution before
         # the Document is deleted (which would otherwise cascade-delete
         # requirements via Requirement.document_id ON DELETE CASCADE).
@@ -507,7 +761,6 @@ async def permanently_delete_rfp(
             "rfp_id": str(rfp_id),
             "doc_id": doc_id,
             "deleted": True,
-            "workspace_id": str(workspace_id),
         }
 
 
@@ -523,7 +776,6 @@ def analyze_rfp(file_path: str) -> RFPAnalysis:
 
 async def analyze_rfp_by_id(
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
 ) -> Optional[RFPAnalysis]:
     """Analyze an existing RFP by its ID using the backing Document content.
 
@@ -544,7 +796,6 @@ async def analyze_rfp_by_id(
 
     Args:
         rfp_id: RFP UUID to analyze.
-        workspace_id: Workspace UUID the RFP belongs to.
 
     Returns:
         RFPAnalysis if successful, None if RFP not found or ineligible.
@@ -578,7 +829,6 @@ async def analyze_rfp_by_id(
             .options(selectinload(Rfp.document))
             .where(
                 Rfp.id == rfp_id,
-                Rfp.workspace_id == workspace_id,
             )
             .with_for_update()
         )
@@ -620,7 +870,6 @@ async def analyze_rfp_by_id(
         # the attempt token that doubles as Rfp.current_attempt_id.
         run = ExtractionRun(
             id=attempt_id,
-            workspace_id=workspace_id,
             rfp_id=rfp_id,
             document_id=rfp.document.id,
             doc_id=rfp.document.doc_id,
@@ -649,7 +898,6 @@ async def analyze_rfp_by_id(
                 select(DocumentChunk)
                 .join(Document, DocumentChunk.document_id == Document.id)
                 .where(
-                    Document.workspace_id == workspace_id,
                     Document.doc_id == doc_id,
                     Document.id == doc_db_id,
                 )
@@ -691,7 +939,6 @@ async def analyze_rfp_by_id(
                 repo, attempt_id, initiated_at,
                 [f"{type(exc).__name__}: {exc}"],
                 rfp_id,
-                workspace_id,
             )
             # Mark RFP as failed; previous successful run's requirements preserved.
             await _set_rfp_status(
@@ -709,7 +956,6 @@ async def analyze_rfp_by_id(
             run_record, requirements, warnings = await extract_from_chunks(
                 doc_id=doc_id,
                 chunks=chunk_dicts,
-                workspace_id=workspace_id,
                 repo=repo,
                 rfp_id=rfp_id,
                 run_id=str(attempt_id),
@@ -720,7 +966,6 @@ async def analyze_rfp_by_id(
                 repo, attempt_id, initiated_at,
                 [str(exc)],
                 rfp_id,
-                workspace_id,
             )
             async with factory() as session:
                 stmt = select(Rfp).where(Rfp.id == rfp_id)
@@ -746,7 +991,6 @@ async def analyze_rfp_by_id(
             repo, attempt_id, initiated_at,
             [f"{type(exc).__name__}: {exc}"],
             rfp_id,
-            workspace_id,
         )
         await _set_rfp_status(
             attempt_id, rfp_id,
@@ -764,7 +1008,6 @@ async def analyze_rfp_by_id(
         repo, attempt_id, initiated_at,
         len(analysis.requirements),
         rfp_id,
-        workspace_id,
     )
     await _set_rfp_status(
         attempt_id, rfp_id,
@@ -789,20 +1032,18 @@ async def analyze_rfp_by_id(
 
 async def list_requirements_for_rfp(
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
     repo: RequirementRepository,
 ) -> List[RequirementRecord]:
-    """Return requirements associated with an RFP in a workspace."""
-    return await repo.list_requirements_for_rfp(workspace_id, rfp_id)
+    """Return requirements associated with an RFP."""
+    return await repo.list_requirements_for_rfp(rfp_id)
 
 async def get_requirement_for_rfp(
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
     requirement_key: str,
     repo: RequirementRepository,
 ) -> Optional[RequirementRecord]:
     """Return a single requirement for an RFP, or ``None``."""
-    return await repo.get_requirement_for_rfp(workspace_id, rfp_id, requirement_key)
+    return await repo.get_requirement_for_rfp(rfp_id, requirement_key)
 
 async def _finalize_failed_run(
     repo: PostgresRequirementRepository,
@@ -810,7 +1051,6 @@ async def _finalize_failed_run(
     initiated_at: datetime,
     errors: List[str],
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
 ) -> None:
     """Mark the attempt's ExtractionRun as failed if we still own the RFP.
 
@@ -854,7 +1094,6 @@ async def _finalize_successful_run(
     initiated_at: datetime,
     requirement_count: int,
     rfp_id: uuid.UUID,
-    workspace_id: uuid.UUID,
 ) -> None:
     """Mark the attempt's ExtractionRun as completed if we still own the RFP.
 

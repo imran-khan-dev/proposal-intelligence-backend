@@ -22,24 +22,21 @@ from app.modules.drafting.schema import (
 
 router = APIRouter(tags=["drafting"])
 
-
+# Start generating draft answers for a RFP
 @router.post("/start", response_model=StartDraftingResponse)
 async def start_drafting_route(
     request: StartDraftingRequest,
 ) -> StartDraftingResponse:
-    """Start evidence retrieval and draft generation for all requirements of an extracted RFP.
-
-    The workspace is resolved server-side; clients cannot select a workspace.
-    """
+    """Start evidence retrieval and draft generation for all requirements of an extracted RFP."""
     return await start_drafting_controller(request)
 
-
+# Exporting the drafting results associated with a RFP.
 @router.get("/rfps/{rfp_id}/export")
 async def export_rfp_route(rfp_id: str, format: str = "docx") -> Response:
     """Export an RFP's drafts as a downloadable DOCX or PDF (internal review)."""
     return await export_rfp_controller(rfp_id, format)
 
-
+# List of draft answers have been generated for this RFP's requirements
 @router.get("/{doc_id}", response_model=DraftListResponse)
 async def list_drafts_route(doc_id: str) -> DraftListResponse:
     """List all draft responses for a document's requirements."""

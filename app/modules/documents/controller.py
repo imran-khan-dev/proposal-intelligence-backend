@@ -8,7 +8,6 @@ from typing import Optional
 from fastapi import HTTPException, UploadFile
 
 from app.ai.embedding_factory import get_embedding_provider
-from app.core.workspace import resolve_workspace_id, workspace_id_str
 from app.modules.documents.schema import (
     ChunkListResponse,
     DocumentIngestResponse,
@@ -35,49 +34,29 @@ from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
 logger = logging.getLogger(__name__)
 
 
-def _resolve_workspace_id(workspace_id: Optional[str] = None) -> uuid.UUID:
-    """Return the workspace to use for this request.
 
-    The route layer resolves the workspace server-side and always passes a
-    value.  This fallback keeps direct controller calls testable without
-    ever trusting client input.
-    """
-    if workspace_id:
-        if isinstance(workspace_id, uuid.UUID):
-            return workspace_id
-        try:
-            return uuid.UUID(workspace_id)
-        except (ValueError, AttributeError):
-            return resolve_workspace_id()
-    return resolve_workspace_id()
+def _resolve_store_and_embedder():
+    """Resolve the embedding provider and a vector store.
 
-
-def _resolve_store_and_embedder(workspace_id: uuid.UUID):
-    """Resolve the embedding provider and a workspace-scoped vector store.
-
-    When the configured store is PostgreSQL, a new store instance scoped to
-    ``workspace_id`` is created so queries cannot leak across workspaces.
-    Otherwise the application-wide singleton store is used (workspace
-    filtering is then applied via chunk metadata for in-memory / persistent
+    When the configured store is PostgreSQL, a new store instance is
+    created.  Otherwise the application-wide singleton store is used
+    (chunk-metadata filtering is then applied for in-memory / persistent
     stores).
     """
     embedder = get_embedding_provider()
     store = get_vector_store()
     if isinstance(store, PostgreSQLVectorStore):
-        store = PostgreSQLVectorStore(workspace_id=workspace_id)
+        store = PostgreSQLVectorStore()
     return store, embedder
 
 
 async def ingest_document_controller(
-    file: UploadFile, workspace_id: Optional[str] = None
-) -> DocumentIngestResponse:
+    file: UploadFile) -> DocumentIngestResponse:
     """Validate an uploaded document, ingest it into the vector store, and return the result.
 
     Supports ``.pdf``, ``.txt`` and ``.md``. PDFs are extracted page by page
     with absolute character offsets so every stored chunk carries a traceable
-    source reference.  ``workspace_id`` is server-resolved; callers cannot
-    select another workspace.
-    """
+    source reference.  """
     # --- Validate file type ---
     suffix = Path(file.filename).suffix.lower() if file.filename else ""
     if suffix not in SUPPORTED_EXTENSIONS:
@@ -113,12 +92,8 @@ async def ingest_document_controller(
     doc_id = derive_doc_id(file.filename)
     source_filename = file.filename or ""
 
-    # --- Resolve singletons (workspace-scoped store + embedder) ---
-    # workspace_id is server-resolved as a UUID; the string form is used for
-    # chunk metadata while the UUID form is used for database column queries.
-    ws_uuid = _resolve_workspace_id(workspace_id)
-    ws_str = workspace_id_str(ws_uuid)
-    store, embedder = _resolve_store_and_embedder(ws_uuid)
+    # --- Resolve singletons (vector store + embedder) ---
+    store, embedder = _resolve_store_and_embedder()
 
     pages = None
     text = ""
@@ -165,7 +140,6 @@ async def ingest_document_controller(
             metadata=metadata,
             pages=pages,
             source_filename=source_filename,
-            workspace_id=ws_str,
             source_type="company_knowledge",
         )
     except ValueError as exc:
@@ -191,20 +165,16 @@ async def ingest_document_controller(
         doc_id=doc_id,
         chunk_count=chunk_count,
         message=f"Successfully ingested '{doc_id}' ({chunk_count} chunks)",
-        workspace_id=ws_str,
-    )
+        )
 
 
 async def list_documents_controller(
-    workspace_id: Optional[str] = None,
 ) -> DocumentListResponse:
-    """List ingested documents in the resolved workspace."""
-    ws_uuid = _resolve_workspace_id(workspace_id)
-    ws_str = workspace_id_str(ws_uuid)
+    """List ingested documents."""
     store = get_vector_store()
 
     try:
-        documents = await list_documents(store, workspace_id=ws_str)
+        documents = await list_documents(store)
     except NotImplementedError as exc:
         logger.warning("Store does not support document listing: %s", exc)
         raise HTTPException(
@@ -222,16 +192,12 @@ async def list_documents_controller(
 
 
 async def get_document_controller(
-    doc_id: str, workspace_id: Optional[str] = None
-):
-    """Get metadata for a single ingested document in the resolved workspace."""
-    ws_uuid = _resolve_workspace_id(workspace_id)
-    ws_str = workspace_id_str(ws_uuid)
+    doc_id: str):
+    """Get metadata for a single ingested document."""
     store = get_vector_store()
     try:
         document = await get_document(
-            store, doc_id, workspace_id=ws_str
-        )
+            store, doc_id)
     except NotImplementedError as exc:
         logger.warning("Store does not support document lookup: %s", exc)
         raise HTTPException(
@@ -254,16 +220,12 @@ async def get_document_controller(
 
 
 async def get_document_chunks_controller(
-    doc_id: str, workspace_id: Optional[str] = None
-) -> ChunkListResponse:
+    doc_id: str) -> ChunkListResponse:
     """Get all chunks for a document with their source references."""
-    ws_uuid = _resolve_workspace_id(workspace_id)
-    ws_str = workspace_id_str(ws_uuid)
     store = get_vector_store()
     try:
         chunks = await get_document_chunks(
-            store, doc_id, workspace_id=ws_str
-        )
+            store, doc_id)
     except NotImplementedError as exc:
         logger.warning("Store does not support chunk lookup: %s", exc)
         raise HTTPException(
@@ -281,13 +243,11 @@ async def get_document_chunks_controller(
 
 
 async def trash_document_controller(
-    doc_id: str, workspace_id: Optional[str] = None
-) -> DocumentTrashResponse:
-    """Trash an active company document in the resolved workspace."""
-    ws_uuid = _resolve_workspace_id(workspace_id)
+    doc_id: str) -> DocumentTrashResponse:
+    """Trash an active company document."""
 
     try:
-        result = await trash_document(doc_id, ws_uuid)
+        result = await trash_document(doc_id)
     except Exception as exc:
         logger.exception("Unexpected error trashing document")
         raise HTTPException(
@@ -296,7 +256,7 @@ async def trash_document_controller(
         ) from exc
 
     if result is None:
-        # Document not found or ineligible (wrong workspace, RFP-backed,
+        # Document not found or ineligible (RFP-backed,
         # or not company_knowledge). Return 404 without leaking which
         # condition applied.
         raise HTTPException(
@@ -310,18 +270,15 @@ async def trash_document_controller(
         lifecycle_status=result["lifecycle_status"],
         trashed_at=result["trashed_at"],
         retention_expires_at=result["retention_expires_at"],
-        workspace_id=result["workspace_id"],
-    )
+        )
 
 
 async def restore_document_controller(
-    doc_id: str, workspace_id: Optional[str] = None
-) -> DocumentRestoreResponse:
-    """Restore a trashed company document in the resolved workspace."""
-    ws_uuid = _resolve_workspace_id(workspace_id)
+    doc_id: str) -> DocumentRestoreResponse:
+    """Restore a trashed company document."""
 
     try:
-        result = await restore_document(doc_id, ws_uuid)
+        result = await restore_document(doc_id)
     except Exception as exc:
         logger.exception("Unexpected error restoring document")
         raise HTTPException(
@@ -330,7 +287,7 @@ async def restore_document_controller(
         ) from exc
 
     if result is None:
-        # Document not found or ineligible (wrong workspace, RFP-backed,
+        # Document not found or ineligible (RFP-backed,
         # permanently deleted, or not company_knowledge). Return 404 without
         # leaking which condition applied.
         raise HTTPException(
@@ -345,18 +302,15 @@ async def restore_document_controller(
         trashed_at=result["trashed_at"],
         retention_expires_at=result["retention_expires_at"],
         permanently_deleted_at=result["permanently_deleted_at"],
-        workspace_id=result["workspace_id"],
-    )
+        )
 
 
 async def permanently_delete_document_controller(
-    doc_id: str, workspace_id: Optional[str] = None
-) -> DocumentPermanentDeleteResponse:
-    """Permanently delete a trashed company document in the resolved workspace."""
-    ws_uuid = _resolve_workspace_id(workspace_id)
+    doc_id: str) -> DocumentPermanentDeleteResponse:
+    """Permanently delete a trashed company document."""
 
     try:
-        result = await permanently_delete_document(doc_id, ws_uuid)
+        result = await permanently_delete_document(doc_id)
     except Exception as exc:
         logger.exception("Unexpected error permanently deleting document")
         raise HTTPException(
@@ -365,7 +319,7 @@ async def permanently_delete_document_controller(
         ) from exc
 
     if result is None:
-        # Document not found or ineligible (wrong workspace, not trashed,
+        # Document not found or ineligible (not trashed,
         # not company_knowledge, or RFP-backed). Return 404 without leaking
         # which condition applied.
         raise HTTPException(
@@ -376,5 +330,4 @@ async def permanently_delete_document_controller(
     return DocumentPermanentDeleteResponse(
         doc_id=result["doc_id"],
         deleted=result["deleted"],
-        workspace_id=result["workspace_id"],
-    )
+        )

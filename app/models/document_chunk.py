@@ -33,11 +33,6 @@ class DocumentChunk(Base):
         nullable=False,
         index=True,
     )
-    workspace_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True),
-        nullable=True,
-        index=True,
-    )
     chunk_index: Mapped[int] = mapped_column(
         Integer,
         nullable=False,

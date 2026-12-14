@@ -7,7 +7,6 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_async_session_factory, is_database_initialized
-from app.core.workspace import resolve_workspace_id
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.rfp import Rfp
@@ -41,7 +40,6 @@ def _summarize_chunks(chunks: List[DocumentChunk]) -> List[dict]:
                 "source_filename": source_filename,
                 "title": title,
                 "chunk_count": 0,
-                "workspace_id": metadata.get("workspace_id"),
                 "pages": set(),
             }
         entry = docs[doc_id]
@@ -61,37 +59,22 @@ class PostgreSQLVectorStore(VectorStore):
 
     Uses the application-scoped async engine and session factory.
     Requires database to be initialized via initialize_database().
-
-    Workspace scope is determined by the ``workspace_id`` constructor argument,
-    which must be a UUID.  When not provided, the server-resolved workspace ID
-    from :func:`app.core.workspace.resolve_workspace_id` is used.
     """
 
-    def __init__(self, workspace_id: Optional[uuid.UUID] = None):
+    def __init__(self):
         if not is_database_initialized():
             raise RuntimeError(
                 "Database not initialized. Call initialize_database() at startup."
             )
 
-        if workspace_id is None:
-            workspace_id = resolve_workspace_id()
-        elif isinstance(workspace_id, str):
-            raise ValueError(
-                "PostgreSQLVectorStore requires a UUID workspace_id, "
-                f"got string {workspace_id!r}"
-            )
-
-        self._workspace_id: uuid.UUID = workspace_id
-        self._workspace_id_str: str = str(workspace_id)
         self._dimension = EXPECTED_DIMENSION
         self._session_factory = get_async_session_factory()
 
     async def _get_or_create_document(
         self, session, doc_id: str, source_type: str = "rfp", source_filename: Optional[str] = None
     ) -> Document:
-        """Get or create a document for the given doc_id within this workspace."""
+        """Get or create a document for the given doc_id."""
         stmt = select(Document).where(
-            Document.workspace_id == self._workspace_id,
             Document.doc_id == doc_id,
         )
         result = await session.execute(stmt)
@@ -99,7 +82,6 @@ class PostgreSQLVectorStore(VectorStore):
 
         if document is None:
             document = Document(
-                workspace_id=self._workspace_id,
                 doc_id=doc_id,
                 source_type=source_type,
                 source_filename=source_filename,
@@ -123,15 +105,10 @@ class PostgreSQLVectorStore(VectorStore):
     def _record_to_vector_record(self, chunk: DocumentChunk) -> VectorRecord:
         """Convert a DocumentChunk to a VectorRecord.
 
-        The chunk's ``workspace_id`` column is merged into the record metadata
-        (when not already present) so downstream consumers such as citation
-        verification can confirm workspace provenance from search results.
-        The ``document_id`` (UUID) is also included to allow citation verification
+        The ``document_id`` (UUID) is included to allow citation verification
         to check for Rfp association as a defense-in-depth measure.
         """
         metadata = dict(chunk.chunk_metadata or {})
-        if chunk.workspace_id is not None and "workspace_id" not in metadata:
-            metadata["workspace_id"] = str(chunk.workspace_id)
         if chunk.document_id is not None and "document_id" not in metadata:
             metadata["document_id"] = str(chunk.document_id)
         return VectorRecord(
@@ -190,7 +167,6 @@ class PostgreSQLVectorStore(VectorStore):
                     chunk_index = record.metadata.get("chunk_index", 0)
                     chunk = DocumentChunk(
                         document_id=document.id,
-                        workspace_id=self._workspace_id,
                         chunk_index=chunk_index,
                         text=record.text,
                         embedding=record.embedding,
@@ -206,7 +182,7 @@ class PostgreSQLVectorStore(VectorStore):
     ) -> List[SearchResult]:
         """Search for the top-k most similar records using pgvector cosine similarity.
 
-        Results are scoped to this store's workspace. When ``source_type`` is
+        When ``source_type`` is
         set, results are additionally restricted to documents of that category
         so requirement drafting never retrieves RFP source passages.
         """
@@ -228,7 +204,6 @@ class PostgreSQLVectorStore(VectorStore):
                 )
                 .join(Document, DocumentChunk.document_id == Document.id)
                 .where(
-                    Document.workspace_id == self._workspace_id,
                     Document.lifecycle_status == "active",
                     Document.source_type == "company_knowledge",
                     ~Document.id.in_(
@@ -264,10 +239,7 @@ class PostgreSQLVectorStore(VectorStore):
             return search_results
 
     async def delete_by_metadata(self, metadata_filter: dict[str, Any]) -> int:
-        """Delete records matching a metadata filter asynchronously.
-
-        Deletions are scoped to this store's workspace.
-        """
+        """Delete records matching a metadata filter asynchronously."""
         if not metadata_filter:
             return 0
 
@@ -275,9 +247,8 @@ class PostgreSQLVectorStore(VectorStore):
 
         async with self._session_factory() as session:
             if doc_id:
-                # Fast path: delete by doc_id within this workspace.
+                # Fast path: delete by doc_id.
                 stmt = select(Document).where(
-                    Document.workspace_id == self._workspace_id,
                     Document.doc_id == doc_id,
                 )
                 result = await session.execute(stmt)
@@ -295,12 +266,8 @@ class PostgreSQLVectorStore(VectorStore):
                 await session.commit()
                 return deleted_count
             else:
-                # Slow path: scan all chunks for the workspace and filter by metadata.
-                stmt = (
-                    select(DocumentChunk)
-                    .join(Document, DocumentChunk.document_id == Document.id)
-                    .where(Document.workspace_id == self._workspace_id)
-                )
+                # Slow path: scan all chunks and filter by metadata.
+                stmt = select(DocumentChunk)
                 result = await session.execute(stmt)
                 chunks = result.scalars().all()
 
@@ -317,63 +284,38 @@ class PostgreSQLVectorStore(VectorStore):
                 return deleted
 
     async def clear(self) -> None:
-        """Remove all records for the current workspace asynchronously."""
+        """Remove all records asynchronously."""
         async with self._session_factory() as session:
-            # Delete all chunks for workspace's documents
-            stmt = delete(DocumentChunk).where(
-                DocumentChunk.document_id.in_(
-                    select(Document.id).where(
-                        Document.workspace_id == self._workspace_id
-                    )
-                )
-            )
-            await session.execute(stmt)
+            # Delete all chunks
+            await session.execute(delete(DocumentChunk))
 
             # Optionally delete documents too
-            doc_delete_stmt = delete(Document).where(
-                Document.workspace_id == self._workspace_id
-            )
-            await session.execute(doc_delete_stmt)
+            await session.execute(delete(Document))
 
             await session.commit()
 
     async def count(self) -> int:
-        """Return the number of records for the current workspace asynchronously."""
+        """Return the number of records asynchronously."""
         async with self._session_factory() as session:
-            stmt = select(func.count(DocumentChunk.id)).where(
-                DocumentChunk.document_id.in_(
-                    select(Document.id).where(
-                        Document.workspace_id == self._workspace_id
-                    )
-                )
-            )
+            stmt = select(func.count(DocumentChunk.id))
             result = await session.execute(stmt)
             return result.scalar() or 0
 
     # --- Document query operations (list / get / get-chunks) ---
 
-    async def list_documents(
-        self, workspace_id: Optional[str] = None
-    ) -> List[dict]:
-        """List ingested documents in this workspace."""
-        
-        target_workspace = self._workspace_id
-        
-        if workspace_id is not None:
-            if isinstance(workspace_id, uuid.UUID):
-                target_workspace = workspace_id
-            else:
-                target_workspace = uuid.UUID(workspace_id)
-
+    async def list_documents(self) -> List[dict]:
+        """List ingested documents."""
         async with self._session_factory() as session:
             stmt = (
                 select(DocumentChunk)
                 .join(Document, DocumentChunk.document_id == Document.id)
                 .options(selectinload(DocumentChunk.document))
                 .where(
-                    Document.workspace_id == target_workspace,
                     Document.lifecycle_status == "active",
-                    Document.source_type == "company_knowledge"
+                    Document.source_type == "company_knowledge",
+                    ~Document.id.in_(
+                        select(Rfp.document_id).where(Rfp.document_id.is_not(None))
+                    ),
                 )
                 .order_by(DocumentChunk.chunk_index)
             )
@@ -383,23 +325,15 @@ class PostgreSQLVectorStore(VectorStore):
         return _summarize_chunks(chunks)
 
     async def get_document(
-        self, doc_id: str, workspace_id: Optional[str] = None
+        self, doc_id: str
     ) -> Optional[dict]:
-        """Get metadata for a single document within this workspace."""
-        target_workspace = self._workspace_id
-        if workspace_id is not None:
-            if isinstance(workspace_id, uuid.UUID):
-                target_workspace = workspace_id
-            else:
-                target_workspace = uuid.UUID(workspace_id)
-
+        """Get metadata for a single document."""
         async with self._session_factory() as session:
             stmt = (
                 select(DocumentChunk)
                 .join(Document, DocumentChunk.document_id == Document.id)
                 .options(selectinload(DocumentChunk.document))
                 .where(
-                    Document.workspace_id == target_workspace,
                     Document.doc_id == doc_id,
                     Document.lifecycle_status == "active",
                     Document.source_type == "company_knowledge",
@@ -419,23 +353,15 @@ class PostgreSQLVectorStore(VectorStore):
         return None
 
     async def get_document_chunks(
-        self, doc_id: str, workspace_id: Optional[str] = None
+        self, doc_id: str
     ) -> List[dict]:
         """Get all chunks for a document with their source references."""
-        target_workspace = self._workspace_id
-        if workspace_id is not None:
-            if isinstance(workspace_id, uuid.UUID):
-                target_workspace = workspace_id
-            else:
-                target_workspace = uuid.UUID(workspace_id)
-
         async with self._session_factory() as session:
             stmt = (
                 select(DocumentChunk)
                 .join(Document, DocumentChunk.document_id == Document.id)
                 .options(selectinload(DocumentChunk.document))
                 .where(
-                    Document.workspace_id == target_workspace,
                     Document.doc_id == doc_id,
                     Document.lifecycle_status == "active",
                     Document.source_type == "company_knowledge",
@@ -466,7 +392,6 @@ class PostgreSQLVectorStore(VectorStore):
                 "source_filename": chunk.document.source_filename if chunk.document else chunk.chunk_metadata.get(
                     "source_filename"
                 ),
-                "workspace_id": chunk.chunk_metadata.get("workspace_id"),
                 "metadata": chunk.chunk_metadata,
             }
             for chunk in chunks
