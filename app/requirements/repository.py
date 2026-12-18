@@ -28,6 +28,7 @@ from app.requirements.extraction import ExtractedRequirement
 from app.requirements.schema import (
     ExtractionRunRecord,
     RequirementRecord,
+    SourceRef,
 )
 
 
@@ -140,7 +141,12 @@ def _req_to_record(req: Requirement) -> RequirementRecord:
         character_end=req.character_end,
         modality=req.modality,
         category=req.category,
+        item_type=req.item_type,
         cross_references=list(req.cross_references or []),
+        source_references=[
+            SourceRef(**ref) if isinstance(ref, dict) else ref
+            for ref in (req.source_references or [])
+        ],
         confidence=req.confidence,
         uncertainty_notes=list(req.uncertainty_notes or []),
         extraction_method=req.extraction_method,
@@ -224,7 +230,12 @@ class PostgresRequirementRepository(RequirementRepository):
                         character_end=req.character_end,
                         modality=req.modality.value,
                         category=req.category.value,
+                        item_type=getattr(req, "item_type", None),
                         cross_references=list(req.cross_references),
+                        source_references=[
+                            ref.model_dump() if hasattr(ref, "model_dump") else ref
+                            for ref in getattr(req, "source_references", [])
+                        ],
                         confidence=req.confidence,
                         uncertainty_notes=list(req.uncertainty_notes),
                         extraction_method=req.extraction_method,
@@ -470,7 +481,12 @@ class InMemoryRequirementRepository(RequirementRepository):
                 character_end=r.character_end,
                 modality=r.modality,
                 category=r.category,
+                item_type=getattr(r, "item_type", None),
                 cross_references=list(r.cross_references),
+                source_references=[
+                    SourceRef(**ref) if isinstance(ref, dict) else ref
+                    for ref in getattr(r, "source_references", [])
+                ],
                 confidence=r.confidence,
                 uncertainty_notes=list(r.uncertainty_notes),
                 extraction_method=r.extraction_method,

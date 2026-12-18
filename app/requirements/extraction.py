@@ -31,6 +31,7 @@ from app.requirements.classification import (
     classify_by_rules,
     classify_with_llm,
 )
+from app.requirements.schema import SourceRef
 from app.requirements.structured_document import (
     DocumentElement,
     StructuredDocument,
@@ -61,17 +62,26 @@ class ExtractedRequirement(BaseModel):
     section_path: Optional[str] = Field(
         None, description="Dotted section path the requirement appears under"
     )
-    page_number: int = Field(..., description="1-based page number")
-    character_start: int = Field(
-        ..., description="Absolute start offset (inclusive)"
+    page_number: Optional[int] = Field(
+        None, description="1-based page number"
     )
-    character_end: int = Field(
-        ..., description="Absolute end offset (exclusive)"
+    character_start: Optional[int] = Field(
+        None, description="Absolute start offset (inclusive)"
+    )
+    character_end: Optional[int] = Field(
+        None, description="Absolute end offset (exclusive)"
     )
     modality: RequirementModality = Field(..., description="Bindingness")
     category: RequirementCategory = Field(..., description="Category")
+    item_type: Optional[str] = Field(
+        None, description="Type of extracted item: requirement | deliverable | submission_requirement | evaluation_criterion"
+    )
     cross_references: List[str] = Field(
         default_factory=list, description="Referenced sections/ids"
+    )
+    source_references: List[SourceRef] = Field(
+        default_factory=list,
+        description="All source locations where this item appeared",
     )
     confidence: float = Field(..., ge=0.0, le=1.0)
     uncertainty_notes: List[str] = Field(default_factory=list)
