@@ -1,29 +1,36 @@
+import hashlib
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from datetime import UTC, datetime, timedelta
 
 from pypdf import PdfReader
 from sqlalchemy import select, text
 
-from app.ai.factory import get_rfp_provider
 from app.ai.embedding_factory import get_embedding_provider
+from app.ai.factory import get_rfp_provider
 from app.core.database import get_async_session_factory
 from app.models.document import Document
 from app.models.evaluation_run import EvaluationRun
 from app.models.extraction_run import ExtractionRun
 from app.models.rfp import Rfp
+from app.modules.rfp.schema import RFPAnalysis
+from app.modules.rfp.section_extraction import (
+    ExtractedItem,
+    extract_from_sections,
+)
 from app.rag.ingest import (
     build_normalized_text,
     extract_pdf_pages,
 )
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
-from app.requirements.repository import PostgresRequirementRepository
-from app.requirements.service import extract_from_chunks
-from app.modules.rfp.schema import RFPAnalysis
+from app.requirements.classification import RequirementCategory
+from app.requirements.extraction import ExtractedRequirement
 from app.requirements.parsing import reconstruct_pages_from_chunks
-from app.requirements.repository import RequirementRepository
+from app.requirements.repository import (
+    PostgresRequirementRepository,
+    RequirementRepository,
+)
 from app.requirements.schema import (
     RequirementRecord,
 )
@@ -85,6 +92,111 @@ def analyze_text(rfp_text: str) -> RFPAnalysis:
     )
 
 
+def _converted_item_to_requirement(
+    item: ExtractedItem,
+    doc_id: str,
+    extraction_method: str = "llm",
+) -> ExtractedRequirement:
+    """Convert an ExtractedItem to an ExtractedRequirement.
+
+    Mapping:
+    - text -> text
+    - item_type -> item_type.value
+    - category -> RequirementCategory (UNCERTAIN if missing)
+    - modality -> modality
+    - source_section -> section_title
+    - section_path from source_references -> section_path
+    - source_page -> page_number (nullable)
+    - character_start -> character_start (nullable)
+    - character_end -> character_end (nullable)
+    - source_references -> source_references
+    - confidence -> confidence
+    - uncertainty_notes -> uncertainty_notes
+
+    Never invents page numbers or character offsets; nullable fields stay
+    nullable.  Subject-area category is never inferred from item_type.
+    """
+    category = item.category if item.category is not None else RequirementCategory.UNCERTAIN
+
+    # Generate requirement key consistently with existing conventions.
+    # When source attribution is known, use the doc:page:start-end format.
+    # When unknown, fall back to a deterministic hash of the item text.
+    if (
+        item.source_page is not None
+        and item.character_start is not None
+        and item.character_end is not None
+    ):
+        requirement_key = f"{doc_id}:p{item.source_page}:{item.character_start}-{item.character_end}"
+    else:
+        # Fallback identity: hash text plus section context so identical text
+        # in different sections produces different keys.  When no section
+        # context is available at all, identical text will collide — this is
+        # unavoidable without page/offset attribution and is documented below.
+        section_context = item.source_section or ""
+        if not section_context and item.source_references:
+            section_context = item.source_references[0].section_path or ""
+        text_hash = hashlib.sha256(
+            f"{item.text}|{section_context}".encode()
+        ).hexdigest()[:16]
+        requirement_key = f"{doc_id}:unk:{text_hash}"
+
+    # Select primary section attribution from source_references[0] when
+    # available; fall back to item.source_section for title only.
+    section_title = item.source_section
+    section_path = None
+    if item.source_references:
+        ref = item.source_references[0]
+        section_path = ref.section_path
+        if section_title is None:
+            section_title = ref.section_title
+
+    return ExtractedRequirement(
+        requirement_key=requirement_key,
+        text=item.text,
+        section_title=section_title,
+        section_path=section_path,
+        page_number=item.source_page,
+        character_start=item.character_start,
+        character_end=item.character_end,
+        modality=item.modality,
+        category=category,
+        item_type=item.item_type.value,
+        cross_references=[],
+        source_references=list(item.source_references),
+        confidence=item.confidence,
+        uncertainty_notes=list(item.uncertainty_notes),
+        extraction_method=extraction_method,
+    )
+
+
+def _disambiguate_duplicate_keys(
+    requirements: list[ExtractedRequirement],
+) -> list[ExtractedRequirement]:
+    """Ensure requirement keys are unique within one extraction result.
+
+    The first occurrence of each key is preserved unchanged. Subsequent
+    duplicates receive a deterministic order-based suffix (``:2``, ``:3``,
+    ...) so distinct requirements with identical fallback keys do not
+    violate the ``UniqueConstraint(run_id, requirement_key)`` on persistence.
+
+    Disambiguation is deterministic: the same ordered inputs always produce
+    the same keys.  No random IDs or timestamps are used.
+    """
+    seen: dict[str, int] = {}
+    result: list[ExtractedRequirement] = []
+    for req in requirements:
+        key = req.requirement_key
+        count = seen.get(key, 0) + 1
+        seen[key] = count
+        if count == 1:
+            result.append(req)
+        else:
+            result.append(
+                req.model_copy(update={"requirement_key": f"{key}:{count}"})
+            )
+    return result
+
+
 # ---------------------------------------------------------------------------
 # RFP Analyze with Persistence (upload + analyze)
 # ---------------------------------------------------------------------------
@@ -92,7 +204,7 @@ def analyze_text(rfp_text: str) -> RFPAnalysis:
 async def analyze_rfp_async(
     file_path: str,
     source_filename: str,
-) -> tuple[RFPAnalysis, uuid.UUID]:
+) -> tuple[RFPAnalysis, uuid.UUID, str]:
     """Upload, persist, and analyze an RFP document.
 
     This function:
@@ -112,7 +224,7 @@ async def analyze_rfp_async(
         source_filename: Original filename of the uploaded PDF.
 
     Returns:
-        Tuple of (RFPAnalysis, rfp_id).
+        Tuple of (RFPAnalysis, rfp_id, doc_id).
 
     Raises:
         ValueError: If PDF has no extractable text.
@@ -194,49 +306,14 @@ async def analyze_rfp_async(
         await _set_rfp_failed(rfp_id, f"ANALYSIS_FAILED: {exc}")
         raise RuntimeError(f"AI analysis failed: {exc}") from exc
 
-    # --- Step 4: Extract and persist requirements ---
+    # --- Step 4: Extract and persist requirements using section-aware extraction ---
     try:
         repo = PostgresRequirementRepository()
+        provider = get_rfp_provider()
 
-        # Get chunks from the vector store for requirement extraction
-        from app.models.document_chunk import DocumentChunk
-        from app.models.document import Document as DocumentModel
-
-        async with factory() as session:
-            stmt = (
-                select(DocumentChunk)
-                .join(DocumentModel, DocumentChunk.document_id == DocumentModel.id)
-                .where(
-                    DocumentModel.doc_id == doc_id,
-                    DocumentModel.id == doc_db_id,
-                )
-                .order_by(DocumentChunk.chunk_index)
-            )
-            result = await session.execute(stmt)
-            chunks = result.scalars().all()
-
-        if not chunks:
-            await _set_rfp_failed(rfp_id, "NO_CHUNKS_FOUND")
-            raise ValueError("No chunks found after ingestion")
-
-        # Convert chunks to format expected by extract_from_chunks
-        chunk_dicts = [
-            {
-                "chunk_id": str(chunk.id),
-                "doc_id": doc_id,
-                "chunk_index": chunk.chunk_index,
-                "text": chunk.text,
-                "page_number": chunk.chunk_metadata.get("page_number", 1),
-                "character_start": chunk.chunk_metadata.get("character_start"),
-                "character_end": chunk.chunk_metadata.get("character_end"),
-                "source_filename": chunk.chunk_metadata.get("source_filename"),
-            }
-            for chunk in chunks
-        ]
-
-        # Create an ExtractionRun for this analysis attempt
+        # Create an ExtractionRun for this analysis attempt.
         attempt_id = uuid.uuid4()
-        initiated_at = datetime.now(timezone.utc)
+        initiated_at = datetime.now(UTC)
 
         async with factory() as session:
             run = ExtractionRun(
@@ -259,29 +336,63 @@ async def analyze_rfp_async(
                 rfp_db.processing_status = "analyzing"
             await session.commit()
 
-        # Extract requirements using the existing pipeline
-        await extract_from_chunks(
-            doc_id=doc_id,
-            chunks=chunk_dicts,
-            repo=repo,
-            filename=source_filename,
+        # Section-aware extraction using original PDF pages (not RAG chunks).
+        # One LLM call per section; RAG ingestion remains unchanged.
+        section_result = extract_from_sections(
+            pages=pages,
+            provider=provider,
+            document_id=doc_id,
+            page_count=len(pages),
+        )
+
+        # Convert ExtractedItem results to ExtractedRequirement records.
+        # Disambiguate duplicate fallback keys so identical items without
+        # page/offset attribution cannot violate the run-level uniqueness
+        # constraint and fail the entire persistence operation.
+        requirements = _disambiguate_duplicate_keys(
+            [
+                _converted_item_to_requirement(item, doc_id)
+                for item in section_result.items
+            ]
+        )
+
+        # Persist requirements (replaces any prior rows for this run).
+        await repo.save_requirements(
+            str(attempt_id),
+            doc_id,
+            requirements,
             document_id=doc_db_id,
             rfp_id=rfp_id,
-            run_id=str(attempt_id),
         )
+
+        # Handle partial / total section failures explicitly.
+        if section_result.failed_sections > 0 and len(requirements) == 0:
+            # Case D: all extraction units failed.
+            await repo.fail_run(str(attempt_id), list(section_result.warnings))
+            await _set_rfp_failed(
+                rfp_id,
+                "EXTRACTION_FAILED: all sections failed",
+            )
+            raise RuntimeError("Requirement extraction failed: all sections failed")
+
+        # Mark the run as completed with the actual persisted requirement count.
+        await repo.complete_run(str(attempt_id), len(requirements))
 
         # --- Step 5: Mark success and update RFP ---
         await _finalize_rfp_success(
             repo=repo,
             attempt_id=attempt_id,
             initiated_at=initiated_at,
-            requirement_count=len(analysis.requirements),
+            requirement_count=len(requirements),
             rfp_id=rfp_id,
             analysis=analysis,
+            section_result=section_result,
         )
 
     except Exception as exc:
-        # Requirement extraction failed - mark RFP as failed
+        # Requirement extraction failed - mark RFP as failed.
+        # Preserve existing error-handling: do not report completion before
+        # persistence succeeds.
         await _set_rfp_failed(rfp_id, f"EXTRACTION_FAILED: {exc}")
         raise RuntimeError(f"Requirement extraction failed: {exc}") from exc
 
@@ -302,7 +413,7 @@ async def _set_rfp_failed(
             rfp.processing_status = "failed"
             rfp.analysis_metadata = {
                 "error_code": error_code,
-                "failed_at": datetime.now(timezone.utc).isoformat(),
+                "failed_at": datetime.now(UTC).isoformat(),
             }
             rfp.current_attempt_id = None
             await session.commit()
@@ -315,13 +426,13 @@ async def _finalize_rfp_success(
     requirement_count: int,
     rfp_id: uuid.UUID,
     analysis: RFPAnalysis,
+    section_result=None,
 ) -> None:
-    """Mark extraction run as completed and RFP as analyzed."""
-    try:
-        await repo.complete_run(str(attempt_id), requirement_count)
-    except Exception:
-        pass
+    """Mark extraction run as completed and RFP as analyzed.
 
+    ``requirement_count`` is the actual number of persisted requirement
+    records from section-aware extraction, not ``len(analysis.requirements)``.
+    """
     factory = get_async_session_factory()
     async with factory() as session:
         stmt = select(Rfp).where(Rfp.id == rfp_id).with_for_update()
@@ -329,17 +440,27 @@ async def _finalize_rfp_success(
         rfp = result.scalar_one_or_none()
         if rfp and rfp.current_attempt_id == attempt_id:
             rfp.processing_status = "completed"
-            rfp.analysis_metadata = {
+            metadata = {
                 "title": analysis.title,
                 "client": analysis.client,
                 "deadline": analysis.deadline,
                 "budget": analysis.budget,
-                "requirement_count": len(analysis.requirements),
+                "requirement_count": requirement_count,
                 "deliverable_count": len(analysis.deliverables),
                 "evaluation_criteria_count": len(analysis.evaluation_criteria),
-                "submission_requirement_count": len(analysis.submission_requirements),
-                "analyzed_at": datetime.now(timezone.utc).isoformat(),
+                "submission_requirement_count": len(
+                    analysis.submission_requirements
+                ),
+                "analyzed_at": datetime.now(UTC).isoformat(),
             }
+            if section_result is not None:
+                metadata["section_extraction"] = {
+                    "completed_sections": section_result.completed_sections,
+                    "failed_sections": section_result.failed_sections,
+                    "total_sections": section_result.total_sections,
+                    "warnings": list(section_result.warnings),
+                }
+            rfp.analysis_metadata = metadata
             rfp.current_attempt_id = None
             # Update title and issuing_organization from analysis if available
             if analysis.title:
@@ -357,7 +478,7 @@ async def _finalize_rfp_success(
 # RFP resource management (list / get)
 # ---------------------------------------------------------------------------
 
-async def list_rfps() -> List[dict]:
+async def list_rfps() -> list[dict]:
     """List non-trashed, non-permanently-deleted RFPs.
 
     Only RFPs with ``status != "trashed"`` and ``permanently_deleted_at IS NULL``
@@ -397,7 +518,7 @@ async def list_rfps() -> List[dict]:
 
 async def get_rfp(
     rfp_id: uuid.UUID,
-) -> Optional[dict]:
+) -> dict | None:
     """Get RFP detail.
 
     Returns None when no RFP matches the given ID.
@@ -440,7 +561,7 @@ async def get_rfp(
 
 async def trash_rfp(
     rfp_id: uuid.UUID,
-) -> Optional[dict]:
+) -> dict | None:
     """Trash an RFP and synchronize its backing Document lifecycle.
 
     Only an RFP with ``status == "uploaded"`` is eligible for a new Trash
@@ -505,7 +626,7 @@ async def trash_rfp(
         if rfp.status != "uploaded":
             return None
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         rfp.status = "trashed"
         rfp.trashed_at = now
         rfp.retention_expires_at = now + timedelta(days=30)
@@ -535,7 +656,7 @@ async def trash_rfp(
 
 async def restore_rfp(
     rfp_id: uuid.UUID,
-) -> Optional[dict]:
+) -> dict | None:
     """Restore a trashed RFP and synchronize its backing Document lifecycle.
 
     Only an RFP with ``status == "trashed"`` and
@@ -637,7 +758,7 @@ async def restore_rfp(
 
 async def permanently_delete_rfp(
     rfp_id: uuid.UUID,
-) -> Optional[dict]:
+) -> dict | None:
     """Permanently delete a trashed RFP and its backing Document.
 
     Only a trashed RFP that is not already permanently deleted is eligible.
@@ -776,7 +897,7 @@ def analyze_rfp(file_path: str) -> RFPAnalysis:
 
 async def analyze_rfp_by_id(
     rfp_id: uuid.UUID,
-) -> Optional[RFPAnalysis]:
+) -> RFPAnalysis | None:
     """Analyze an existing RFP by its ID using the backing Document content.
 
     Loads the Rfp and its backing Document, validates eligibility,
@@ -807,8 +928,9 @@ async def analyze_rfp_by_id(
         RuntimeError: If AI provider fails.
     """
     from sqlalchemy.orm import selectinload
-    from app.models.document_chunk import DocumentChunk
+
     from app.models.document import Document
+    from app.models.document_chunk import DocumentChunk
 
     factory = get_async_session_factory()
     # Stale "analyzing" recovery threshold: attempts older than 30 minutes
@@ -818,7 +940,7 @@ async def analyze_rfp_by_id(
     # Generate attempt identity up front so it can serve as both the
     # ExtractionRun id and the Rfp.current_attempt_id fencing token.
     attempt_id = uuid.uuid4()
-    initiated_at = datetime.now(timezone.utc)
+    initiated_at = datetime.now(UTC)
 
     # --- Phase 1: Claim the analysis attempt (short transaction, FOR UPDATE) ---
     # Creates the ExtractionRun atomically with the claim so the run exists
@@ -855,7 +977,7 @@ async def analyze_rfp_by_id(
 
         # Concurrency protection: reject if another analysis is actively
         # running (non-stale).  Stale claims are abandoned and reclaimed.
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         stale_threshold = now - timedelta(minutes=STALE_ANALYZING_MINUTES)
         if rfp.processing_status == "analyzing":
             if (
@@ -946,20 +1068,65 @@ async def analyze_rfp_by_id(
                 processing_status="failed",
                 metadata={
                     "error_code": "ANALYSIS_FAILED",
-                    "failed_at": datetime.now(timezone.utc).isoformat(),
+                    "failed_at": datetime.now(UTC).isoformat(),
                 },
             )
             raise
 
-        # --- Phase 4: Structured requirement extraction (reuses claim-time run) ---
+        # --- Phase 4: Section-aware requirement extraction (reuses claim-time run) ---
         try:
-            run_record, requirements, warnings = await extract_from_chunks(
-                doc_id=doc_id,
-                chunks=chunk_dicts,
-                repo=repo,
-                rfp_id=rfp_id,
-                run_id=str(attempt_id),
+            provider = get_rfp_provider()
+
+            # Section-aware extraction using reconstructed pages from stored chunks.
+            # Does NOT re-ingest the PDF or regenerate embeddings.
+            section_result = extract_from_sections(
+                pages=pages,
+                provider=provider,
+                document_id=doc_id,
+                page_count=len(pages),
             )
+
+            # Convert ExtractedItem results to ExtractedRequirement records.
+            # Disambiguate duplicate fallback keys so identical items without
+            # page/offset attribution cannot violate the run-level uniqueness
+            # constraint and fail the entire persistence operation.
+            requirements = _disambiguate_duplicate_keys(
+                [
+                    _converted_item_to_requirement(item, doc_id)
+                    for item in section_result.items
+                ]
+            )
+
+            # Persist requirements (replaces any prior rows for this run).
+            await repo.save_requirements(
+                str(attempt_id),
+                doc_id,
+                requirements,
+                document_id=doc_db_id,
+                rfp_id=rfp_id,
+            )
+
+            # Handle partial / total section failures explicitly.
+            if section_result.failed_sections > 0 and len(requirements) == 0:
+                # Case D: all extraction units failed.
+                await repo.fail_run(str(attempt_id), list(section_result.warnings))
+                async with factory() as session:
+                    stmt = select(Rfp).where(Rfp.id == rfp_id)
+                    result = await session.execute(stmt)
+                    rfp_db = result.scalar_one_or_none()
+                    if rfp_db is not None and rfp_db.current_attempt_id == attempt_id:
+                        rfp_db.processing_status = "failed"
+                        rfp_db.analysis_metadata = {
+                            "error_code": "EXTRACTION_FAILED: all sections failed",
+                            "failed_at": datetime.now(UTC).isoformat(),
+                        }
+                        rfp_db.current_attempt_id = None
+                        await session.commit()
+                raise RuntimeError("Requirement extraction failed: all sections failed")
+
+            # Mark the run as completed with the actual persisted requirement count.
+            await repo.complete_run(str(attempt_id), len(requirements))
+
         except ValueError as exc:
             # Extraction failed after analysis succeeded.
             await _finalize_failed_run(
@@ -975,7 +1142,7 @@ async def analyze_rfp_by_id(
                     rfp_db.processing_status = "failed"
                     rfp_db.analysis_metadata = {
                         "error_code": "EXTRACTION_FAILED",
-                        "failed_at": datetime.now(timezone.utc).isoformat(),
+                        "failed_at": datetime.now(UTC).isoformat(),
                     }
                     rfp_db.current_attempt_id = None
                     await session.commit()
@@ -997,34 +1164,21 @@ async def analyze_rfp_by_id(
             processing_status="failed",
             metadata={
                 "error_code": "ANALYSIS_FAILED",
-                "failed_at": datetime.now(timezone.utc).isoformat(),
+                "failed_at": datetime.now(UTC).isoformat(),
             },
         )
         # Re-raise for controller to handle
         raise
 
     # --- Phase 5: Mark success (ownership-checked finalization) ---
-    await _finalize_successful_run(
-        repo, attempt_id, initiated_at,
-        len(analysis.requirements),
-        rfp_id,
-    )
-    await _set_rfp_status(
-        attempt_id, rfp_id,
-        processing_status="completed",
-        metadata={
-            "title": analysis.title,
-            "client": analysis.client,
-            "deadline": analysis.deadline,
-            "budget": analysis.budget,
-            "requirement_count": len(analysis.requirements),
-            "deliverable_count": len(analysis.deliverables),
-            "evaluation_criteria_count": len(analysis.evaluation_criteria),
-            "submission_requirement_count": len(
-                analysis.submission_requirements
-            ),
-            "analyzed_at": datetime.now(timezone.utc).isoformat(),
-        },
+    await _finalize_rfp_success(
+        repo=repo,
+        attempt_id=attempt_id,
+        initiated_at=initiated_at,
+        requirement_count=len(requirements),
+        rfp_id=rfp_id,
+        analysis=analysis,
+        section_result=section_result,
     )
 
     return analysis
@@ -1033,7 +1187,7 @@ async def analyze_rfp_by_id(
 async def list_requirements_for_rfp(
     rfp_id: uuid.UUID,
     repo: RequirementRepository,
-) -> List[RequirementRecord]:
+) -> list[RequirementRecord]:
     """Return requirements associated with an RFP."""
     return await repo.list_requirements_for_rfp(rfp_id)
 
@@ -1041,7 +1195,7 @@ async def get_requirement_for_rfp(
     rfp_id: uuid.UUID,
     requirement_key: str,
     repo: RequirementRepository,
-) -> Optional[RequirementRecord]:
+) -> RequirementRecord | None:
     """Return a single requirement for an RFP, or ``None``."""
     return await repo.get_requirement_for_rfp(rfp_id, requirement_key)
 
@@ -1049,7 +1203,7 @@ async def _finalize_failed_run(
     repo: PostgresRequirementRepository,
     attempt_id: uuid.UUID,
     initiated_at: datetime,
-    errors: List[str],
+    errors: list[str],
     rfp_id: uuid.UUID,
 ) -> None:
     """Mark the attempt's ExtractionRun as failed if we still own the RFP.
@@ -1087,21 +1241,3 @@ async def _set_rfp_status(
         rfp_db.analysis_metadata = metadata
         rfp_db.current_attempt_id = None
         await session.commit()
-
-async def _finalize_successful_run(
-    repo: PostgresRequirementRepository,
-    attempt_id: uuid.UUID,
-    initiated_at: datetime,
-    requirement_count: int,
-    rfp_id: uuid.UUID,
-) -> None:
-    """Mark the attempt's ExtractionRun as completed if we still own the RFP.
-
-    The run and its requirements were already persisted by ``extract_from_chunks``.
-    This only flips the run status.  RFP status/metadata is set separately by
-    ``_set_rfp_status`` with its own ownership check.
-    """
-    try:
-        await repo.complete_run(str(attempt_id), requirement_count)
-    except Exception:  # noqa: BLE001
-        pass
