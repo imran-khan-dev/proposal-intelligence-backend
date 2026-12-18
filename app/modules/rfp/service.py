@@ -34,6 +34,8 @@ from app.requirements.repository import (
 from app.requirements.schema import (
     RequirementRecord,
 )
+from app.requirements.service import create_requirement_set_from_items
+from app.models.requirement_set import RequirementSet, RequirementSetItem
 
 logger = logging.getLogger(__name__)
 
@@ -471,6 +473,76 @@ async def _finalize_rfp_success(
             if rfp.document:
                 if analysis.title:
                     rfp.document.title = analysis.title
+
+            # --- Create initial RequirementSet v1 if none exists ---
+            # Idempotent: skips if an active set already exists.
+            # Uses the same RFP row lock and transaction as RFP completion.
+            from sqlalchemy import select as _sa_select
+
+            existing_active = await session.execute(
+                _sa_select(RequirementSet).where(
+                    RequirementSet.rfp_id == rfp_id,
+                    RequirementSet.is_active == True,  # noqa: E712
+                )
+            )
+            if existing_active.scalar_one_or_none() is None:
+                # Fetch requirements from this completed extraction run.
+                run_reqs = await session.execute(
+                    _sa_select(Requirement).where(
+                        Requirement.run_id == attempt_id
+                    ).order_by(
+                        Requirement.page_number.nulls_last(),
+                        Requirement.character_start.nulls_last(),
+                    )
+                )
+                run_requirements = run_reqs.scalars().all()
+
+                items = []
+                for pos, req in enumerate(run_requirements):
+                    items.append({
+                        "requirement_key": req.requirement_key,
+                        "text": req.text,
+                        "modality": req.modality,
+                        "category": req.category,
+                        "item_type": req.item_type,
+                        "source_references": (
+                            req.source_references if req.source_references else []
+                        ),
+                        "origin": "ai_extracted",
+                        "source_requirement_id": str(req.id),
+                        "position": pos,
+                        "is_deleted": False,
+                    })
+
+                new_set = RequirementSet(
+                    rfp_id=rfp_id,
+                    version=1,
+                    is_active=True,
+                    source_extraction_run_id=attempt_id,
+                    item_count=len(items),
+                )
+                session.add(new_set)
+                await session.flush()
+                for item_data in items:
+                    item = RequirementSetItem(
+                        requirement_set_id=new_set.id,
+                        requirement_key=item_data["requirement_key"],
+                        text=item_data["text"],
+                        modality=item_data["modality"],
+                        category=item_data["category"],
+                        item_type=item_data.get("item_type"),
+                        source_references=item_data["source_references"],
+                        origin=item_data["origin"],
+                        source_requirement_id=(
+                            uuid.UUID(item_data["source_requirement_id"])
+                            if item_data.get("source_requirement_id")
+                            else None
+                        ),
+                        position=item_data["position"],
+                        is_deleted=item_data["is_deleted"],
+                    )
+                    session.add(item)
+
             await session.commit()
 
 

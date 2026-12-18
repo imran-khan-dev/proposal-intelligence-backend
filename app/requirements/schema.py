@@ -1,6 +1,7 @@
 """Pydantic schemas for the requirements module (API + persistence records)."""
 
-from typing import List, Optional
+from typing import List, Optional, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -164,3 +165,116 @@ class ExtractionRunRecord(BaseModel):
     status: str
     requirement_count: int
     errors: List[str] = Field(default_factory=list)
+
+
+class RequirementSetItemInput(BaseModel):
+    """Input for one item in a bulk save request."""
+
+    requirement_key: str = Field(
+        ...,
+        min_length=1,
+        description="Stable requirement identifier (req-... for AI, usr-... for user-added)",
+    )
+    text: str = Field(
+        ..., min_length=1, description="Requirement text"
+    )
+    modality: RequirementModality = Field(..., description="Bindingness")
+    category: RequirementCategory = Field(..., description="Category")
+    item_type: Optional[str] = Field(
+        None, description="Type of extracted item"
+    )
+    source_references: List[SourceRef] = Field(
+        default_factory=list,
+        description="Source locations where this item appeared",
+    )
+    origin: Literal["ai_extracted", "user_added"] = Field(
+        ...,
+        description="Provenance: ai_extracted or user_added",
+    )
+    source_requirement_id: Optional[UUID] = Field(
+        None,
+        description="Original Requirement row ID (only for ai_extracted items)",
+    )
+    position: int = Field(
+        0, description="Display order position within the set"
+    )
+    is_deleted: bool = Field(
+        False, description="Soft-delete flag (retained in version history)"
+    )
+
+
+class RequirementSetItemResponse(BaseModel):
+    """Response representation of one requirement set item."""
+
+    id: UUID
+    requirement_key: str
+    text: str
+    modality: RequirementModality
+    category: RequirementCategory
+    item_type: Optional[str]
+    source_references: List[SourceRef]
+    origin: str
+    source_requirement_id: Optional[UUID]
+    position: int
+    is_deleted: bool
+    created_at: str
+
+
+class RequirementSetResponse(BaseModel):
+    """Response representation of a requirement set version."""
+
+    requirement_set_id: UUID
+    rfp_id: UUID
+    version: int
+    is_active: bool
+    item_count: int
+    source_extraction_run_id: Optional[UUID]
+    created_at: str
+    items: List[RequirementSetItemResponse] = Field(default_factory=list)
+
+
+class BulkSaveRequest(BaseModel):
+    """Request body for POST /api/rfp/{rfp_id}/requirements:save."""
+
+    expected_version: int = Field(
+        ...,
+        description="Current active set version for optimistic locking",
+    )
+    items: List[RequirementSetItemInput] = Field(
+        ...,
+        min_length=1,
+        description="Complete desired state of the requirement set",
+    )
+
+
+class BulkSaveResponse(BaseModel):
+    """Response body for POST /api/rfp/{rfp_id}/requirements:save."""
+
+    requirement_set_id: UUID
+    rfp_id: UUID
+    version: int
+    is_active: bool
+    item_count: int
+    created_at: str
+    items: List[RequirementSetItemResponse] = Field(default_factory=list)
+
+
+class NoOpSaveResponse(BaseModel):
+    """Response when an identical save creates no new version."""
+
+    requirement_set_id: UUID
+    rfp_id: UUID
+    version: int
+    is_active: bool
+    item_count: int
+    created_at: str
+    no_op: bool = True
+    items: List[RequirementSetItemResponse] = Field(default_factory=list)
+
+
+class ConflictResponse(BaseModel):
+    """Response when expected_version is stale."""
+
+    detail: str
+    current_version: int
+    current_version_id: UUID

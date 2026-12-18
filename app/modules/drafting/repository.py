@@ -40,11 +40,21 @@ class DraftingRepository(ABC):
     @abstractmethod
     async def create_evidence_run(
         self,
-        requirement_id: uuid.UUID,
-        query_text: str,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        query_text: str = "",
         evaluation_run_id: Optional[uuid.UUID] = None,
+        requirement_text_snapshot: Optional[str] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> "EvidenceRetrievalRunRecord":
-        """Create a pending evidence retrieval run."""
+        """Create a pending evidence retrieval run.
+
+        Either ``requirement_id`` or ``requirement_set_item_id`` must be
+        provided.  ``requirement_set_item_id`` is used for new drafts from
+        the active RequirementSet; ``requirement_id`` is kept for backward
+        compatibility with legacy runs.
+        """
         ...
 
     @abstractmethod
@@ -71,9 +81,18 @@ class DraftingRepository(ABC):
 
     @abstractmethod
     async def get_latest_evidence_run(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> Optional["EvidenceRetrievalRunRecord"]:
-        """Get the latest evidence run for a requirement."""
+        """Get the latest evidence run for a requirement or set item.
+
+        When ``requirement_set_id`` and ``requirement_set_version`` are
+        provided, they are validated against the run's stored provenance to
+        prevent cross-version matching.
+        """
         ...
 
     @abstractmethod
@@ -88,9 +107,13 @@ class DraftingRepository(ABC):
     @abstractmethod
     async def create_draft_run(
         self,
-        requirement_id: uuid.UUID,
-        retrieval_run_id: Optional[uuid.UUID],
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        retrieval_run_id: Optional[uuid.UUID] = None,
         evaluation_run_id: Optional[uuid.UUID] = None,
+        requirement_text_snapshot: Optional[str] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> "DraftGenerationRunRecord":
         """Create a pending draft generation run."""
         ...
@@ -118,23 +141,50 @@ class DraftingRepository(ABC):
 
     @abstractmethod
     async def get_latest_draft_run(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> Optional["DraftGenerationRunRecord"]:
-        """Get the latest draft run for a requirement."""
+        """Get the latest draft run for a requirement or set item.
+
+        When ``requirement_set_id`` and ``requirement_set_version`` are
+        provided, they are validated against the run's stored provenance to
+        prevent cross-version matching.
+        """
         ...
 
     @abstractmethod
     async def get_latest_completed_draft_run(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> Optional["DraftGenerationRunRecord"]:
-        """Get the latest completed draft run for a requirement."""
+        """Get the latest completed draft run for a requirement or set item.
+
+        When ``requirement_set_id`` and ``requirement_set_version`` are
+        provided, they are validated against the run's stored provenance to
+        prevent cross-version matching.
+        """
         ...
 
     @abstractmethod
     async def list_draft_runs_for_requirement(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> List["DraftGenerationRunRecord"]:
-        """List all draft runs for a requirement (for history)."""
+        """List all draft runs for a requirement or set item (for history).
+
+        When ``requirement_set_id`` and ``requirement_set_version`` are
+        provided, they are validated against the run's stored provenance to
+        prevent cross-version matching.
+        """
         ...
 
     @abstractmethod
@@ -203,6 +253,10 @@ def _evidence_run_to_record(run: EvidenceRetrievalRun) -> EvidenceRetrievalRunRe
     return EvidenceRetrievalRunRecord(
         run_id=run.id,
         requirement_id=run.requirement_id,
+        requirement_set_item_id=run.requirement_set_item_id,
+        requirement_text_snapshot=run.requirement_text_snapshot,
+        requirement_set_id=run.requirement_set_id,
+        requirement_set_version=run.requirement_set_version,
         query_text=run.query_text,
         status=run.status,
         evidence_count=run.evidence_count,
@@ -236,6 +290,10 @@ def _draft_run_to_record(run: DraftGenerationRun) -> DraftGenerationRunRecord:
     return DraftGenerationRunRecord(
         run_id=run.id,
         requirement_id=run.requirement_id,
+        requirement_set_item_id=run.requirement_set_item_id,
+        requirement_text_snapshot=run.requirement_text_snapshot,
+        requirement_set_id=run.requirement_set_id,
+        requirement_set_version=run.requirement_set_version,
         retrieval_run_id=run.retrieval_run_id,
         draft_answer=run.draft_answer,
         citations=list(run.citations or []),
@@ -271,13 +329,21 @@ class PostgresDraftingRepository(DraftingRepository):
 
     async def create_evidence_run(
         self,
-        requirement_id: uuid.UUID,
-        query_text: str,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        query_text: str = "",
         evaluation_run_id: Optional[uuid.UUID] = None,
+        requirement_text_snapshot: Optional[str] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> EvidenceRetrievalRunRecord:
         async with self._session_factory() as session:
             run = EvidenceRetrievalRun(
                 requirement_id=requirement_id,
+                requirement_set_item_id=requirement_set_item_id,
+                requirement_text_snapshot=requirement_text_snapshot,
+                requirement_set_id=requirement_set_id,
+                requirement_set_version=requirement_set_version,
                 query_text=query_text,
                 status="running",
                 evidence_count=0,
@@ -336,17 +402,45 @@ class PostgresDraftingRepository(DraftingRepository):
             return _evidence_run_to_record(run) if run else None
 
     async def get_latest_evidence_run(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> Optional[EvidenceRetrievalRunRecord]:
         async with self._session_factory() as session:
-            stmt = (
-                select(EvidenceRetrievalRun)
-                .where(
-                    EvidenceRetrievalRun.requirement_id == requirement_id,
+            if requirement_set_item_id is not None:
+                conditions = [
+                    EvidenceRetrievalRun.requirement_set_item_id
+                    == requirement_set_item_id,
+                ]
+                if requirement_set_id is not None:
+                    conditions.append(
+                        EvidenceRetrievalRun.requirement_set_id
+                        == requirement_set_id
+                    )
+                if requirement_set_version is not None:
+                    conditions.append(
+                        EvidenceRetrievalRun.requirement_set_version
+                        == requirement_set_version
+                    )
+                stmt = (
+                    select(EvidenceRetrievalRun)
+                    .where(*conditions)
+                    .order_by(EvidenceRetrievalRun.created_at.desc())
+                    .limit(1)
                 )
-                .order_by(EvidenceRetrievalRun.created_at.desc())
-                .limit(1)
-            )
+            elif requirement_id is not None:
+                stmt = (
+                    select(EvidenceRetrievalRun)
+                    .where(
+                        EvidenceRetrievalRun.requirement_id == requirement_id,
+                    )
+                    .order_by(EvidenceRetrievalRun.created_at.desc())
+                    .limit(1)
+                )
+            else:
+                return None
             result = await session.execute(stmt)
             run = result.scalar_one_or_none()
             return _evidence_run_to_record(run) if run else None
@@ -367,13 +461,21 @@ class PostgresDraftingRepository(DraftingRepository):
 
     async def create_draft_run(
         self,
-        requirement_id: uuid.UUID,
-        retrieval_run_id: Optional[uuid.UUID],
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        retrieval_run_id: Optional[uuid.UUID] = None,
         evaluation_run_id: Optional[uuid.UUID] = None,
+        requirement_text_snapshot: Optional[str] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> DraftGenerationRunRecord:
         async with self._session_factory() as session:
             run = DraftGenerationRun(
                 requirement_id=requirement_id,
+                requirement_set_item_id=requirement_set_item_id,
+                requirement_text_snapshot=requirement_text_snapshot,
+                requirement_set_id=requirement_set_id,
+                requirement_set_version=requirement_set_version,
                 retrieval_run_id=retrieval_run_id,
                 evaluation_run_id=evaluation_run_id,
                 status="running",
@@ -435,55 +537,145 @@ class PostgresDraftingRepository(DraftingRepository):
             return _draft_run_to_record(run) if run else None
 
     async def get_latest_draft_run(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> Optional[DraftGenerationRunRecord]:
         async with self._session_factory() as session:
-            stmt = (
-                select(DraftGenerationRun)
-                .where(
-                    DraftGenerationRun.requirement_id == requirement_id,
+            if requirement_set_item_id is not None:
+                conditions = [
+                    DraftGenerationRun.requirement_set_item_id
+                    == requirement_set_item_id,
+                ]
+                if requirement_set_id is not None:
+                    conditions.append(
+                        DraftGenerationRun.requirement_set_id
+                        == requirement_set_id
+                    )
+                if requirement_set_version is not None:
+                    conditions.append(
+                        DraftGenerationRun.requirement_set_version
+                        == requirement_set_version
+                    )
+                stmt = (
+                    select(DraftGenerationRun)
+                    .where(*conditions)
+                    .order_by(
+                        DraftGenerationRun.created_at.desc().nullslast(),
+                        DraftGenerationRun.id.desc(),
+                    )
+                    .limit(1)
                 )
-                .order_by(
-                    DraftGenerationRun.created_at.desc().nullslast(),
-                    DraftGenerationRun.id.desc(),
+            elif requirement_id is not None:
+                stmt = (
+                    select(DraftGenerationRun)
+                    .where(
+                        DraftGenerationRun.requirement_id == requirement_id,
+                    )
+                    .order_by(
+                        DraftGenerationRun.created_at.desc().nullslast(),
+                        DraftGenerationRun.id.desc(),
+                    )
+                    .limit(1)
                 )
-                .limit(1)
-            )
+            else:
+                return None
             result = await session.execute(stmt)
             run = result.scalar_one_or_none()
             return _draft_run_to_record(run) if run else None
 
     async def get_latest_completed_draft_run(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> Optional[DraftGenerationRunRecord]:
         async with self._session_factory() as session:
-            stmt = (
-                select(DraftGenerationRun)
-                .where(
-                    DraftGenerationRun.requirement_id == requirement_id,
+            if requirement_set_item_id is not None:
+                conditions = [
+                    DraftGenerationRun.requirement_set_item_id
+                    == requirement_set_item_id,
                     DraftGenerationRun.status == "completed",
+                ]
+                if requirement_set_id is not None:
+                    conditions.append(
+                        DraftGenerationRun.requirement_set_id
+                        == requirement_set_id
+                    )
+                if requirement_set_version is not None:
+                    conditions.append(
+                        DraftGenerationRun.requirement_set_version
+                        == requirement_set_version
+                    )
+                stmt = (
+                    select(DraftGenerationRun)
+                    .where(*conditions)
+                    .order_by(
+                        DraftGenerationRun.created_at.desc().nullslast(),
+                        DraftGenerationRun.id.desc(),
+                    )
+                    .limit(1)
                 )
-                .order_by(
-                    DraftGenerationRun.created_at.desc().nullslast(),
-                    DraftGenerationRun.id.desc(),
+            elif requirement_id is not None:
+                stmt = (
+                    select(DraftGenerationRun)
+                    .where(
+                        DraftGenerationRun.requirement_id == requirement_id,
+                        DraftGenerationRun.status == "completed",
+                    )
+                    .order_by(
+                        DraftGenerationRun.created_at.desc().nullslast(),
+                        DraftGenerationRun.id.desc(),
+                    )
+                    .limit(1)
                 )
-                .limit(1)
-            )
+            else:
+                return None
             result = await session.execute(stmt)
             run = result.scalar_one_or_none()
             return _draft_run_to_record(run) if run else None
 
     async def list_draft_runs_for_requirement(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> List[DraftGenerationRunRecord]:
         async with self._session_factory() as session:
-            stmt = (
-                select(DraftGenerationRun)
-                .where(
-                    DraftGenerationRun.requirement_id == requirement_id,
+            if requirement_set_item_id is not None:
+                conditions = [
+                    DraftGenerationRun.requirement_set_item_id
+                    == requirement_set_item_id,
+                ]
+                if requirement_set_id is not None:
+                    conditions.append(
+                        DraftGenerationRun.requirement_set_id
+                        == requirement_set_id
+                    )
+                if requirement_set_version is not None:
+                    conditions.append(
+                        DraftGenerationRun.requirement_set_version
+                        == requirement_set_version
+                    )
+                stmt = (
+                    select(DraftGenerationRun)
+                    .where(*conditions)
+                    .order_by(DraftGenerationRun.created_at.desc())
                 )
-                .order_by(DraftGenerationRun.created_at.desc())
-            )
+            elif requirement_id is not None:
+                stmt = (
+                    select(DraftGenerationRun)
+                    .where(
+                        DraftGenerationRun.requirement_id == requirement_id,
+                    )
+                    .order_by(DraftGenerationRun.created_at.desc())
+                )
+            else:
+                return []
             result = await session.execute(stmt)
             return [_draft_run_to_record(r) for r in result.scalars().all()]
 
@@ -517,14 +709,22 @@ class InMemoryDraftingRepository(DraftingRepository):
 
     async def create_evidence_run(
         self,
-        requirement_id: uuid.UUID,
-        query_text: str,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        query_text: str = "",
         evaluation_run_id: Optional[uuid.UUID] = None,
+        requirement_text_snapshot: Optional[str] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> EvidenceRetrievalRunRecord:
         run_id = uuid.uuid4()
         record = EvidenceRetrievalRunRecord(
             run_id=run_id,
             requirement_id=requirement_id,
+            requirement_set_item_id=requirement_set_item_id,
+            requirement_text_snapshot=requirement_text_snapshot,
+            requirement_set_id=requirement_set_id,
+            requirement_set_version=requirement_set_version,
             query_text=query_text,
             status="running",
             evidence_count=0,
@@ -581,12 +781,43 @@ class InMemoryDraftingRepository(DraftingRepository):
         return self._evidence_runs.get(run_id)
 
     async def get_latest_evidence_run(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> Optional[EvidenceRetrievalRunRecord]:
-        for run in reversed(list(self._evidence_runs.values())):
-            if run.requirement_id == requirement_id:
-                return run
-        return None
+        matching = []
+        for run in self._evidence_runs.values():
+            if requirement_set_item_id is not None:
+                if (
+                    run.requirement_set_item_id == requirement_set_item_id
+                    and (
+                        requirement_set_id is None
+                        or run.requirement_set_id == requirement_set_id
+                    )
+                    and (
+                        requirement_set_version is None
+                        or run.requirement_set_version == requirement_set_version
+                    )
+                ):
+                    matching.append(run)
+            elif requirement_id is not None:
+                if run.requirement_id == requirement_id:
+                    matching.append(run)
+        if not matching:
+            return None
+        def _normalize(dt):
+            if dt is None:
+                return datetime.min.replace(tzinfo=timezone.utc)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        matching.sort(
+            key=lambda r: _normalize(r.created_at),
+            reverse=True,
+        )
+        return matching[0]
 
     async def list_evidence_for_run(
         self, run_id: uuid.UUID
@@ -597,14 +828,22 @@ class InMemoryDraftingRepository(DraftingRepository):
 
     async def create_draft_run(
         self,
-        requirement_id: uuid.UUID,
-        retrieval_run_id: Optional[uuid.UUID],
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        retrieval_run_id: Optional[uuid.UUID] = None,
         evaluation_run_id: Optional[uuid.UUID] = None,
+        requirement_text_snapshot: Optional[str] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> DraftGenerationRunRecord:
         run_id = uuid.uuid4()
         record = DraftGenerationRunRecord(
             run_id=run_id,
             requirement_id=requirement_id,
+            requirement_set_item_id=requirement_set_item_id,
+            requirement_text_snapshot=requirement_text_snapshot,
+            requirement_set_id=requirement_set_id,
+            requirement_set_version=requirement_set_version,
             retrieval_run_id=retrieval_run_id,
             evaluation_run_id=evaluation_run_id,
             status="running",
@@ -615,7 +854,6 @@ class InMemoryDraftingRepository(DraftingRepository):
             uncertainty_notes=[],
             compliance_status=None,
             compliance_rationale=None,
-            # User's manually edited answer (separate from AI-generated draft_answer).
             edited_answer=None,
             errors=[],
             created_at=datetime.now(),
@@ -664,17 +902,32 @@ class InMemoryDraftingRepository(DraftingRepository):
         return self._draft_runs.get(run_id)
 
     async def get_latest_draft_run(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> Optional[DraftGenerationRunRecord]:
         # Filter and sort by created_at DESC, then run_id DESC (tie-breaker)
         # This matches PostgreSQL ordering contract.
-        matching = [
-            run
-            for run in self._draft_runs.values()
-            if (
-                run.requirement_id == requirement_id
-            )
-        ]
+        matching = []
+        for run in self._draft_runs.values():
+            if requirement_set_item_id is not None:
+                if (
+                    run.requirement_set_item_id == requirement_set_item_id
+                    and (
+                        requirement_set_id is None
+                        or run.requirement_set_id == requirement_set_id
+                    )
+                    and (
+                        requirement_set_version is None
+                        or run.requirement_set_version == requirement_set_version
+                    )
+                ):
+                    matching.append(run)
+            elif requirement_id is not None:
+                if run.requirement_id == requirement_id:
+                    matching.append(run)
         if not matching:
             return None
         # Use timezone-aware minimum datetime for null handling
@@ -695,18 +948,36 @@ class InMemoryDraftingRepository(DraftingRepository):
         return matching[0]
 
     async def get_latest_completed_draft_run(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> Optional[DraftGenerationRunRecord]:
         # Filter and sort by created_at DESC, then run_id DESC (tie-breaker)
         # This matches PostgreSQL ordering contract.
-        matching = [
-            run
-            for run in self._draft_runs.values()
-            if (
-                run.requirement_id == requirement_id
-                and run.status == "completed"
-            )
-        ]
+        matching = []
+        for run in self._draft_runs.values():
+            if requirement_set_item_id is not None:
+                if (
+                    run.requirement_set_item_id == requirement_set_item_id
+                    and run.status == "completed"
+                    and (
+                        requirement_set_id is None
+                        or run.requirement_set_id == requirement_set_id
+                    )
+                    and (
+                        requirement_set_version is None
+                        or run.requirement_set_version == requirement_set_version
+                    )
+                ):
+                    matching.append(run)
+            elif requirement_id is not None:
+                if (
+                    run.requirement_id == requirement_id
+                    and run.status == "completed"
+                ):
+                    matching.append(run)
         if not matching:
             return None
         # Use timezone-aware minimum datetime for null handling
@@ -727,12 +998,31 @@ class InMemoryDraftingRepository(DraftingRepository):
         return matching[0]
 
     async def list_draft_runs_for_requirement(
-        self, requirement_id: uuid.UUID
+        self,
+        requirement_id: Optional[uuid.UUID] = None,
+        requirement_set_item_id: Optional[uuid.UUID] = None,
+        requirement_set_id: Optional[uuid.UUID] = None,
+        requirement_set_version: Optional[int] = None,
     ) -> List[DraftGenerationRunRecord]:
-        return [
-            r for r in self._draft_runs.values()
-            if r.requirement_id == requirement_id
-        ]
+        result = []
+        for r in self._draft_runs.values():
+            if requirement_set_item_id is not None:
+                if (
+                    r.requirement_set_item_id == requirement_set_item_id
+                    and (
+                        requirement_set_id is None
+                        or r.requirement_set_id == requirement_set_id
+                    )
+                    and (
+                        requirement_set_version is None
+                        or r.requirement_set_version == requirement_set_version
+                    )
+                ):
+                    result.append(r)
+            elif requirement_id is not None:
+                if r.requirement_id == requirement_id:
+                    result.append(r)
+        return result
 
     async def update_edited_answer(
         self,

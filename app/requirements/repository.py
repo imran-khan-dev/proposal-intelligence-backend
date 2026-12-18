@@ -18,12 +18,15 @@ import uuid
 from abc import ABC, abstractmethod
 from typing import List, Optional
 
+import sqlalchemy as sa
 from sqlalchemy import select
 
 from app.core.database import get_async_session_factory
 from app.models.document import Document
 from app.models.extraction_run import ExtractionRun
 from app.models.requirement import Requirement
+from app.models.requirement_set import RequirementSet, RequirementSetItem
+from app.models.rfp import Rfp
 from app.requirements.extraction import ExtractedRequirement
 from app.requirements.schema import (
     ExtractionRunRecord,
@@ -117,6 +120,53 @@ class RequirementRepository(ABC):
         """Return a single requirement for an RFP, or ``None``."""
         ...
 
+    # --- RequirementSet management ---
+
+    @abstractmethod
+    async def create_requirement_set(
+        self,
+        rfp_id: uuid.UUID,
+        version: int,
+        items: List[dict],
+        source_extraction_run_id: Optional[uuid.UUID] = None,
+        is_active: bool = False,
+    ) -> dict:
+        """Create a new RequirementSet with its items.
+
+        Returns a dict with the set fields and a list of item dicts.
+        """
+        ...
+
+    @abstractmethod
+    async def get_active_requirement_set(
+        self, rfp_id: uuid.UUID
+    ) -> Optional[dict]:
+        """Return the active RequirementSet for an RFP, or None."""
+        ...
+
+    @abstractmethod
+    async def get_requirement_set_version(
+        self, rfp_id: uuid.UUID, version: int
+    ) -> Optional[dict]:
+        """Return a specific RequirementSet version for an RFP, or None."""
+        ...
+
+    @abstractmethod
+    async def bulk_save_requirements(
+        self,
+        rfp_id: uuid.UUID,
+        expected_version: int,
+        items: List[dict],
+    ) -> dict:
+        """Atomically save a complete requirement set as a new version.
+
+        Creates the new set as inactive, inserts items, deactivates the old
+        active set, then activates the new set in the same transaction.
+        Returns the saved set dict.
+        """
+        ...
+
+
 
 def _run_to_record(run: ExtractionRun) -> ExtractionRunRecord:
     return ExtractionRunRecord(
@@ -151,6 +201,45 @@ def _req_to_record(req: Requirement) -> RequirementRecord:
         uncertainty_notes=list(req.uncertainty_notes or []),
         extraction_method=req.extraction_method,
     )
+
+
+def _req_set_to_dict(rs: RequirementSet) -> dict:
+    return {
+        "requirement_set_id": str(rs.id),
+        "rfp_id": str(rs.rfp_id),
+        "version": rs.version,
+        "is_active": rs.is_active,
+        "item_count": rs.item_count,
+        "source_extraction_run_id": (
+            str(rs.source_extraction_run_id)
+            if rs.source_extraction_run_id is not None
+            else None
+        ),
+        "created_at": rs.created_at.isoformat(),
+    }
+
+
+def _req_set_item_to_dict(item: RequirementSetItem) -> dict:
+    return {
+        "id": str(item.id),
+        "requirement_key": item.requirement_key,
+        "text": item.text,
+        "modality": item.modality,
+        "category": item.category,
+        "item_type": item.item_type,
+        "source_references": (
+            [SourceRef(**ref) if isinstance(ref, dict) else ref for ref in (item.source_references or [])]
+        ),
+        "origin": item.origin,
+        "source_requirement_id": (
+            str(item.source_requirement_id)
+            if item.source_requirement_id is not None
+            else None
+        ),
+        "position": item.position,
+        "is_deleted": item.is_deleted,
+        "created_at": item.created_at.isoformat(),
+    }
 
 
 class PostgresRequirementRepository(RequirementRepository):
@@ -429,6 +518,181 @@ class PostgresRequirementRepository(RequirementRepository):
         result = await session.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def create_requirement_set(
+        self,
+        rfp_id: uuid.UUID,
+        version: int,
+        items: List[dict],
+        source_extraction_run_id: Optional[uuid.UUID] = None,
+        is_active: bool = False,
+    ) -> dict:
+        async with self._session_factory() as session:
+            req_set = RequirementSet(
+                rfp_id=rfp_id,
+                version=version,
+                is_active=is_active,
+                source_extraction_run_id=source_extraction_run_id,
+                item_count=len(items),
+            )
+            session.add(req_set)
+            await session.flush()
+            for item_data in items:
+                item = RequirementSetItem(
+                    requirement_set_id=req_set.id,
+                    requirement_key=item_data["requirement_key"],
+                    text=item_data["text"],
+                    modality=item_data["modality"],
+                    category=item_data["category"],
+                    item_type=item_data.get("item_type"),
+                    source_references=item_data.get("source_references", []),
+                    origin=item_data["origin"],
+                    source_requirement_id=item_data.get("source_requirement_id"),
+                    position=item_data.get("position", 0),
+                    is_deleted=item_data.get("is_deleted", False),
+                )
+                session.add(item)
+            await session.commit()
+            await session.refresh(req_set)
+            result = _req_set_to_dict(req_set)
+            result["items"] = [
+                _req_set_item_to_dict(item) for item in req_set.items
+            ]
+            return result
+
+    async def get_active_requirement_set(
+        self, rfp_id: uuid.UUID
+    ) -> Optional[dict]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(RequirementSet)
+                .options(
+                    sa.orm.selectinload(RequirementSet.items)
+                )
+                .where(
+                    RequirementSet.rfp_id == rfp_id,
+                    RequirementSet.is_active == True,  # noqa: E712
+                )
+            )
+            result = await session.execute(stmt)
+            req_set = result.scalar_one_or_none()
+            if req_set is None:
+                return None
+            result_dict = _req_set_to_dict(req_set)
+            result_dict["items"] = [
+                _req_set_item_to_dict(item) for item in req_set.items
+            ]
+            return result_dict
+
+    async def get_requirement_set_version(
+        self, rfp_id: uuid.UUID, version: int
+    ) -> Optional[dict]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(RequirementSet)
+                .options(
+                    sa.orm.selectinload(RequirementSet.items)
+                )
+                .where(
+                    RequirementSet.rfp_id == rfp_id,
+                    RequirementSet.version == version,
+                )
+            )
+            result = await session.execute(stmt)
+            req_set = result.scalar_one_or_none()
+            if req_set is None:
+                return None
+            result_dict = _req_set_to_dict(req_set)
+            result_dict["items"] = [
+                _req_set_item_to_dict(item) for item in req_set.items
+            ]
+            return result_dict
+
+    async def bulk_save_requirements(
+        self,
+        rfp_id: uuid.UUID,
+        expected_version: int,
+        items: List[dict],
+    ) -> dict:
+        async with self._session_factory() as session:
+            # Lock the RFP row to serialize concurrent saves.
+            stmt_rfp = select(Rfp).where(Rfp.id == rfp_id).with_for_update()
+            result_rfp = await session.execute(stmt_rfp)
+            rfp = result_rfp.scalar_one_or_none()
+            if rfp is None:
+                raise ValueError(f"RFP '{rfp_id}' not found")
+
+            # Lock the current active set and validate expected_version.
+            stmt_active = (
+                select(RequirementSet)
+                .where(
+                    RequirementSet.rfp_id == rfp_id,
+                    RequirementSet.is_active == True,  # noqa: E712
+                )
+                .with_for_update()
+            )
+            result_active = await session.execute(stmt_active)
+            active_set = result_active.scalar_one_or_none()
+
+            if active_set is not None:
+                if active_set.version != expected_version:
+                    raise ValueError(
+                        f"Stale expected_version {expected_version}; "
+                        f"current active version is {active_set.version}"
+                    )
+            else:
+                # No active set exists; expected_version should be 0
+                # (or the caller is creating the first version).
+                if expected_version != 0:
+                    raise ValueError(
+                        f"No active requirement set exists for RFP '{rfp_id}'; "
+                        f"expected_version must be 0, got {expected_version}"
+                    )
+
+            # Create the new set as inactive first (avoids partial unique
+            # index violation while the old active set is still active).
+            new_version = (active_set.version if active_set else 0) + 1
+            new_set = RequirementSet(
+                rfp_id=rfp_id,
+                version=new_version,
+                is_active=False,
+                item_count=len(items),
+            )
+            session.add(new_set)
+            await session.flush()
+
+            # Insert all items for the new (inactive) set.
+            for item_data in items:
+                item = RequirementSetItem(
+                    requirement_set_id=new_set.id,
+                    requirement_key=item_data["requirement_key"],
+                    text=item_data["text"],
+                    modality=item_data["modality"],
+                    category=item_data["category"],
+                    item_type=item_data.get("item_type"),
+                    source_references=item_data.get("source_references", []),
+                    origin=item_data["origin"],
+                    source_requirement_id=item_data.get("source_requirement_id"),
+                    position=item_data.get("position", 0),
+                    is_deleted=item_data.get("is_deleted", False),
+                )
+                session.add(item)
+
+            # Deactivate the old active set (if any).
+            if active_set is not None:
+                active_set.is_active = False
+
+            # Activate the new set.
+            new_set.is_active = True
+
+            await session.commit()
+            await session.refresh(new_set)
+
+            result = _req_set_to_dict(new_set)
+            result["items"] = [
+                _req_set_item_to_dict(item) for item in new_set.items
+            ]
+            return result
+
 
 class InMemoryRequirementRepository(RequirementRepository):
     """Deterministic in-memory repository for tests."""
@@ -439,6 +703,10 @@ class InMemoryRequirementRepository(RequirementRepository):
         self._run_rfp_ids: dict[str, Optional[uuid.UUID]] = {}
         self._run_initiated_at: dict[str, datetime] = {}
         self._requirements: dict[str, List[RequirementRecord]] = {}
+        self._requirement_sets: dict[str, dict] = {}  # set_id -> set dict
+        self._requirement_set_items: dict[str, List[dict]] = {}  # set_id -> items
+        self._rfp_active_set_id: dict[uuid.UUID, str] = {}  # rfp_id -> active set_id
+        self._rfp_set_versions: dict[uuid.UUID, int] = {}  # rfp_id -> latest version
 
     async def create_run(
         self,
@@ -605,3 +873,124 @@ class InMemoryRequirementRepository(RequirementRepository):
             reverse=True,
         )
         return candidates[0][0]
+
+    async def create_requirement_set(
+        self,
+        rfp_id: uuid.UUID,
+        version: int,
+        items: List[dict],
+        source_extraction_run_id: Optional[uuid.UUID] = None,
+        is_active: bool = False,
+    ) -> dict:
+        set_id = str(uuid.uuid4())
+        set_dict = {
+            "requirement_set_id": set_id,
+            "rfp_id": str(rfp_id),
+            "version": version,
+            "is_active": is_active,
+            "item_count": len(items),
+            "source_extraction_run_id": (
+                str(source_extraction_run_id)
+                if source_extraction_run_id is not None
+                else None
+            ),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._requirement_sets[set_id] = set_dict
+        # Assign stable IDs to items so they can be referenced in responses.
+        items_with_ids = []
+        for item_data in items:
+            item_dict = dict(item_data)
+            if "id" not in item_dict:
+                item_dict["id"] = str(uuid.uuid4())
+            items_with_ids.append(item_dict)
+        self._requirement_set_items[set_id] = items_with_ids
+        if is_active:
+            self._rfp_active_set_id[rfp_id] = set_id
+        self._rfp_set_versions[rfp_id] = version
+        set_dict["items"] = list(items_with_ids)
+        return set_dict
+
+    async def get_active_requirement_set(
+        self, rfp_id: uuid.UUID
+    ) -> Optional[dict]:
+        set_id = self._rfp_active_set_id.get(rfp_id)
+        if set_id is None:
+            return None
+        set_dict = self._requirement_sets.get(set_id)
+        if set_dict is None:
+            return None
+        result = dict(set_dict)
+        result["items"] = list(self._requirement_set_items.get(set_id, []))
+        return result
+
+    async def get_requirement_set_version(
+        self, rfp_id: uuid.UUID, version: int
+    ) -> Optional[dict]:
+        for set_dict in self._requirement_sets.values():
+            if (
+                set_dict["rfp_id"] == str(rfp_id)
+                and set_dict["version"] == version
+            ):
+                result = dict(set_dict)
+                result["items"] = list(
+                    self._requirement_set_items.get(result["requirement_set_id"], [])
+                )
+                return result
+        return None
+
+    async def bulk_save_requirements(
+        self,
+        rfp_id: uuid.UUID,
+        expected_version: int,
+        items: List[dict],
+    ) -> dict:
+        active_set = await self.get_active_requirement_set(rfp_id)
+        if active_set is not None:
+            if active_set["version"] != expected_version:
+                raise ValueError(
+                    f"Stale expected_version {expected_version}; "
+                    f"current active version is {active_set['version']}"
+                )
+        else:
+            if expected_version != 0:
+                raise ValueError(
+                    f"No active requirement set exists for RFP '{rfp_id}'; "
+                    f"expected_version must be 0, got {expected_version}"
+                )
+
+        new_version = (active_set["version"] if active_set else 0) + 1
+        set_id = str(uuid.uuid4())
+        set_dict = {
+            "requirement_set_id": set_id,
+            "rfp_id": str(rfp_id),
+            "version": new_version,
+            "is_active": False,
+            "item_count": len(items),
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._requirement_sets[set_id] = set_dict
+        # Assign stable IDs to items so they can be referenced in responses.
+        items_with_ids = []
+        for item_data in items:
+            item_dict = dict(item_data)
+            if "id" not in item_dict:
+                item_dict["id"] = str(uuid.uuid4())
+            items_with_ids.append(item_dict)
+        self._requirement_set_items[set_id] = items_with_ids
+
+        # Deactivate old active set.
+        if active_set is not None:
+            old_set_id = active_set["requirement_set_id"]
+            if old_set_id in self._requirement_sets:
+                self._requirement_sets[old_set_id]["is_active"] = False
+
+        # Activate new set.
+        set_dict["is_active"] = True
+        self._rfp_active_set_id[rfp_id] = set_id
+        self._rfp_set_versions[rfp_id] = new_version
+
+        result = dict(set_dict)
+        result["items"] = list(items_with_ids)
+        return result

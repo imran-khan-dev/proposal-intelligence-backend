@@ -160,6 +160,50 @@ def _make_start_request(doc_id: str = DOC_1) -> StartDraftingRequest:
     return StartDraftingRequest(doc_id=doc_id, top_k=5)
 
 
+def _setup_active_requirement_set(repo: InMemoryRequirementRepository, rfp_id: uuid.UUID):
+    """Create an active RequirementSet v1 from the repo's completed-run requirements."""
+    # Find the latest completed run's requirements.
+    completed_runs = [
+        (rid, repo._run_initiated_at.get(rid, datetime.min))
+        for rid in repo._run_order
+        if repo._runs[rid].status == "completed"
+    ]
+    if not completed_runs:
+        return
+    latest_run_id = max(completed_runs, key=lambda x: x[1])[0]
+    reqs = repo._requirements.get(latest_run_id, [])
+    items = []
+    for pos, req in enumerate(reqs):
+        items.append({
+            "id": str(uuid.uuid4()),
+            "requirement_key": req.requirement_key,
+            "text": req.text,
+            "modality": req.modality,
+            "category": req.category,
+            "item_type": req.item_type,
+            "source_references": [],
+            "origin": "ai_extracted",
+            "source_requirement_id": None,
+            "position": pos,
+            "is_deleted": False,
+        })
+    set_id = str(uuid.uuid4())
+    set_dict = {
+        "requirement_set_id": set_id,
+        "rfp_id": str(rfp_id),
+        "version": 1,
+        "is_active": True,
+        "item_count": len(items),
+        "source_extraction_run_id": None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "items": items,
+    }
+    repo._requirement_sets[set_id] = set_dict
+    repo._requirement_set_items[set_id] = items
+    repo._rfp_active_set_id[rfp_id] = set_id
+    repo._rfp_set_versions[rfp_id] = 1
+
+
 def _session_factory_patch():
     """Return a patch context manager for get_async_session_factory."""
     mock_session = MagicMock()
@@ -187,6 +231,10 @@ def _pipeline_patches():
     mock_factory.return_value = mock_session
 
     mock_repo = MagicMock()
+    mock_repo.create_evidence_run = AsyncMock()
+    mock_repo.complete_evidence_run = AsyncMock()
+    mock_repo.create_draft_run = AsyncMock()
+    mock_repo.complete_draft_run = AsyncMock()
     mock_repo.get_latest_evidence_run = AsyncMock(return_value=None)
     mock_repo.get_latest_draft_run = AsyncMock(return_value=None)
     mock_repo.list_evidence_for_run = AsyncMock(return_value=[])
@@ -236,9 +284,14 @@ def _drafting_repo_patch():
     mock_draft_run.compliance_status = None
     mock_draft_run.compliance_rationale = None
     mock_draft_run.requirement_id = uuid.uuid4()
+    mock_draft_run.requirement_set_item_id = uuid.uuid4()
+    mock_draft_run.requirement_set_id = uuid.uuid4()
+    mock_draft_run.requirement_set_version = 1
+    mock_draft_run.requirement_text_snapshot = "Snapshot text."
     mock_draft_run.edited_answer = None
     mock_draft_run.integrity = "compliant"
     mock_repo.get_latest_draft_run = AsyncMock(return_value=mock_draft_run)
+    mock_repo.get_latest_completed_draft_run = AsyncMock(return_value=mock_draft_run)
     mock_repo.list_evidence_for_run = AsyncMock(return_value=[])
     return patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=mock_repo)
 
@@ -248,6 +301,7 @@ def _drafting_repo_patch_no_drafts():
     mock_repo = MagicMock()
     mock_repo.get_latest_evidence_run = AsyncMock(return_value=None)
     mock_repo.get_latest_draft_run = AsyncMock(return_value=None)
+    mock_repo.get_latest_completed_draft_run = AsyncMock(return_value=None)
     mock_repo.list_evidence_for_run = AsyncMock(return_value=[])
     return patch("app.modules.drafting.controller.PostgresDraftingRepository", return_value=mock_repo)
 
@@ -296,6 +350,7 @@ class TestStartDraftingRunSelection:
         """Newer failed run with zero requirements → uses 10 from completed run."""
         repo = InMemoryRequirementRepository()
         _setup_repo_completed_and_failed(repo, RFP_1)
+        _setup_active_requirement_set(repo, RFP_1)
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch(
@@ -320,6 +375,7 @@ class TestStartDraftingRunSelection:
         """Newer failed run with 5 partial requirements → uses older 10, never the 5."""
         repo = InMemoryRequirementRepository()
         _setup_repo_partial_failed(repo, RFP_1)
+        _setup_active_requirement_set(repo, RFP_1)
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch(
@@ -344,6 +400,7 @@ class TestStartDraftingRunSelection:
         """Two completed runs → uses the newer completed run."""
         repo = InMemoryRequirementRepository()
         _setup_repo_two_completed(repo, RFP_1)
+        _setup_active_requirement_set(repo, RFP_1)
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch(
@@ -365,7 +422,7 @@ class TestStartDraftingRunSelection:
 
     @pytest.mark.asyncio
     async def test_no_completed_run_returns_404(self):
-        """Only failed runs exist → 404, does not use failed-run requirements."""
+        """Only failed runs exist → 400 (no active requirement set)."""
         repo = InMemoryRequirementRepository()
         _setup_repo_only_failed(repo, RFP_1)
 
@@ -381,8 +438,8 @@ class TestStartDraftingRunSelection:
             stack.enter_context(_gasf_patch())
             with pytest.raises(HTTPException) as exc:
                 await start_drafting_controller(_make_start_request())
-            assert exc.value.status_code == 404
-            assert "No extracted requirements found" in str(exc.value.detail)
+            assert exc.value.status_code == 400
+            assert "No active requirement set found" in str(exc.value.detail)
 
     @pytest.mark.asyncio
     async def test_legacy_document_uses_document_scoped_retrieval(self):
@@ -418,6 +475,7 @@ class TestListDraftsRunSelection:
         """RFP-associated doc → list_requirements_for_rfp → completed run requirements."""
         repo = InMemoryRequirementRepository()
         _setup_repo_completed_and_failed(repo, RFP_1)
+        _setup_active_requirement_set(repo, RFP_1)
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch(
@@ -488,9 +546,10 @@ class TestGetDraftRunSelection:
 
     @pytest.mark.asyncio
     async def test_get_requirement_from_completed_run_when_rfp_exists(self):
-        """RFP-associated doc → get_requirement_for_rfp → completed run requirement."""
+        """RFP-associated doc → active set item → completed run requirement."""
         repo = InMemoryRequirementRepository()
         _setup_repo_completed_and_failed(repo, RFP_1)
+        _setup_active_requirement_set(repo, RFP_1)
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch(
@@ -513,6 +572,7 @@ class TestGetDraftRunSelection:
         """Failed run requirement → 404 even though key exists in failed run."""
         repo = InMemoryRequirementRepository()
         _setup_repo_partial_failed(repo, RFP_1)
+        _setup_active_requirement_set(repo, RFP_1)
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch(
@@ -560,6 +620,7 @@ class TestGetDraftingStatusRunSelection:
         """RFP-associated doc → status based on completed run requirements."""
         repo = InMemoryRequirementRepository()
         _setup_repo_completed_and_failed(repo, RFP_1)
+        _setup_active_requirement_set(repo, RFP_1)
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch(

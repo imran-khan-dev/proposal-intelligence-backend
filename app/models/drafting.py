@@ -19,6 +19,7 @@ from app.models.base import Base
 
 if TYPE_CHECKING:
     from app.models.requirement import Requirement
+    from app.models.requirement_set import RequirementSetItem
 
 
 class EvidenceRetrievalRun(Base):
@@ -35,11 +36,34 @@ class EvidenceRetrievalRun(Base):
         primary_key=True,
         default=uuid.uuid4,
     )
-    requirement_id: Mapped[uuid.UUID] = mapped_column(
+    requirement_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("requirements.id", ondelete="CASCADE"),
-        nullable=False,
+        ForeignKey("requirements.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
+    )
+    # Provenance: the RequirementSetItem this evidence run was generated for.
+    requirement_set_item_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("requirement_set_items.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    # Exact requirement text used at retrieval time (immutable snapshot).
+    requirement_text_snapshot: Mapped[Optional[str]] = mapped_column(
+        String,
+        nullable=True,
+    )
+    # The RequirementSet version this evidence run belongs to.
+    requirement_set_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("requirement_sets.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    requirement_set_version: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        nullable=True,
     )
     # Optional link to parent evaluation run
     evaluation_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(
@@ -206,11 +230,34 @@ class DraftGenerationRun(Base):
         primary_key=True,
         default=uuid.uuid4,
     )
-    requirement_id: Mapped[uuid.UUID] = mapped_column(
+    requirement_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("requirements.id", ondelete="CASCADE"),
-        nullable=False,
+        ForeignKey("requirements.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
+    )
+    # Provenance: the RequirementSetItem this draft was generated against.
+    requirement_set_item_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("requirement_set_items.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    # Exact requirement text used at generation time (immutable snapshot).
+    requirement_text_snapshot: Mapped[Optional[str]] = mapped_column(
+        String,
+        nullable=True,
+    )
+    # The RequirementSet version this draft belongs to.
+    requirement_set_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("requirement_sets.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    requirement_set_version: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        nullable=True,
     )
     # Optional link to parent evaluation run
     evaluation_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(

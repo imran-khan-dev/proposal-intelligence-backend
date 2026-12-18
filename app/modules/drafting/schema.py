@@ -90,7 +90,9 @@ class RequirementDraftResponse(BaseModel):
     ``answer_is_edited`` indicates whether the user has provided a manual edit.
     """
 
-    requirement_id: UUID = Field(..., description="Database UUID of the requirement")
+    requirement_id: Optional[UUID] = Field(
+        None, description="Database UUID of the requirement (null for user-added items)"
+    )
     requirement_key: str = Field(..., description="Stable requirement identifier")
     requirement_text: str = Field(..., description="Original requirement text")
     draft_answer: Optional[str] = Field(None, description="Original AI-generated draft answer (null if no evidence)")
@@ -143,7 +145,21 @@ class DraftGenerationRunRecord(BaseModel):
     """Record of a draft generation run."""
 
     run_id: UUID = Field(..., description="Draft generation run ID")
-    requirement_id: UUID = Field(..., description="Requirement UUID")
+    requirement_id: Optional[UUID] = Field(
+        None, description="Requirement UUID (nullable for user-added items)"
+    )
+    requirement_set_item_id: Optional[UUID] = Field(
+        None, description="RequirementSetItem UUID (new drafts from active set)"
+    )
+    requirement_text_snapshot: Optional[str] = Field(
+        None, description="Exact requirement text used at generation time"
+    )
+    requirement_set_id: Optional[UUID] = Field(
+        None, description="RequirementSet UUID this draft belongs to"
+    )
+    requirement_set_version: Optional[int] = Field(
+        None, description="RequirementSet version this draft belongs to"
+    )
     retrieval_run_id: Optional[UUID] = Field(None, description="Linked evidence retrieval run ID")
     draft_answer: Optional[str] = Field(None, description="Generated draft answer")
     # Composed answer metadata (M6.5.3.2) - equals draft_answer for new drafts.
@@ -175,7 +191,21 @@ class EvidenceRetrievalRunRecord(BaseModel):
     """Record of an evidence retrieval run."""
 
     run_id: UUID = Field(..., description="Evidence retrieval run ID")
-    requirement_id: UUID = Field(..., description="Requirement UUID")
+    requirement_id: Optional[UUID] = Field(
+        None, description="Requirement UUID (nullable for user-added items)"
+    )
+    requirement_set_item_id: Optional[UUID] = Field(
+        None, description="RequirementSetItem UUID (new runs from active set)"
+    )
+    requirement_text_snapshot: Optional[str] = Field(
+        None, description="Exact requirement text used at retrieval time"
+    )
+    requirement_set_id: Optional[UUID] = Field(
+        None, description="RequirementSet UUID this run belongs to"
+    )
+    requirement_set_version: Optional[int] = Field(
+        None, description="RequirementSet version this run belongs to"
+    )
     query_text: str = Field(..., description="The search query used")
     status: str = Field(..., description="pending|running|completed|failed")
     evidence_count: int = Field(..., description="Number of evidence passages retrieved")

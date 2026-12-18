@@ -3,12 +3,19 @@ from typing import Optional
 from fastapi import APIRouter, File, UploadFile
 
 from app.modules.rfp.controller import (
+    bulk_save_requirements_controller,
     get_rfp_requirement_controller,
     list_rfps_requirements_controller,
 )
 from app.requirements.schema import (
+    BulkSaveRequest,
+    BulkSaveResponse,
+    ConflictResponse,
+    NoOpSaveResponse,
     RequirementDetailResponse,
     RfpRequirementsListResponse,
+    RequirementSetResponse,
+    SourceReference,
 )
 from app.modules.rfp.controller import (
     analyze_rfp_by_id_controller,
@@ -44,17 +51,38 @@ async def get_rfp_route(
     """Get RFP detail."""
     return await get_rfp_controller(rfp_id)
 
-# List extracted requirements
+# List extracted requirements (returns active RequirementSet items)
 @router.get("/{rfp_id}/requirements", response_model=RfpRequirementsListResponse)
 async def list_rfp_requirements_route(
     rfp_id: str,
 ) -> RfpRequirementsListResponse:
     """List requirements for an RFP.
 
-    Requirements are filtered by the RFP association (``Requirement.rfp_id``).
+    Returns items from the active RequirementSet version, not the latest
+    ExtractionRun.  If no active set exists, returns an empty list.
     """
     return await list_rfps_requirements_controller(
         rfp_id)
+
+
+# Save (bulk replace) the requirement set for an RFP.
+@router.post(
+    "/{rfp_id}/requirements:save",
+    response_model=BulkSaveResponse | NoOpSaveResponse,
+    responses={409: {"model": ConflictResponse}},
+)
+async def save_rfp_requirements_route(
+    rfp_id: str,
+    request: BulkSaveRequest,
+) -> BulkSaveResponse | NoOpSaveResponse:
+    """Atomically save a complete requirement set as a new version.
+
+    Performs full replacement with optimistic locking via expected_version.
+    Creates the new set as inactive, inserts items, deactivates the old
+    active set, then activates the new set — all in one transaction.
+    Returns 409 if expected_version is stale.
+    """
+    return await bulk_save_requirements_controller(rfp_id, request)
 
 
 # Get a requirement
