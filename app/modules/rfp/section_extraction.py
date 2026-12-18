@@ -276,6 +276,8 @@ Extraction rules:
 - Do not extract cover-page metadata (title, client, deadline, budget) as items.
 - Do not extract headings, table-of-contents entries, or page numbers as items.
 - Do not treat background information or explanatory prose as items.
+- Do not extract present-tense factual statements about the buyer's history, current state, or existing systems (e.g., "The department has used...", "The organization currently uses...", "The agency operates..."). These are background context, not vendor obligations or deliverables.
+- Do not reject an entire passage merely because it mentions the buyer's history, current state, or existing systems. If the passage also contains an explicit vendor obligation, extract the obligation while excluding the background information.
 - Do not turn disclaimers or statements describing what the buyer does not require into vendor obligations.
 - Preserve the original meaning and wording as closely as possible; do not paraphrase.
 - Do not invent requirements.

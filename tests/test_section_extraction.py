@@ -227,6 +227,24 @@ class TestSectionAwareLLMExtraction:
         assert "table-of-contents" in system_prompt
         assert "page numbers" in system_prompt
 
+    def test_system_prompt_contains_buyer_history_exclusion_rules(self):
+        """Verify production prompt includes buyer-history exclusion and compound-passage safeguard."""
+        provider = _FakeProvider(responses=[SectionExtraction(items=[])])
+        sections = identify_sections(HEADINGS_PAGES)
+        extract_section(sections[0], provider)
+        system_prompt = provider.calls[0][0]
+        # Buyer-history exclusion rule
+        assert "present-tense factual statements about the buyer's history" in system_prompt
+        assert "current state, or existing systems" in system_prompt
+        assert "background context, not vendor obligations or deliverables" in system_prompt
+        # Compound-passage safeguard
+        assert "Do not reject an entire passage merely because it mentions the buyer's history" in system_prompt
+        assert "explicit vendor obligation" in system_prompt
+        assert "extract the obligation while excluding the background information" in system_prompt
+        # Existing general background exclusion rule preserved
+        assert "background information or explanatory prose" in system_prompt
+        assert "Do not treat background information or explanatory prose as items" in system_prompt
+
     def test_structured_output_parsed(self):
         provider = _FakeProvider(responses=[
             SectionExtraction(items=[
@@ -296,6 +314,99 @@ class TestSectionAwareLLMExtraction:
         assert outcome.items[0].source_section == "Technical Requirements"
         assert outcome.items[0].source_page is None
         assert any("no unique element match" in w for w in outcome.warnings)
+
+    # ---------------------------------------------------------------------------
+    # Buyer-history exclusion rule regression tests
+    # ---------------------------------------------------------------------------
+
+    def test_buyer_history_rejected(self):
+        """Pure buyer history statement should not be extracted."""
+        pages = fx.make_pages([
+            "1. Background\n"
+            "The department has used legacy software for over a decade.\n"
+        ])
+        provider = _FakeProvider(responses=[SectionExtraction(items=[])])
+        result = extract_from_sections(pages, provider)
+        assert len(result.items) == 0
+
+    def test_existing_system_rejected(self):
+        """Pure existing system statement should not be extracted."""
+        pages = fx.make_pages([
+            "1. Background\n"
+            "The organization currently uses a legacy document management system.\n"
+        ])
+        provider = _FakeProvider(responses=[SectionExtraction(items=[])])
+        result = extract_from_sections(pages, provider)
+        assert len(result.items) == 0
+
+    def test_agency_background_rejected(self):
+        """Pure agency background statement should not be extracted."""
+        pages = fx.make_pages([
+            "1. Background\n"
+            "The agency operates offices throughout the state.\n"
+        ])
+        provider = _FakeProvider(responses=[SectionExtraction(items=[])])
+        result = extract_from_sections(pages, provider)
+        assert len(result.items) == 0
+
+    def test_compound_passage_preserves_obligation(self):
+        """Compound passage with buyer history + vendor obligation extracts only obligation."""
+        pages = fx.make_pages([
+            "1. Background and Requirements\n"
+            "The department has used legacy software for over a decade; "
+            "the vendor shall migrate all historical records into the new system.\n"
+        ])
+        # Mock LLM returns ONLY the vendor obligation (buyer history excluded per prompt)
+        provider = _FakeProvider(responses=[
+            SectionExtraction(items=[
+                _item(
+                    "The vendor shall migrate all historical records into the new system.",
+                    item_type=ExtractionCategory.REQUIREMENT,
+                    modality=RequirementModality.MANDATORY,
+                    source_section="Background and Requirements",
+                    source_page=1,
+                ),
+            ])
+        ])
+        result = extract_from_sections(pages, provider)
+        # Exactly one actionable item returned
+        assert len(result.items) == 1
+        obligation = result.items[0]
+        # Extracted text contains the migration obligation
+        assert "migrate" in obligation.text.lower()
+        assert "historical records" in obligation.text.lower()
+        # Extracted text does NOT contain buyer-history wording
+        assert "department has used legacy software" not in obligation.text.lower()
+        assert "used legacy software" not in obligation.text.lower()
+        # Correct item type and modality
+        assert obligation.item_type is ExtractionCategory.REQUIREMENT
+        assert obligation.modality is RequirementModality.MANDATORY
+        # Source attribution preserved
+        assert obligation.source_section == "Background and Requirements"
+        assert obligation.source_page == 1
+
+    def test_present_tense_requirement_preserved(self):
+        """Present-tense vendor obligation should not be rejected solely for present tense."""
+        pages = fx.make_pages([
+            "1. Requirements\n"
+            "The system provides role-based access control and maintains an audit log.\n"
+        ])
+        provider = _FakeProvider(responses=[
+            SectionExtraction(items=[
+                _item(
+                    "The system provides role-based access control and maintains an audit log.",
+                    item_type=ExtractionCategory.REQUIREMENT,
+                    modality=RequirementModality.MANDATORY,
+                ),
+            ])
+        ])
+        result = extract_from_sections(pages, provider)
+        # The present-tense obligation should be extracted (evaluated under existing policy)
+        assert len(result.items) == 1
+        assert result.items[0].item_type is ExtractionCategory.REQUIREMENT
+        assert result.items[0].modality is RequirementModality.MANDATORY
+        assert "role-based access control" in result.items[0].text
+        assert "audit log" in result.items[0].text
 
 
 # ---------------------------------------------------------------------------
