@@ -49,7 +49,11 @@ from app.modules.drafting.retrieval import (
 from app.modules.drafting.assessment import assess_requirement_compliance
 from app.modules.drafting.verification import verify_citations
 from app.requirements.repository import PostgresRequirementRepository
-from app.requirements.service import list_requirements
+from app.requirements.service import (
+    get_requirement_for_rfp,
+    list_requirements,
+    list_requirements_for_rfp,
+)
 from app.modules.rfp.service import get_rfp
 from app.rag.store_factory import get_vector_store
 from app.rag.stores.postgres_vector_store import PostgreSQLVectorStore
@@ -175,6 +179,46 @@ def _citation_verifications_from_stored(citations: list) -> list:
     return results
 
 
+async def _resolve_rfp_for_doc(
+    session, doc_id: str
+) -> Optional[uuid.UUID]:
+    """Resolve the RFP ID associated with a document, if any.
+
+    Returns ``None`` when no RFP is associated with the document.
+    Raises ``HTTPException(400)`` when an RFP exists but is invalid,
+    inactive, or trashed — never falling back to document-scoped retrieval.
+    """
+    stmt = (
+        select(Rfp)
+        .join(Document, Rfp.document_id == Document.id)
+        .where(Document.doc_id == doc_id)
+    )
+    result = await session.execute(stmt)
+    rfp = result.scalar_one_or_none()
+
+    if rfp is None:
+        return None
+
+    # If RFP exists but is not active, reject drafting without falling back
+    # to document-scoped retrieval.
+    if (
+        rfp.status != "uploaded"
+        or rfp.trashed_at is not None
+        or rfp.permanently_deleted_at is not None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Document '{doc_id}' is associated with an RFP that is not active "
+                f"(status: {rfp.status}, trashed: {rfp.trashed_at is not None}, "
+                f"permanently deleted: {rfp.permanently_deleted_at is not None}). "
+                "Drafting is only allowed for active RFPs."
+            ),
+        )
+
+    return rfp.id
+
+
 async def start_drafting_controller(
     request: StartDraftingRequest,
 ) -> StartDraftingResponse:
@@ -194,8 +238,33 @@ async def start_drafting_controller(
 
     # Get the extracted requirements for this document
     req_repo = PostgresRequirementRepository()
+
+    # Resolve the RFP associated with this document before retrieving
+    # requirements. RFP-associated documents must use RFP-scoped,
+    # completed-run selection; legacy documents without an RFP retain
+    # document-scoped behavior.
+    rfp_id: Optional[uuid.UUID] = None
+    evaluation_run_id: Optional[uuid.UUID] = None
+    factory = get_async_session_factory()
+    async with factory() as session:
+        rfp_id = await _resolve_rfp_for_doc(session, request.doc_id)
+        if rfp_id is not None:
+            # RFP is active - create parent EvaluationRun for this attempt
+            evaluation_run = EvaluationRun(
+                rfp_id=rfp_id,
+                status="running",
+                started_at=datetime.now(timezone.utc),
+            )
+            session.add(evaluation_run)
+            await session.commit()
+            await session.refresh(evaluation_run)
+            evaluation_run_id = evaluation_run.id
+
     try:
-        requirements = await list_requirements(request.doc_id, req_repo)
+        if rfp_id is not None:
+            requirements = await list_requirements_for_rfp(rfp_id, req_repo)
+        else:
+            requirements = await list_requirements(request.doc_id, req_repo)
     except Exception as exc:
         logger.exception("Failed to list requirements for %s", request.doc_id)
         raise HTTPException(
@@ -210,46 +279,6 @@ async def start_drafting_controller(
                 "Run requirement extraction first via POST /api/requirements/extract."
             ),
         )
-
-    # Check if this document is associated with a first-class RFP
-    rfp_id: Optional[uuid.UUID] = None
-    evaluation_run_id: Optional[uuid.UUID] = None
-    factory = get_async_session_factory()
-    async with factory() as session:
-        # First, check if document has ANY RFP association (regardless of status)
-        stmt_any = select(Rfp).where(
-            Rfp.document_id.is_not(None),
-        ).join(Document, Rfp.document_id == Document.id).where(
-            Document.doc_id == request.doc_id,
-        )
-        result_any = await session.execute(stmt_any)
-        any_rfp = result_any.scalar_one_or_none()
-        
-        # If there's an RFP association, it must be active (uploaded, not trashed/deleted)
-        if any_rfp is not None:
-            if any_rfp.status != "uploaded" or any_rfp.trashed_at is not None or any_rfp.permanently_deleted_at is not None:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Document '{request.doc_id}' is associated with an RFP that is not active "
-                        f"(status: {any_rfp.status}, trashed: {any_rfp.trashed_at is not None}, "
-                        f"permanently deleted: {any_rfp.permanently_deleted_at is not None}). "
-                        "Drafting is only allowed for active RFPs."
-                    ),
-                )
-            # RFP is active - use it for drafting
-            rfp_id = any_rfp.id
-            # Create parent EvaluationRun for this drafting attempt
-            evaluation_run = EvaluationRun(
-                rfp_id=rfp_id,
-                status="running",
-                started_at=datetime.now(timezone.utc),
-            )
-            session.add(evaluation_run)
-            await session.commit()
-            await session.refresh(evaluation_run)
-            evaluation_run_id = evaluation_run.id
-        # If no RFP association at all, proceed with legacy drafting (evaluation_run_id stays None)
 
     # Query all document_ids associated with RFP records
     # for defense-in-depth citation verification
@@ -291,8 +320,16 @@ async def start_drafting_controller(
     try:
         for req in requirements:
             try:
-                # Get the requirement's database UUID
-                requirement_id = await req_repo.get_requirement_id(request.doc_id, req.requirement_key)
+                # Get the requirement's database UUID from the same successful
+                # run that supplied the requirement (RFP-scoped when available).
+                if rfp_id is not None:
+                    requirement_id = await req_repo.get_requirement_id_for_rfp(
+                        rfp_id, req.requirement_key
+                    )
+                else:
+                    requirement_id = await req_repo.get_requirement_id(
+                        request.doc_id, req.requirement_key
+                    )
                 if requirement_id is None:
                     raise ValueError(f"Requirement {req.requirement_key} not found in database")
 
@@ -468,10 +505,19 @@ async def list_drafts_controller(
 ) -> DraftListResponse:
     """List all draft responses for a document's requirements."""
 
-    # Get requirements for this document
+    # Resolve the RFP associated with this document. RFP-associated documents
+    # use RFP-scoped, completed-run selection; legacy documents without an RFP
+    # retain document-scoped behavior.
     req_repo = PostgresRequirementRepository()
+    factory = get_async_session_factory()
+    async with factory() as session:
+        rfp_id = await _resolve_rfp_for_doc(session, doc_id)
+
     try:
-        requirements = await list_requirements(doc_id, req_repo)
+        if rfp_id is not None:
+            requirements = await list_requirements_for_rfp(rfp_id, req_repo)
+        else:
+            requirements = await list_requirements(doc_id, req_repo)
     except Exception as exc:
         logger.exception("Failed to list requirements for %s", doc_id)
         raise HTTPException(
@@ -487,7 +533,14 @@ async def list_drafts_controller(
 
     for req in requirements:
         try:
-            requirement_id = await req_repo.get_requirement_id(doc_id, req.requirement_key)
+            if rfp_id is not None:
+                requirement_id = await req_repo.get_requirement_id_for_rfp(
+                    rfp_id, req.requirement_key
+                )
+            else:
+                requirement_id = await req_repo.get_requirement_id(
+                    doc_id, req.requirement_key
+                )
             if requirement_id is None:
                 continue
 
@@ -543,10 +596,23 @@ async def get_draft_controller(
 ) -> SingleDraftResponse:
     """Retrieve a single requirement's draft with full evidence and run details."""
 
-    # Get the requirement
+    # Resolve the RFP associated with this document. RFP-associated documents
+    # use RFP-scoped, completed-run selection; legacy documents without an RFP
+    # retain document-scoped behavior.
     req_repo = PostgresRequirementRepository()
+    factory = get_async_session_factory()
+    async with factory() as session:
+        rfp_id = await _resolve_rfp_for_doc(session, doc_id)
+
+    # Get the requirement from the RFP's latest completed run (or legacy
+    # document-scoped latest run when no RFP is associated).
     try:
-        requirement = await req_repo.get_requirement(doc_id, requirement_key)
+        if rfp_id is not None:
+            requirement = await get_requirement_for_rfp(
+                rfp_id, requirement_key, req_repo
+            )
+        else:
+            requirement = await req_repo.get_requirement(doc_id, requirement_key)
     except Exception as exc:
         logger.exception("Failed to get requirement %s for %s", requirement_key, doc_id)
         raise HTTPException(
@@ -559,7 +625,12 @@ async def get_draft_controller(
             detail=f"Requirement '{requirement_key}' not found for document '{doc_id}'",
         )
 
-    requirement_id = await req_repo.get_requirement_id(doc_id, requirement_key)
+    if rfp_id is not None:
+        requirement_id = await req_repo.get_requirement_id_for_rfp(
+            rfp_id, requirement_key
+        )
+    else:
+        requirement_id = await req_repo.get_requirement_id(doc_id, requirement_key)
     if requirement_id is None:
         raise HTTPException(
             status_code=404,
@@ -674,9 +745,19 @@ async def get_drafting_status_controller(
 ) -> DraftingStatusResponse:
     """Report drafting status and errors for a document."""
 
+    # Resolve the RFP associated with this document. RFP-associated documents
+    # use RFP-scoped, completed-run selection; legacy documents without an RFP
+    # retain document-scoped behavior.
     req_repo = PostgresRequirementRepository()
+    factory = get_async_session_factory()
+    async with factory() as session:
+        rfp_id = await _resolve_rfp_for_doc(session, doc_id)
+
     try:
-        requirements = await list_requirements(doc_id, req_repo)
+        if rfp_id is not None:
+            requirements = await list_requirements_for_rfp(rfp_id, req_repo)
+        else:
+            requirements = await list_requirements(doc_id, req_repo)
     except Exception as exc:
         logger.exception("Failed to list requirements for %s", doc_id)
         raise HTTPException(
@@ -693,7 +774,14 @@ async def get_drafting_status_controller(
     draft_runs_failed = 0
 
     for req in requirements:
-        requirement_id = await req_repo.get_requirement_id(doc_id, req.requirement_key)
+        if rfp_id is not None:
+            requirement_id = await req_repo.get_requirement_id_for_rfp(
+                rfp_id, req.requirement_key
+            )
+        else:
+            requirement_id = await req_repo.get_requirement_id(
+                doc_id, req.requirement_key
+            )
         if requirement_id is None:
             continue
 
