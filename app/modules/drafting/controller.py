@@ -248,6 +248,7 @@ async def start_drafting_controller(
     requirement_set_id: Optional[uuid.UUID] = None
     requirement_set_version: Optional[int] = None
     requirement_set_items: list = []
+    requirements: list = []
     factory = get_async_session_factory()
     async with factory() as session:
         rfp_id = await _resolve_rfp_for_doc(session, request.doc_id)
@@ -267,6 +268,7 @@ async def start_drafting_controller(
             requirement_set_id = uuid.UUID(active_set["requirement_set_id"])
             requirement_set_version = active_set["version"]
             requirement_set_items = active_set.get("items", [])
+            requirements = list(requirement_set_items)
 
             # Create parent EvaluationRun with set provenance.
             evaluation_run = EvaluationRun(

@@ -588,7 +588,7 @@ class TestGetDraftRunSelection:
             stack.enter_context(_gasf_patch())
             with pytest.raises(HTTPException) as exc:
                 await get_draft_controller(DOC_1, "partial-1")
-            assert exc.value.status_code == 404
+        assert exc.value.status_code == 404
 
     @pytest.mark.asyncio
     async def test_legacy_document_uses_document_scoped_get_requirement(self):
@@ -611,6 +611,247 @@ class TestGetDraftRunSelection:
 
         assert isinstance(result, SingleDraftResponse)
         assert result.requirement.requirement_key == "legacy-1"
+
+
+class TestStartDraftingErrorHandling:
+    """Regression tests for start_drafting_controller error handling.
+
+    Verifies the fix for the UnboundLocalError when requirements is only
+    assigned in the legacy-document branch but referenced in the RFP path.
+    """
+
+    def _setup_active_set_three_items(
+        self, repo: InMemoryRequirementRepository, rfp_id: uuid.UUID
+    ) -> str:
+        """Create an active RequirementSet v1 with 3 items."""
+        set_id = str(uuid.uuid4())
+        items = [
+            {
+                "id": str(uuid.uuid4()),
+                "requirement_key": f"REQ-{i}",
+                "text": f"Requirement {i}",
+                "modality": "mandatory",
+                "category": "functional",
+                "item_type": "requirement",
+                "source_references": [],
+                "origin": "ai_extracted",
+                "source_requirement_id": str(uuid.uuid4()),
+                "position": i - 1,
+                "is_deleted": False,
+            }
+            for i in range(1, 4)
+        ]
+        set_dict = {
+            "requirement_set_id": set_id,
+            "rfp_id": str(rfp_id),
+            "version": 1,
+            "is_active": True,
+            "item_count": 3,
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": items,
+        }
+        repo._requirement_sets[set_id] = set_dict
+        repo._requirement_set_items[set_id] = items
+        repo._rfp_active_set_id[rfp_id] = set_id
+        repo._rfp_set_versions[rfp_id] = 1
+        return set_id
+
+    def _start_drafting_error_patches(
+        self,
+        repo: InMemoryRequirementRepository,
+        rfp_id: uuid.UUID,
+        draft_side_effect=None,
+        draft_return_value=None,
+    ):
+        """Return patch contexts for start_drafting_controller error tests.
+
+        generate_draft_for_requirement is patched as a regular MagicMock (not
+        AsyncMock) because the controller calls it without await — matching
+        production behavior where it is a synchronous function.
+        """
+        mock_session = MagicMock()
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=None)
+        mock_session.commit = AsyncMock()
+        mock_session.refresh = AsyncMock()
+        mock_session.add = MagicMock()
+        mock_session.execute = AsyncMock()
+        mock_session.get = AsyncMock(return_value=None)
+        mock_factory = MagicMock()
+        mock_factory.return_value = mock_session
+
+        mock_repo = MagicMock()
+        mock_repo.create_evidence_run = AsyncMock()
+        mock_repo.complete_evidence_run = AsyncMock()
+        mock_repo.create_draft_run = AsyncMock()
+        mock_repo.complete_draft_run = AsyncMock()
+
+        mock_draft = MagicMock()
+        mock_draft.citations = []
+        mock_draft.draft_answer = "draft"
+
+        if draft_side_effect is not None:
+            generate_draft_mock = MagicMock(side_effect=draft_side_effect)
+        else:
+            generate_draft_mock = MagicMock(return_value=draft_return_value or mock_draft)
+
+        # assess_requirement_compliance is synchronous in production; patch as
+        # regular MagicMock (not AsyncMock) so calling without await returns
+        # the value directly, matching production behavior.
+        assess_mock = MagicMock()
+        assess_mock.return_value = MagicMock(
+            compliance_status="compliant",
+            compliance_rationale="ok",
+        )
+
+        return [
+            patch(
+                "app.modules.drafting.controller._resolve_rfp_for_doc",
+                new=AsyncMock(return_value=rfp_id),
+            ),
+            patch(
+                "app.modules.drafting.controller.PostgresRequirementRepository",
+                return_value=repo,
+            ),
+            patch(
+                "app.modules.drafting.controller.PostgresDraftingRepository",
+                return_value=mock_repo,
+            ),
+            patch(
+                "app.modules.drafting.controller.get_async_session_factory",
+                return_value=mock_factory,
+            ),
+            patch(
+                "app.modules.drafting.controller.get_embedding_provider",
+            ),
+            patch(
+                "app.modules.drafting.controller.get_vector_store",
+            ),
+            patch(
+                "app.modules.drafting.controller.get_rfp_provider",
+            ),
+            patch(
+                "app.modules.drafting.controller.retrieve_evidence_for_requirement",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "app.modules.drafting.controller.generate_draft_for_requirement",
+                generate_draft_mock,
+            ),
+            patch(
+                "app.modules.drafting.controller.assess_requirement_compliance",
+                assess_mock,
+            ),
+            patch(
+                "app.modules.drafting.controller.verify_citations",
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_rfp_drafting_errors_do_not_raise_unboundlocalerror(self):
+        """RFP path with drafting errors completes without UnboundLocalError."""
+        repo = InMemoryRequirementRepository()
+        self._setup_active_set_three_items(repo, RFP_1)
+
+        patches = self._start_drafting_error_patches(
+            repo,
+            RFP_1,
+            draft_side_effect=Exception("draft generation failed"),
+        )
+
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            result = await start_drafting_controller(_make_start_request())
+
+        assert result.status == "failed"
+        assert result.requirements_processed == 3
+        assert len(result.errors) == 3
+
+    @pytest.mark.asyncio
+    async def test_rfp_all_failed_evaluates_against_active_set_count(self):
+        """All-requirements-failed condition uses active RequirementSet item count."""
+        repo = InMemoryRequirementRepository()
+        self._setup_active_set_three_items(repo, RFP_1)
+
+        patches = self._start_drafting_error_patches(
+            repo,
+            RFP_1,
+            draft_side_effect=Exception("draft generation failed"),
+        )
+
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            result = await start_drafting_controller(_make_start_request())
+
+        assert result.status == "failed"
+        assert result.requirements_processed == 3
+        assert len(result.errors) == 3
+
+    @pytest.mark.asyncio
+    async def test_rfp_partial_failure_retains_status(self):
+        """Partially successful RFP drafting run retains partial_failure status."""
+        repo = InMemoryRequirementRepository()
+        self._setup_active_set_three_items(repo, RFP_1)
+
+        mock_draft = MagicMock()
+        mock_draft.citations = []
+        mock_draft.draft_answer = "draft"
+
+        # First 2 succeed, 3rd fails
+        patches = self._start_drafting_error_patches(
+            repo,
+            RFP_1,
+            draft_side_effect=[mock_draft, mock_draft, Exception("draft generation failed")],
+        )
+
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            result = await start_drafting_controller(_make_start_request())
+
+        assert result.status == "partial_failure"
+        assert result.requirements_processed == 3
+        assert len(result.errors) == 1
+
+    @pytest.mark.asyncio
+    async def test_legacy_document_errors_use_legacy_requirement_count(self):
+        """Legacy document error handling uses the legacy requirement count."""
+        repo = InMemoryRequirementRepository()
+
+        # Set up 3 legacy requirements (document-scoped, no RFP)
+        run_id = "run-legacy"
+        repo._run_order.append(run_id)
+        repo._runs[run_id] = _run_record(run_id, "completed", None, doc_id="doc-legacy")
+        repo._run_rfp_ids[run_id] = None
+        repo._run_initiated_at[run_id] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        repo._requirements[run_id] = [
+            _requirement_record(f"legacy-{i}", doc_id="doc-legacy", page=1)
+            for i in range(1, 4)
+        ]
+
+        patches = self._start_drafting_error_patches(
+            repo,
+            None,  # No RFP → legacy path
+            draft_side_effect=Exception("draft generation failed"),
+        )
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch(
+                "app.modules.drafting.controller._resolve_rfp_for_doc",
+                new=AsyncMock(return_value=None),
+            ))
+            for p in patches:
+                stack.enter_context(p)
+            result = await start_drafting_controller(
+                StartDraftingRequest(doc_id="doc-legacy", top_k=5)
+            )
+
+        assert result.status == "failed"
+        assert result.requirements_processed == 3
+        assert len(result.errors) == 3
 
 
 class TestGetDraftingStatusRunSelection:
