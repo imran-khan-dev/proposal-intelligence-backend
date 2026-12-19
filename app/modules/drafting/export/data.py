@@ -20,6 +20,7 @@ from app.modules.drafting.repository import (
 )
 from app.requirements.repository import RequirementRepository
 from app.requirements.schema import RequirementRecord
+from app.requirements.service import get_active_requirement_set
 
 
 class ExportError(Exception):
@@ -129,27 +130,53 @@ async def build_export_document(
 
     ``rfp`` is the dict produced by ``rfp_analyze.service.get_rfp`` and
     must already be validated for lifecycle (not trashed/permanently deleted).
+
+    Requirements come from the active RequirementSet version, not raw
+    Requirement records, so exported text always matches the requirement-set
+    version that produced each draft. Draft answers are matched by
+    ``requirement_set_item_id`` so an older draft from a prior set version is
+    never paired with newer requirement text.
     """
     rfp_id = rfp["rfp_id"]
     doc_id = rfp.get("doc_id") or ""
-    requirements: List[RequirementRecord] = await req_repo.list_requirements_for_rfp(
-        uuid.UUID(rfp_id)
-    )
+
+    # Load the active RequirementSet for this RFP.  If none exists, export an
+    # empty document rather than falling back to raw Requirement records
+    # (which could mix versions).
+    active_set = await get_active_requirement_set(uuid.UUID(rfp_id), req_repo)
+    if active_set is None:
+        return ExportDocument(
+            rfp_id=rfp_id,
+            doc_id=doc_id,
+            rfp_title=rfp.get("title"),
+            issuing_organization=rfp.get("issuing_organization"),
+            export_date=date.today(),
+            requirements=[],
+        )
+
+    items = active_set.get("items", [])
 
     export_requirements: List[ExportRequirement] = []
-    for req in requirements:
-        # Resolve the requirement id from the exact successful run that supplied
-        # the exported requirements (never by doc_id + key alone).
-        requirement_id = await req_repo.get_requirement_id_for_rfp(
-            uuid.UUID(rfp_id), req.requirement_key
-        )
-        draft_run: Optional[DraftGenerationRunRecord] = None
-        if requirement_id is not None:
-            # Use the latest *completed* draft so a newer failed/in-progress
-            # attempt cannot replace the last successful answer.
-            draft_run = await drafting_repo.get_latest_completed_draft_run(
-                requirement_id
+    for item in items:
+        if item.get("is_deleted"):
+            continue
+
+        requirement_key = item["requirement_key"]
+        requirement_text = item["text"]
+        requirement_set_item_id = uuid.UUID(item["id"])
+
+        # Match the draft to the exact set item version, not to a raw
+        # Requirement row.  This guarantees draft and text belong to the same
+        # requirement-set version.  Validate set_id and set_version to prevent
+        # cross-version matching (a draft from set v1 must not surface under a
+        # set v2 item even if they share a requirement_key).
+        draft_run: Optional[DraftGenerationRunRecord] = (
+            await drafting_repo.get_latest_completed_draft_run(
+                requirement_set_item_id=requirement_set_item_id,
+                requirement_set_id=uuid.UUID(active_set["requirement_set_id"]),
+                requirement_set_version=active_set["version"],
             )
+        )
 
         evidence: List[EvidenceRecordRecord] = []
         if draft_run is not None and draft_run.retrieval_run_id is not None:
@@ -157,10 +184,19 @@ async def build_export_document(
                 draft_run.retrieval_run_id
             )
 
+        # Use the immutable snapshot from draft generation time when
+        # available; otherwise fall back to the active set item text.
+        effective_text = (
+            draft_run.requirement_text_snapshot
+            if draft_run is not None
+            and draft_run.requirement_text_snapshot is not None
+            else requirement_text
+        )
+
         export_requirements.append(
             ExportRequirement(
-                requirement_key=req.requirement_key,
-                requirement_text=req.text,
+                requirement_key=requirement_key,
+                requirement_text=effective_text,
                 effective_answer=_effective_answer(draft_run),
                 answer_is_edited=(
                     draft_run.edited_answer is not None

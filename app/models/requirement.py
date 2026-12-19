@@ -73,17 +73,17 @@ class Requirement(Base):
         String(1000),
         nullable=True,
     )
-    page_number: Mapped[int] = mapped_column(
+    page_number: Mapped[Optional[int]] = mapped_column(
         Integer,
-        nullable=False,
+        nullable=True,
     )
-    character_start: Mapped[int] = mapped_column(
+    character_start: Mapped[Optional[int]] = mapped_column(
         Integer,
-        nullable=False,
+        nullable=True,
     )
-    character_end: Mapped[int] = mapped_column(
+    character_end: Mapped[Optional[int]] = mapped_column(
         Integer,
-        nullable=False,
+        nullable=True,
     )
     # mandatory | optional | informational | uncertain
     modality: Mapped[str] = mapped_column(
@@ -115,6 +115,18 @@ class Requirement(Base):
     extraction_method: Mapped[str] = mapped_column(
         String(16),
         nullable=False,
+    )
+    # Type of extracted item: requirement | deliverable | submission_requirement | evaluation_criterion
+    item_type: Mapped[Optional[str]] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+    # All source locations where this item appeared (structured references).
+    source_references: Mapped[list] = mapped_column(
+        "source_references",
+        JSONB,
+        nullable=False,
+        default=list,
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

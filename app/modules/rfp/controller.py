@@ -3,6 +3,7 @@ import os
 import tempfile
 import uuid
 from typing import Optional
+from uuid import UUID
 
 from fastapi import HTTPException, UploadFile
 
@@ -32,11 +33,19 @@ from app.modules.rfp.service import (
 )
 from app.requirements.repository import PostgresRequirementRepository
 from app.requirements.schema import (
+    BulkSaveRequest,
+    BulkSaveResponse,
+    ConflictResponse,
+    NoOpSaveResponse,
     RequirementDetailResponse,
     RfpRequirementsListResponse,
+    RequirementSetItemResponse,
+    RequirementSetResponse,
     SourceReference,
 )
-from app.modules.rfp.service import (
+from app.requirements.service import (
+    bulk_save_requirements,
+    get_active_requirement_set,
     get_requirement_for_rfp,
     list_requirements_for_rfp,
 )
@@ -377,13 +386,101 @@ async def _validate_rfp_access(rfp_id: str):
 
 async def list_rfps_requirements_controller(rfp_id: str):
     await _validate_rfp_access(rfp_id)
+    # Return the active RequirementSet items, not the latest ExtractionRun
+    # requirements.  If no active set exists yet, return an empty list with
+    # null set metadata.
+    active_set = await get_active_requirement_set(
+        uuid.UUID(rfp_id), PostgresRequirementRepository()
+    )
+    if active_set is None:
+        return RfpRequirementsListResponse(
+            rfp_id=rfp_id,
+            requirement_set_id=None,
+            version=0,
+            requirements=[],
+        )
+    items = active_set.get("items", [])
+    requirements = []
+    for item in items:
+        if item.get("is_deleted"):
+            continue
+        requirements.append(
+            RequirementSetItemResponse(
+                id=UUID(item["id"]),
+                requirement_key=item["requirement_key"],
+                text=item["text"],
+                modality=item["modality"],
+                category=item["category"],
+                item_type=item.get("item_type"),
+                source_references=item.get("source_references", []),
+                origin=item.get("origin", "ai_extracted"),
+                source_requirement_id=(
+                    UUID(str(item["source_requirement_id"]))
+                    if item.get("source_requirement_id")
+                    else None
+                ),
+                position=item.get("position", 0),
+                is_deleted=item.get("is_deleted", False),
+                created_at=item.get("created_at", ""),
+            )
+        )
+    return RfpRequirementsListResponse(
+        rfp_id=rfp_id,
+        requirement_set_id=UUID(active_set["requirement_set_id"]),
+        version=active_set["version"],
+        requirements=requirements,
+    )
+
+
+async def bulk_save_requirements_controller(
+    rfp_id: str,
+    request: BulkSaveRequest,
+):
+    """Save a complete requirement set as a new version.
+
+    Performs full replacement with optimistic locking via expected_version.
+    Creates the new set atomically: inactive first, then items, then
+    deactivate old active, then activate new — all in one transaction.
+    """
+    await _validate_rfp_access(rfp_id)
     repo = PostgresRequirementRepository()
     try:
-        requirements = await list_requirements_for_rfp(uuid.UUID(rfp_id), repo)
+        result = await bulk_save_requirements(
+            rfp_id=uuid.UUID(rfp_id),
+            request=request,
+            repo=repo,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        if "Stale expected_version" in msg:
+            # Extract current version for the conflict response.
+            active_set = await get_active_requirement_set(
+                uuid.UUID(rfp_id), repo
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=ConflictResponse(
+                    detail=msg,
+                    current_version=(
+                        active_set["version"] if active_set else 0
+                    ),
+                    current_version_id=(
+                        UUID(active_set["requirement_set_id"])
+                        if active_set
+                        else uuid.UUID(int=0)
+                    ),
+                ).model_dump(),
+            ) from exc
+        raise HTTPException(status_code=400, detail=msg) from exc
     except Exception as exc:  # noqa: BLE001
-        logger.exception("Failed to list requirements for RFP %s", rfp_id)
-        raise HTTPException(status_code=500, detail=f"Failed to list requirements: {exc}") from exc
-    return RfpRequirementsListResponse(rfp_id=rfp_id, requirements=requirements)
+        logger.exception("Failed to bulk save requirements for RFP %s", rfp_id)
+        raise HTTPException(
+            status_code=500, detail=f"Failed to save requirements: {exc}"
+        ) from exc
+
+    if isinstance(result, NoOpSaveResponse):
+        return result
+    return result
 
 async def get_rfp_requirement_controller(rfp_id: str, requirement_key: str):
     await _validate_rfp_access(rfp_id)

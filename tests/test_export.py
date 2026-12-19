@@ -73,10 +73,19 @@ def _make_draft_run(
     compliance_rationale: str | None = "Meets requirement",
     integrity: str | None = "fully_composed",
     review_notes: list[str] | None = None,
+    requirement_id: uuid.UUID | None = REQ_UUID,
+    requirement_set_item_id: uuid.UUID | None = None,
+    requirement_set_id: uuid.UUID | None = None,
+    requirement_set_version: int | None = None,
+    requirement_text_snapshot: str | None = None,
 ) -> DraftGenerationRunRecord:
     return DraftGenerationRunRecord(
         run_id=DRAFT_RUN_UUID,
-        requirement_id=REQ_UUID,
+        requirement_id=requirement_id,
+        requirement_set_item_id=requirement_set_item_id,
+        requirement_set_id=requirement_set_id,
+        requirement_set_version=requirement_set_version,
+        requirement_text_snapshot=requirement_text_snapshot,
         retrieval_run_id=retrieval_run_id,
         draft_answer=draft_answer,
         citations=citations or [],
@@ -578,57 +587,77 @@ class TestBuildExportDocument:
 
     @pytest.mark.asyncio
     async def test_builds_document_with_requirements(self):
-        """Export document includes all RFP requirements."""
+        """Export document includes all active set requirements."""
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        # Setup: create extraction run with requirements
-        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
-        req1 = _make_requirement_record("REQ-001", "The system must support SAML 2.0.")
-        req2 = _make_requirement_record("REQ-002", "The system must support OAuth 2.0.")
-        await req_repo.save_requirements(run.run_id, "doc1", [req1, req2], rfp_id=RFP_UUID)
-        await req_repo.complete_run(run.run_id, 2)
+        active_set = {
+            "requirement_set_id": str(uuid.uuid4()),
+            "rfp_id": str(RFP_UUID),
+            "version": 1,
+            "is_active": True,
+            "item_count": 2,
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "requirement_key": "REQ-001",
+                    "text": "The system must support SAML 2.0.",
+                    "modality": "mandatory",
+                    "category": "security",
+                    "item_type": "requirement",
+                    "source_references": [],
+                    "origin": "ai_extracted",
+                    "source_requirement_id": str(REQ_UUID),
+                    "position": 0,
+                    "is_deleted": False,
+                },
+                {
+                    "id": str(uuid.uuid4()),
+                    "requirement_key": "REQ-002",
+                    "text": "The system must support OAuth 2.0.",
+                    "modality": "mandatory",
+                    "category": "security",
+                    "item_type": "requirement",
+                    "source_references": [],
+                    "origin": "ai_extracted",
+                    "source_requirement_id": str(uuid.uuid4()),
+                    "position": 1,
+                    "is_deleted": False,
+                },
+            ],
+        }
 
-        # Setup: create completed draft runs
+        item1_id = uuid.UUID(active_set["items"][0]["id"])
+        item2_id = uuid.UUID(active_set["items"][1]["id"])
+
         draft_run1 = _make_draft_run(
             draft_answer="We support SAML 2.0.",
+            requirement_set_item_id=item1_id,
+            requirement_set_id=uuid.UUID(active_set["requirement_set_id"]),
+            requirement_set_version=1,
+            requirement_text_snapshot="The system must support SAML 2.0.",
             citations=[{"evidence_id": "chunk_1", "excerpt": "SAML 2.0 supported", "score": 0.9, "verified": True, "reason": "Match", "source_doc_id": "doc_1"}],
         )
+        draft_run1.run_id = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1")
         draft_run2 = _make_draft_run(
             draft_answer="We support OAuth 2.0.",
+            requirement_set_item_id=item2_id,
+            requirement_set_id=uuid.UUID(active_set["requirement_set_id"]),
+            requirement_set_version=1,
+            requirement_text_snapshot="The system must support OAuth 2.0.",
             citations=[{"evidence_id": "chunk_2", "excerpt": "OAuth 2.0 supported", "score": 0.8, "verified": True, "reason": "Match", "source_doc_id": "doc_2"}],
         )
-        drafting_repo._draft_runs[DRAFT_RUN_UUID] = draft_run1
-        # Need separate run IDs for each requirement
-        draft_run2_id = uuid.uuid4()
-        draft_run2.run_id = draft_run2_id
-        drafting_repo._draft_runs[draft_run2_id] = draft_run2
+        draft_run2.run_id = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2")
+        drafting_repo._draft_runs[draft_run1.run_id] = draft_run1
+        drafting_repo._draft_runs[draft_run2.run_id] = draft_run2
 
-        # Mock get_requirement_id_for_rfp to return our requirement UUIDs
-        original_get_req_id = req_repo.get_requirement_id_for_rfp
-        call_count = [0]
-        async def mock_get_req_id(rfp, key):
-            call_count[0] += 1
-            if key == "REQ-001":
-                return REQ_UUID
-            elif key == "REQ-002":
-                return uuid.UUID("770e8400-e29b-41d4-a716-446655440006")
-            return await original_get_req_id(ws, rfp, key)
-        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+        async def mock_get_active_set(rfp_id):
+            return active_set
+        req_repo.get_active_requirement_set = mock_get_active_set
 
-        # Mock get_latest_completed_draft_run
-        original_get_draft = drafting_repo.get_latest_completed_draft_run
-        async def mock_get_draft(req_id):
-            if req_id == REQ_UUID:
-                return draft_run1
-            elif req_id == uuid.UUID("770e8400-e29b-41d4-a716-446655440006"):
-                return draft_run2
-            return await original_get_draft(ws, req_id)
-        drafting_repo.get_latest_completed_draft_run = mock_get_draft
-
-        # Mock list_evidence_for_run
         evidence_records = _make_evidence_records()
-        original_list_evidence = drafting_repo.list_evidence_for_run
         async def mock_list_evidence(run_id):
             return evidence_records
         drafting_repo.list_evidence_for_run = mock_list_evidence
@@ -651,6 +680,8 @@ class TestBuildExportDocument:
         assert len(export_doc.requirements) == 2
         assert export_doc.requirements[0].requirement_key == "REQ-001"
         assert export_doc.requirements[1].requirement_key == "REQ-002"
+        assert export_doc.requirements[0].requirement_text == "The system must support SAML 2.0."
+        assert export_doc.requirements[1].requirement_text == "The system must support OAuth 2.0."
         assert export_doc.requirements[0].effective_answer == "We support SAML 2.0."
         assert export_doc.requirements[1].effective_answer == "We support OAuth 2.0."
 
@@ -660,31 +691,54 @@ class TestBuildExportDocument:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
-        req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
-        await req_repo.complete_run(run.run_id, 1)
+        active_set = {
+            "requirement_set_id": str(uuid.uuid4()),
+            "rfp_id": str(RFP_UUID),
+            "version": 1,
+            "is_active": True,
+            "item_count": 1,
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "requirement_key": "REQ-001",
+                    "text": "Test requirement.",
+                    "modality": "mandatory",
+                    "category": "security",
+                    "item_type": "requirement",
+                    "source_references": [],
+                    "origin": "ai_extracted",
+                    "source_requirement_id": str(REQ_UUID),
+                    "position": 0,
+                    "is_deleted": False,
+                },
+            ],
+        }
 
-        # Draft run with edited answer (empty string is valid edit)
+        item_id = uuid.UUID(active_set["items"][0]["id"])
+
         draft_run = _make_draft_run(
             draft_answer="AI answer",
-            edited_answer="",  # Empty string edit
+            edited_answer="",
+            requirement_set_item_id=item_id,
+            requirement_set_id=uuid.UUID(active_set["requirement_set_id"]),
+            requirement_set_version=1,
+            requirement_text_snapshot="Test requirement.",
         )
-        drafting_repo._draft_runs[DRAFT_RUN_UUID] = draft_run
+        drafting_repo._draft_runs[draft_run.run_id] = draft_run
 
-        async def mock_get_req_id(rfp, key):
-            return REQ_UUID
-        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+        async def mock_get_active_set(rfp_id):
+            return active_set
+        req_repo.get_active_requirement_set = mock_get_active_set
 
-        async def mock_get_draft(req_id):
-            return draft_run
-        drafting_repo.get_latest_completed_draft_run = mock_get_draft
+        drafting_repo.list_evidence_for_run = AsyncMock(return_value=[])
 
         rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
 
         export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
 
-        assert export_doc.requirements[0].effective_answer == ""  # Empty string preserved
+        assert export_doc.requirements[0].effective_answer == ""
         assert export_doc.requirements[0].answer_is_edited is True
         assert export_doc.requirements[0].original_draft_answer == "AI answer"
 
@@ -694,24 +748,48 @@ class TestBuildExportDocument:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
-        req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
-        await req_repo.complete_run(run.run_id, 1)
+        active_set = {
+            "requirement_set_id": str(uuid.uuid4()),
+            "rfp_id": str(RFP_UUID),
+            "version": 1,
+            "is_active": True,
+            "item_count": 1,
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "requirement_key": "REQ-001",
+                    "text": "Test requirement.",
+                    "modality": "mandatory",
+                    "category": "security",
+                    "item_type": "requirement",
+                    "source_references": [],
+                    "origin": "ai_extracted",
+                    "source_requirement_id": str(REQ_UUID),
+                    "position": 0,
+                    "is_deleted": False,
+                },
+            ],
+        }
+
+        item_id = uuid.UUID(active_set["items"][0]["id"])
 
         draft_run = _make_draft_run(
             draft_answer="AI answer",
             edited_answer=None,
+            requirement_set_item_id=item_id,
+            requirement_set_id=uuid.UUID(active_set["requirement_set_id"]),
+            requirement_set_version=1,
+            requirement_text_snapshot="Test requirement.",
         )
-        drafting_repo._draft_runs[DRAFT_RUN_UUID] = draft_run
+        drafting_repo._draft_runs[draft_run.run_id] = draft_run
 
-        async def mock_get_req_id(rfp, key):
-            return REQ_UUID
-        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+        async def mock_get_active_set(rfp_id):
+            return active_set
+        req_repo.get_active_requirement_set = mock_get_active_set
 
-        async def mock_get_draft(req_id):
-            return draft_run
-        drafting_repo.get_latest_completed_draft_run = mock_get_draft
+        drafting_repo.list_evidence_for_run = AsyncMock(return_value=[])
 
         rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
 
@@ -726,18 +804,36 @@ class TestBuildExportDocument:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
-        req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
-        await req_repo.complete_run(run.run_id, 1)
+        active_set = {
+            "requirement_set_id": str(uuid.uuid4()),
+            "rfp_id": str(RFP_UUID),
+            "version": 1,
+            "is_active": True,
+            "item_count": 1,
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "requirement_key": "REQ-001",
+                    "text": "Test requirement.",
+                    "modality": "mandatory",
+                    "category": "security",
+                    "item_type": "requirement",
+                    "source_references": [],
+                    "origin": "ai_extracted",
+                    "source_requirement_id": str(REQ_UUID),
+                    "position": 0,
+                    "is_deleted": False,
+                },
+            ],
+        }
 
-        async def mock_get_req_id(rfp, key):
-            return REQ_UUID
-        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+        async def mock_get_active_set(rfp_id):
+            return active_set
+        req_repo.get_active_requirement_set = mock_get_active_set
 
-        async def mock_get_draft(req_id):
-            return None  # No completed draft
-        drafting_repo.get_latest_completed_draft_run = mock_get_draft
+        drafting_repo.list_evidence_for_run = AsyncMock(return_value=[])
 
         rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
 
@@ -748,70 +844,54 @@ class TestBuildExportDocument:
         assert export_doc.requirements[0].answered is False
 
     @pytest.mark.asyncio
-    async def test_selects_latest_completed_draft_run(self):
-        """Only latest completed draft run is used, not failed/in-progress."""
-        req_repo = InMemoryRequirementRepository()
-        drafting_repo = InMemoryDraftingRepository()
-
-        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
-        req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
-        await req_repo.complete_run(run.run_id, 1)
-
-        # Create multiple draft runs: completed, failed, running
-        completed_run = _make_draft_run(draft_answer="Completed answer", status="completed")
-        completed_run.run_id = uuid.uuid4()
-        failed_run = _make_draft_run(draft_answer="Failed answer", status="failed")
-        failed_run.run_id = uuid.uuid4()
-        running_run = _make_draft_run(draft_answer="Running answer", status="running")
-        running_run.run_id = uuid.uuid4()
-
-        drafting_repo._draft_runs[completed_run.run_id] = completed_run
-        drafting_repo._draft_runs[failed_run.run_id] = failed_run
-        drafting_repo._draft_runs[running_run.run_id] = running_run
-
-        async def mock_get_req_id(rfp, key):
-            return REQ_UUID
-        req_repo.get_requirement_id_for_rfp = mock_get_req_id
-
-        # Should return the completed one
-        async def mock_get_draft(req_id):
-            return completed_run
-        drafting_repo.get_latest_completed_draft_run = mock_get_draft
-
-        rfp_dict = {"rfp_id": str(RFP_UUID), "doc_id": "doc1", "title": "Test", "issuing_organization": "Org"}
-
-        export_doc = await build_export_document(rfp_dict, req_repo, drafting_repo)
-
-        assert export_doc.requirements[0].effective_answer == "Completed answer"
-
-    @pytest.mark.asyncio
     async def test_citations_resolved_from_evidence(self):
         """Citations include source details from evidence records."""
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
-        req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
-        await req_repo.complete_run(run.run_id, 1)
+        active_set = {
+            "requirement_set_id": str(uuid.uuid4()),
+            "rfp_id": str(RFP_UUID),
+            "version": 1,
+            "is_active": True,
+            "item_count": 1,
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "requirement_key": "REQ-001",
+                    "text": "Test requirement.",
+                    "modality": "mandatory",
+                    "category": "security",
+                    "item_type": "requirement",
+                    "source_references": [],
+                    "origin": "ai_extracted",
+                    "source_requirement_id": str(REQ_UUID),
+                    "position": 0,
+                    "is_deleted": False,
+                },
+            ],
+        }
+
+        item_id = uuid.UUID(active_set["items"][0]["id"])
 
         draft_run = _make_draft_run(
             draft_answer="AI answer",
+            requirement_set_item_id=item_id,
+            requirement_set_id=uuid.UUID(active_set["requirement_set_id"]),
+            requirement_set_version=1,
+            requirement_text_snapshot="Test requirement.",
             citations=[
                 {"evidence_id": "chunk_1", "excerpt": "SAML supported", "score": 0.9, "verified": True, "reason": "Match", "source_doc_id": "doc_1"},
                 {"evidence_id": "chunk_2", "excerpt": "OAuth supported", "score": 0.8, "verified": False, "reason": "Partial", "source_doc_id": "doc_2"},
             ],
         )
-        drafting_repo._draft_runs[DRAFT_RUN_UUID] = draft_run
+        drafting_repo._draft_runs[draft_run.run_id] = draft_run
 
-        async def mock_get_req_id(rfp, key):
-            return REQ_UUID
-        req_repo.get_requirement_id_for_rfp = mock_get_req_id
-
-        async def mock_get_draft(req_id):
-            return draft_run
-        drafting_repo.get_latest_completed_draft_run = mock_get_draft
+        async def mock_get_active_set(rfp_id):
+            return active_set
+        req_repo.get_active_requirement_set = mock_get_active_set
 
         evidence_records = _make_evidence_records()
         async def mock_list_evidence(run_id):
@@ -838,28 +918,50 @@ class TestBuildExportDocument:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run( "doc1", rfp_id=RFP_UUID)
-        req = _make_requirement_record("REQ-001", "Test requirement.")
-        await req_repo.save_requirements(run.run_id, "doc1", [req], rfp_id=RFP_UUID)
-        await req_repo.complete_run(run.run_id, 1)
+        active_set = {
+            "requirement_set_id": str(uuid.uuid4()),
+            "rfp_id": str(RFP_UUID),
+            "version": 1,
+            "is_active": True,
+            "item_count": 1,
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "requirement_key": "REQ-001",
+                    "text": "Test requirement.",
+                    "modality": "mandatory",
+                    "category": "security",
+                    "item_type": "requirement",
+                    "source_references": [],
+                    "origin": "ai_extracted",
+                    "source_requirement_id": str(REQ_UUID),
+                    "position": 0,
+                    "is_deleted": False,
+                },
+            ],
+        }
+
+        item_id = uuid.UUID(active_set["items"][0]["id"])
 
         draft_run = _make_draft_run(
             draft_answer="AI answer",
+            requirement_set_item_id=item_id,
+            requirement_set_id=uuid.UUID(active_set["requirement_set_id"]),
+            requirement_set_version=1,
+            requirement_text_snapshot="Test requirement.",
             citations=[
                 {"evidence_id": "chunk_missing", "excerpt": "Missing evidence", "score": 0.5, "verified": None, "reason": None, "source_doc_id": None},
             ],
         )
-        drafting_repo._draft_runs[DRAFT_RUN_UUID] = draft_run
+        drafting_repo._draft_runs[draft_run.run_id] = draft_run
 
-        async def mock_get_req_id(rfp, key):
-            return REQ_UUID
-        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+        async def mock_get_active_set(rfp_id):
+            return active_set
+        req_repo.get_active_requirement_set = mock_get_active_set
 
-        async def mock_get_draft(req_id):
-            return draft_run
-        drafting_repo.get_latest_completed_draft_run = mock_get_draft
-
-        evidence_records = _make_evidence_records()  # Doesn't have chunk_missing
+        evidence_records = _make_evidence_records()
         async def mock_list_evidence(run_id):
             return evidence_records
         drafting_repo.list_evidence_for_run = mock_list_evidence
@@ -1640,36 +1742,52 @@ class TestMixedEditedUneditedExport:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        # Setup: create extraction run with requirements
-        run = await req_repo.create_run("doc1", rfp_id=data["rfp_uuid"])
-        await req_repo.save_requirements(run.run_id, "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
-        await req_repo.complete_run(run.run_id, 4)
+        # Setup active RequirementSet items (not raw Requirement records)
+        active_set_items = []
+        for pos, (key, text) in enumerate([
+            ("REQ-A", "The system must support SAML 2.0 SSO."),
+            ("REQ-B", "The system must provide RBAC with MFA."),
+            ("REQ-C", "The system must offer 99.99% uptime SLA."),
+            ("REQ-D", "The system must support OAuth 2.0."),
+        ]):
+            item_id = uuid.uuid4()
+            active_set_items.append({
+                "id": str(item_id),
+                "requirement_key": key,
+                "text": text,
+                "modality": "mandatory",
+                "category": "security",
+                "item_type": "requirement",
+                "source_references": [],
+                "origin": "ai_extracted",
+                "source_requirement_id": str(data["req_ids"][pos]),
+                "position": pos,
+                "is_deleted": False,
+            })
 
-        # Setup draft runs
-        for run_id, draft_run in data["draft_runs"].items():
+        active_set = {
+            "requirement_set_id": str(uuid.uuid4()),
+            "rfp_id": str(data["rfp_uuid"]),
+            "version": 1,
+            "is_active": True,
+            "item_count": len(active_set_items),
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": active_set_items,
+        }
+
+        # Attach requirement_set_item_id to each draft run matching its set item
+        for pos, (run_id, draft_run) in enumerate(data["draft_runs"].items()):
+            draft_run.requirement_set_item_id = uuid.UUID(active_set_items[pos]["id"])
+            draft_run.requirement_set_id = uuid.UUID(active_set["requirement_set_id"])
+            draft_run.requirement_set_version = 1
+            draft_run.requirement_text_snapshot = active_set_items[pos]["text"]
             drafting_repo._draft_runs[run_id] = draft_run
 
-        # Mock get_requirement_id_for_rfp to return our requirement UUIDs
-        req_id_map = {
-            "REQ-A": data["req_ids"][0],
-            "REQ-B": data["req_ids"][1],
-            "REQ-C": data["req_ids"][2],
-            "REQ-D": data["req_ids"][3],
-        }
-        async def mock_get_req_id(rfp, key):
-            return req_id_map[key]
-        req_repo.get_requirement_id_for_rfp = mock_get_req_id
-
-        # Mock get_latest_completed_draft_run to return correct draft run per requirement
-        draft_run_map = {
-            data["req_ids"][0]: data["draft_runs"][data["draft_run_ids"][0]],
-            data["req_ids"][1]: data["draft_runs"][data["draft_run_ids"][1]],
-            data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
-            data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
-        }
-        async def mock_get_draft(req_id):
-            return draft_run_map.get(req_id)
-        drafting_repo.get_latest_completed_draft_run = mock_get_draft
+        # Mock get_active_requirement_set
+        async def mock_get_active_set(rfp_id):
+            return active_set
+        req_repo.get_active_requirement_set = mock_get_active_set
 
         # Mock list_evidence_for_run
         async def mock_list_evidence(run_id):
@@ -1724,33 +1842,54 @@ class TestMixedEditedUneditedExport:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run("doc1", rfp_id=data["rfp_uuid"])
-        await req_repo.save_requirements(run.run_id, "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
-        await req_repo.complete_run(run.run_id, 4)
+        # Setup active RequirementSet items
+        active_set_items = []
+        for pos, (key, text) in enumerate([
+            ("REQ-A", "The system must support SAML 2.0 SSO."),
+            ("REQ-B", "The system must provide RBAC with MFA."),
+            ("REQ-C", "The system must offer 99.99% uptime SLA."),
+            ("REQ-D", "The system must support OAuth 2.0."),
+        ]):
+            item_id = uuid.uuid4()
+            active_set_items.append({
+                "id": str(item_id),
+                "requirement_key": key,
+                "text": text,
+                "modality": "mandatory",
+                "category": "security",
+                "item_type": "requirement",
+                "source_references": [],
+                "origin": "ai_extracted",
+                "source_requirement_id": str(data["req_ids"][pos]),
+                "position": pos,
+                "is_deleted": False,
+            })
 
-        for run_id, draft_run in data["draft_runs"].items():
+        active_set = {
+            "requirement_set_id": str(uuid.uuid4()),
+            "rfp_id": str(data["rfp_uuid"]),
+            "version": 1,
+            "is_active": True,
+            "item_count": len(active_set_items),
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": active_set_items,
+        }
+
+        # Attach requirement_set_item_id to each draft run
+        for pos, (run_id, draft_run) in enumerate(data["draft_runs"].items()):
+            draft_run.requirement_set_item_id = uuid.UUID(active_set_items[pos]["id"])
+            draft_run.requirement_set_id = uuid.UUID(active_set["requirement_set_id"])
+            draft_run.requirement_set_version = 1
+            draft_run.requirement_text_snapshot = active_set_items[pos]["text"]
             drafting_repo._draft_runs[run_id] = draft_run
 
-        req_id_map = {
-            "REQ-A": data["req_ids"][0],
-            "REQ-B": data["req_ids"][1],
-            "REQ-C": data["req_ids"][2],
-            "REQ-D": data["req_ids"][3],
-        }
-        async def mock_get_req_id(rfp, key):
-            return req_id_map[key]
-        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+        # Mock get_active_requirement_set
+        async def mock_get_active_set(rfp_id):
+            return active_set
+        req_repo.get_active_requirement_set = mock_get_active_set
 
-        draft_run_map = {
-            data["req_ids"][0]: data["draft_runs"][data["draft_run_ids"][0]],
-            data["req_ids"][1]: data["draft_runs"][data["draft_run_ids"][1]],
-            data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
-            data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
-        }
-        async def mock_get_draft(req_id):
-            return draft_run_map.get(req_id)
-        drafting_repo.get_latest_completed_draft_run = mock_get_draft
-
+        # Mock list_evidence_for_run
         async def mock_list_evidence(run_id):
             return data["evidence_records"]
         drafting_repo.list_evidence_for_run = mock_list_evidence
@@ -1816,33 +1955,54 @@ class TestMixedEditedUneditedExport:
         req_repo = InMemoryRequirementRepository()
         drafting_repo = InMemoryDraftingRepository()
 
-        run = await req_repo.create_run("doc1", rfp_id=data["rfp_uuid"])
-        await req_repo.save_requirements(run.run_id, "doc1", data["requirements"], rfp_id=data["rfp_uuid"])
-        await req_repo.complete_run(run.run_id, 4)
+        # Setup active RequirementSet items
+        active_set_items = []
+        for pos, (key, text) in enumerate([
+            ("REQ-A", "The system must support SAML 2.0 SSO."),
+            ("REQ-B", "The system must provide RBAC with MFA."),
+            ("REQ-C", "The system must offer 99.99% uptime SLA."),
+            ("REQ-D", "The system must support OAuth 2.0."),
+        ]):
+            item_id = uuid.uuid4()
+            active_set_items.append({
+                "id": str(item_id),
+                "requirement_key": key,
+                "text": text,
+                "modality": "mandatory",
+                "category": "security",
+                "item_type": "requirement",
+                "source_references": [],
+                "origin": "ai_extracted",
+                "source_requirement_id": str(data["req_ids"][pos]),
+                "position": pos,
+                "is_deleted": False,
+            })
 
-        for run_id, draft_run in data["draft_runs"].items():
+        active_set = {
+            "requirement_set_id": str(uuid.uuid4()),
+            "rfp_id": str(data["rfp_uuid"]),
+            "version": 1,
+            "is_active": True,
+            "item_count": len(active_set_items),
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": active_set_items,
+        }
+
+        # Attach requirement_set_item_id to each draft run
+        for pos, (run_id, draft_run) in enumerate(data["draft_runs"].items()):
+            draft_run.requirement_set_item_id = uuid.UUID(active_set_items[pos]["id"])
+            draft_run.requirement_set_id = uuid.UUID(active_set["requirement_set_id"])
+            draft_run.requirement_set_version = 1
+            draft_run.requirement_text_snapshot = active_set_items[pos]["text"]
             drafting_repo._draft_runs[run_id] = draft_run
 
-        req_id_map = {
-            "REQ-A": data["req_ids"][0],
-            "REQ-B": data["req_ids"][1],
-            "REQ-C": data["req_ids"][2],
-            "REQ-D": data["req_ids"][3],
-        }
-        async def mock_get_req_id(rfp, key):
-            return req_id_map[key]
-        req_repo.get_requirement_id_for_rfp = mock_get_req_id
+        # Mock get_active_requirement_set
+        async def mock_get_active_set(rfp_id):
+            return active_set
+        req_repo.get_active_requirement_set = mock_get_active_set
 
-        draft_run_map = {
-            data["req_ids"][0]: data["draft_runs"][data["draft_run_ids"][0]],
-            data["req_ids"][1]: data["draft_runs"][data["draft_run_ids"][1]],
-            data["req_ids"][2]: data["draft_runs"][data["draft_run_ids"][2]],
-            data["req_ids"][3]: data["draft_runs"][data["draft_run_ids"][3]],
-        }
-        async def mock_get_draft(req_id):
-            return draft_run_map.get(req_id)
-        drafting_repo.get_latest_completed_draft_run = mock_get_draft
-
+        # Mock list_evidence_for_run
         async def mock_list_evidence(run_id):
             return data["evidence_records"]
         drafting_repo.list_evidence_for_run = mock_list_evidence
