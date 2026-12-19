@@ -231,7 +231,7 @@ async def create_requirement_set_from_items(
     )
 
 
-def _validate_bulk_save_items(
+async def _validate_bulk_save_items(
     items: List[RequirementSetItemInput],
     rfp_id: uuid.UUID,
     repo: RequirementRepository,
@@ -262,9 +262,17 @@ def _validate_bulk_save_items(
                     f"Item '{item.requirement_key}' with origin='ai_extracted' "
                     "requires a source_requirement_id"
                 )
-            # TODO: Validate that source_requirement_id belongs to the same RFP
-            # and to a completed extraction run. This requires a DB query
-            # that the repository doesn't currently expose directly.
+            # Validate that source_requirement_id belongs to the same RFP
+            # and to a completed extraction run.
+            if not await repo.validate_source_requirement(
+                rfp_id, item.source_requirement_id
+            ):
+                raise ValueError(
+                    f"Item '{item.requirement_key}' with origin='ai_extracted' "
+                    f"references source_requirement_id {item.source_requirement_id} "
+                    "that does not belong to this RFP or is not from a "
+                    "completed extraction run."
+                )
         elif item.origin == "user_added":
             if item.source_requirement_id is not None:
                 raise ValueError(
@@ -289,7 +297,7 @@ async def bulk_save_requirements(
     state of the requirement set.  Creates a new version atomically.
     """
     # Validate items.
-    _validate_bulk_save_items(request.items, rfp_id, repo)
+    await _validate_bulk_save_items(request.items, rfp_id, repo)
 
     # Check for identical save (no-op).
     active_set = await repo.get_active_requirement_set(rfp_id)

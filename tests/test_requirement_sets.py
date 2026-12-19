@@ -58,6 +58,8 @@ from app.requirements.repository import InMemoryRequirementRepository
 from app.requirements.schema import (
     BulkSaveRequest,
     BulkSaveResponse,
+    ExtractionRunRecord,
+    RequirementRecord,
     RequirementSetItemInput,
     SourceRef,
 )
@@ -103,6 +105,48 @@ def _make_item(
         position=position,
         is_deleted=is_deleted,
     )
+
+
+def _setup_completed_run_with_requirement(
+    repo: InMemoryRequirementRepository,
+    rfp_id: uuid.UUID,
+    run_id: str = "run-completed",
+    requirement_key: str = "REQ-001",
+) -> str:
+    """Set up a completed extraction run with one requirement and return its source_requirement_id."""
+    source_req_id = uuid.uuid5(uuid.NAMESPACE_DNS, requirement_key)
+    repo._run_order.append(run_id)
+    repo._runs[run_id] = ExtractionRunRecord(
+        run_id=run_id,
+        doc_id=DOC_ID,
+        rfp_id=str(rfp_id),
+        status="completed",
+        requirement_count=1,
+        errors=[],
+    )
+    repo._run_rfp_ids[run_id] = rfp_id
+    repo._run_initiated_at[run_id] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    repo._requirements[run_id] = [
+        RequirementRecord(
+            requirement_key=requirement_key,
+            doc_id=DOC_ID,
+            text=f"Requirement {requirement_key}",
+            section_title=None,
+            section_path=None,
+            page_number=1,
+            character_start=0,
+            character_end=len(f"Requirement {requirement_key}"),
+            modality="mandatory",
+            category="security",
+            item_type="requirement",
+            cross_references=[],
+            source_references=[],
+            confidence=1.0,
+            uncertainty_notes=[],
+            extraction_method="llm",
+        )
+    ]
+    return str(source_req_id)
 
 
 class TestInitialV1Creation:
@@ -240,6 +284,7 @@ class TestReAnalysisPreservesUserEditedSet:
         assert active_before["items"][0]["text"] == "User-edited requirement text."
 
         # Creating a new version via bulk save should work normally.
+        source_req_id = _setup_completed_run_with_requirement(repo, RFP_ID)
         bulk_req = BulkSaveRequest(
             expected_version=1,
             items=[
@@ -247,7 +292,7 @@ class TestReAnalysisPreservesUserEditedSet:
                     requirement_key="REQ-001",
                     text="Re-analyzed AI requirement.",
                     origin="ai_extracted",
-                    source_requirement_id=str(uuid.uuid4()),
+                    source_requirement_id=source_req_id,
                     position=0,
                 )
             ],
@@ -296,6 +341,7 @@ class TestBulkSaveVersioning:
             repo=repo,
         )
 
+        source_req_id = _setup_completed_run_with_requirement(repo, RFP_ID)
         bulk_req = BulkSaveRequest(
             expected_version=1,
             items=[
@@ -303,7 +349,7 @@ class TestBulkSaveVersioning:
                     requirement_key="REQ-001",
                     text="Updated text.",
                     origin="ai_extracted",
-                    source_requirement_id=str(uuid.uuid4()),
+                    source_requirement_id=source_req_id,
                     position=0,
                 )
             ],
@@ -349,6 +395,7 @@ class TestBulkSaveVersioning:
         )
 
         # First save bumps to v2.
+        source_req_id = _setup_completed_run_with_requirement(repo, RFP_ID)
         bulk_req_v2 = BulkSaveRequest(
             expected_version=1,
             items=[_make_item(
@@ -356,7 +403,7 @@ class TestBulkSaveVersioning:
                 text="V2 text",
                 position=0,
                 origin="ai_extracted",
-                source_requirement_id=str(uuid.uuid4()),
+                source_requirement_id=source_req_id,
             )],
         )
         await bulk_save_requirements(
@@ -364,6 +411,9 @@ class TestBulkSaveVersioning:
         )
 
         # Second save with stale expected_version=1 should fail.
+        source_req_id_stale = _setup_completed_run_with_requirement(
+            repo, RFP_ID, run_id="run-stale", requirement_key="REQ-001"
+        )
         bulk_req_stale = BulkSaveRequest(
             expected_version=1,
             items=[_make_item(
@@ -371,7 +421,7 @@ class TestBulkSaveVersioning:
                 text="Stale text",
                 position=0,
                 origin="ai_extracted",
-                source_requirement_id=str(uuid.uuid4()),
+                source_requirement_id=source_req_id_stale,
             )],
         )
         with pytest.raises(ValueError, match="Stale expected_version"):
@@ -387,11 +437,12 @@ class TestBulkSaveVersioning:
     @pytest.mark.asyncio
     async def test_identical_save_is_noop(self):
         repo = InMemoryRequirementRepository()
+        source_req_id = _setup_completed_run_with_requirement(repo, RFP_ID)
         item_input = _make_item(
             requirement_key="REQ-001",
             text="Identical text.",
             origin="ai_extracted",
-            source_requirement_id=str(uuid.uuid4()),
+            source_requirement_id=source_req_id,
             position=0,
         )
         # Create v1 via bulk save with expected_version=0 (no active set).
@@ -420,6 +471,7 @@ class TestBulkSaveVersioning:
     @pytest.mark.asyncio
     async def test_bulk_save_first_version_expected_version_zero(self):
         repo = InMemoryRequirementRepository()
+        source_req_id = _setup_completed_run_with_requirement(repo, RFP_ID)
         bulk_req = BulkSaveRequest(
             expected_version=0,
             items=[_make_item(
@@ -427,7 +479,7 @@ class TestBulkSaveVersioning:
                 text="First",
                 position=0,
                 origin="ai_extracted",
-                source_requirement_id=str(uuid.uuid4()),
+                source_requirement_id=source_req_id,
             )],
         )
         result = await bulk_save_requirements(
@@ -1425,3 +1477,252 @@ class TestProvenanceIntegrity:
         assert found_dr.requirement_set_id == set_id
         assert found_dr.requirement_set_version == 1
         assert found_dr.retrieval_run_id == retrieval_id
+
+
+class TestSourceRequirementValidation:
+    """Test source_requirement_id ownership validation (Gap 1)."""
+
+    @pytest.mark.asyncio
+    async def test_ai_extracted_valid_source_requirement_same_rfp_completed_run(self):
+        """Valid source_requirement_id from same RFP and completed run passes."""
+        repo = InMemoryRequirementRepository()
+        run_id = "run-completed"
+        repo._run_order.append(run_id)
+        repo._runs[run_id] = ExtractionRunRecord(
+            run_id=run_id,
+            doc_id=DOC_ID,
+            rfp_id=str(RFP_ID),
+            status="completed",
+            requirement_count=1,
+            errors=[],
+        )
+        repo._run_rfp_ids[run_id] = RFP_ID
+        repo._run_initiated_at[run_id] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        req_key = "REQ-001"
+        repo._requirements[run_id] = [
+            RequirementRecord(
+                requirement_key=req_key,
+                doc_id=DOC_ID,
+                text="The contractor shall provide services.",
+                section_title=None,
+                section_path=None,
+                page_number=1,
+                character_start=0,
+                character_end=35,
+                modality="mandatory",
+                category="security",
+                item_type="requirement",
+                cross_references=[],
+                source_references=[],
+                confidence=1.0,
+                uncertainty_notes=[],
+                extraction_method="llm",
+            )
+        ]
+        source_req_id = uuid.uuid5(uuid.NAMESPACE_DNS, req_key)
+
+        item = _make_item(
+            requirement_key="REQ-001",
+            text="Edited text.",
+            origin="ai_extracted",
+            source_requirement_id=str(source_req_id),
+            position=0,
+        )
+        bulk_req = BulkSaveRequest(expected_version=0, items=[item])
+        result = await bulk_save_requirements(
+            rfp_id=RFP_ID, request=bulk_req, repo=repo
+        )
+        assert result.version == 1
+
+    @pytest.mark.asyncio
+    async def test_ai_extracted_source_requirement_different_rfp(self):
+        """Source requirement from another RFP is rejected."""
+        repo = InMemoryRequirementRepository()
+        other_rfp = uuid.uuid4()
+        run_id = "run-completed"
+        repo._run_order.append(run_id)
+        repo._runs[run_id] = ExtractionRunRecord(
+            run_id=run_id,
+            doc_id=DOC_ID,
+            rfp_id=str(other_rfp),
+            status="completed",
+            requirement_count=1,
+            errors=[],
+        )
+        repo._run_rfp_ids[run_id] = other_rfp
+        repo._run_initiated_at[run_id] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        req_key = "REQ-001"
+        repo._requirements[run_id] = [
+            RequirementRecord(
+                requirement_key=req_key,
+                doc_id=DOC_ID,
+                text="The contractor shall provide services.",
+                section_title=None,
+                section_path=None,
+                page_number=1,
+                character_start=0,
+                character_end=35,
+                modality="mandatory",
+                category="security",
+                item_type="requirement",
+                cross_references=[],
+                source_references=[],
+                confidence=1.0,
+                uncertainty_notes=[],
+                extraction_method="llm",
+            )
+        ]
+        source_req_id = uuid.uuid5(uuid.NAMESPACE_DNS, req_key)
+
+        item = _make_item(
+            requirement_key="REQ-001",
+            text="Edited text.",
+            origin="ai_extracted",
+            source_requirement_id=str(source_req_id),
+            position=0,
+        )
+        bulk_req = BulkSaveRequest(expected_version=0, items=[item])
+        with pytest.raises(ValueError, match="does not belong to this RFP"):
+            await bulk_save_requirements(
+                rfp_id=RFP_ID, request=bulk_req, repo=repo
+            )
+
+    @pytest.mark.asyncio
+    async def test_ai_extracted_source_requirement_failed_run(self):
+        """Source requirement from a failed extraction run is rejected."""
+        repo = InMemoryRequirementRepository()
+        run_id = "run-failed"
+        repo._run_order.append(run_id)
+        repo._runs[run_id] = ExtractionRunRecord(
+            run_id=run_id,
+            doc_id=DOC_ID,
+            rfp_id=str(RFP_ID),
+            status="failed",
+            requirement_count=0,
+            errors=[],
+        )
+        repo._run_rfp_ids[run_id] = RFP_ID
+        repo._run_initiated_at[run_id] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        req_key = "REQ-001"
+        repo._requirements[run_id] = [
+            RequirementRecord(
+                requirement_key=req_key,
+                doc_id=DOC_ID,
+                text="The contractor shall provide services.",
+                section_title=None,
+                section_path=None,
+                page_number=1,
+                character_start=0,
+                character_end=35,
+                modality="mandatory",
+                category="security",
+                item_type="requirement",
+                cross_references=[],
+                source_references=[],
+                confidence=1.0,
+                uncertainty_notes=[],
+                extraction_method="llm",
+            )
+        ]
+        source_req_id = uuid.uuid5(uuid.NAMESPACE_DNS, req_key)
+
+        item = _make_item(
+            requirement_key="REQ-001",
+            text="Edited text.",
+            origin="ai_extracted",
+            source_requirement_id=str(source_req_id),
+            position=0,
+        )
+        bulk_req = BulkSaveRequest(expected_version=0, items=[item])
+        with pytest.raises(ValueError, match="does not belong to this RFP"):
+            await bulk_save_requirements(
+                rfp_id=RFP_ID, request=bulk_req, repo=repo
+            )
+
+    @pytest.mark.asyncio
+    async def test_ai_extracted_missing_source_requirement(self):
+        """Non-existent source_requirement_id is rejected."""
+        repo = InMemoryRequirementRepository()
+        item = _make_item(
+            requirement_key="REQ-001",
+            text="Edited text.",
+            origin="ai_extracted",
+            source_requirement_id=str(uuid.uuid4()),
+            position=0,
+        )
+        bulk_req = BulkSaveRequest(expected_version=0, items=[item])
+        with pytest.raises(ValueError, match="does not belong to this RFP"):
+            await bulk_save_requirements(
+                rfp_id=RFP_ID, request=bulk_req, repo=repo
+            )
+
+    @pytest.mark.asyncio
+    async def test_user_added_with_invalid_source_reference_rejected(self):
+        """User-added item with non-null source_requirement_id is rejected."""
+        repo = InMemoryRequirementRepository()
+        item = _make_item(
+            requirement_key="usr-001",
+            text="User-added custom requirement.",
+            origin="user_added",
+            source_requirement_id=str(uuid.uuid4()),
+            position=0,
+        )
+        bulk_req = BulkSaveRequest(expected_version=0, items=[item])
+        with pytest.raises(ValueError, match="must have source_requirement_id=NULL"):
+            await bulk_save_requirements(
+                rfp_id=RFP_ID, request=bulk_req, repo=repo
+            )
+
+    @pytest.mark.asyncio
+    async def test_source_requirement_run_rfp_mismatch_rejected(self):
+        """Requirement exists under a run whose RFP differs from the target RFP."""
+        repo = InMemoryRequirementRepository()
+        target_rfp = RFP_ID
+        other_rfp = uuid.uuid4()
+        run_id = "run-completed"
+        repo._run_order.append(run_id)
+        repo._runs[run_id] = ExtractionRunRecord(
+            run_id=run_id,
+            doc_id=DOC_ID,
+            rfp_id=str(other_rfp),  # Run belongs to a different RFP
+            status="completed",
+            requirement_count=1,
+            errors=[],
+        )
+        repo._run_rfp_ids[run_id] = other_rfp
+        repo._run_initiated_at[run_id] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        req_key = "REQ-001"
+        repo._requirements[run_id] = [
+            RequirementRecord(
+                requirement_key=req_key,
+                doc_id=DOC_ID,
+                text="The contractor shall provide services.",
+                section_title=None,
+                section_path=None,
+                page_number=1,
+                character_start=0,
+                character_end=35,
+                modality="mandatory",
+                category="security",
+                item_type="requirement",
+                cross_references=[],
+                source_references=[],
+                confidence=1.0,
+                uncertainty_notes=[],
+                extraction_method="llm",
+            )
+        ]
+        source_req_id = uuid.uuid5(uuid.NAMESPACE_DNS, req_key)
+
+        item = _make_item(
+            requirement_key="REQ-001",
+            text="Edited text.",
+            origin="ai_extracted",
+            source_requirement_id=str(source_req_id),
+            position=0,
+        )
+        bulk_req = BulkSaveRequest(expected_version=0, items=[item])
+        with pytest.raises(ValueError, match="does not belong to this RFP"):
+            await bulk_save_requirements(
+                rfp_id=target_rfp, request=bulk_req, repo=repo
+            )

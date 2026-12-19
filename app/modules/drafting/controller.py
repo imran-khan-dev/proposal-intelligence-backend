@@ -942,9 +942,25 @@ async def get_drafting_status_controller(
 
     try:
         if rfp_id is not None:
-            requirements = await list_requirements_for_rfp(rfp_id, req_repo)
+            active_set = await get_active_requirement_set(rfp_id, req_repo)
+            if active_set is not None:
+                requirement_set_id = uuid.UUID(active_set["requirement_set_id"])
+                requirement_set_version = active_set["version"]
+                set_items = [
+                    item for item in active_set.get("items", [])
+                    if not item.get("is_deleted")
+                ]
+            else:
+                requirement_set_id = None
+                requirement_set_version = None
+                set_items = []
+            requirements_total = len(set_items)
         else:
             requirements = await list_requirements(doc_id, req_repo)
+            requirement_set_id = None
+            requirement_set_version = None
+            set_items = []
+            requirements_total = len(requirements)
     except Exception as exc:
         logger.exception("Failed to list requirements for %s", doc_id)
         raise HTTPException(
@@ -953,40 +969,75 @@ async def get_drafting_status_controller(
 
     drafting_repo = PostgresDraftingRepository()
 
-    # Count runs by checking each requirement
-    requirements_total = len(requirements)
     evidence_runs_completed = 0
     draft_runs_completed = 0
     evidence_runs_failed = 0
     draft_runs_failed = 0
 
-    for req in requirements:
-        if rfp_id is not None:
-            requirement_id = await req_repo.get_requirement_id_for_rfp(
-                rfp_id, req.requirement_key
+    if rfp_id is not None:
+        for item in set_items:
+            requirement_set_item_id = (
+                uuid.UUID(item["id"]) if item.get("id") else None
             )
-        else:
+            source_req_id = item.get("source_requirement_id")
+            requirement_id = (
+                uuid.UUID(source_req_id) if source_req_id else None
+            )
+
+            # Try set-scoped lookup first (works for user-added and AI items).
+            evidence_run = await drafting_repo.get_latest_evidence_run(
+                requirement_set_item_id=requirement_set_item_id,
+                requirement_set_id=requirement_set_id,
+                requirement_set_version=requirement_set_version,
+            )
+            if evidence_run is None and requirement_id is not None:
+                # Fall back to legacy lookup for AI items.
+                evidence_run = await drafting_repo.get_latest_evidence_run(
+                    requirement_id=requirement_id
+                )
+            if evidence_run:
+                if evidence_run.status == "completed":
+                    evidence_runs_completed += 1
+                elif evidence_run.status == "failed":
+                    evidence_runs_failed += 1
+
+            draft_run = await drafting_repo.get_latest_draft_run(
+                requirement_set_item_id=requirement_set_item_id,
+                requirement_set_id=requirement_set_id,
+                requirement_set_version=requirement_set_version,
+            )
+            if draft_run is None and requirement_id is not None:
+                draft_run = await drafting_repo.get_latest_draft_run(
+                    requirement_id=requirement_id
+                )
+            if draft_run:
+                if draft_run.status == "completed":
+                    draft_runs_completed += 1
+                elif draft_run.status == "failed":
+                    draft_runs_failed += 1
+    else:
+        for req in requirements:
             requirement_id = await req_repo.get_requirement_id(
                 doc_id, req.requirement_key
             )
-        if requirement_id is None:
-            continue
+            if requirement_id is None:
+                continue
 
-        # Check evidence run
-        evidence_run = await drafting_repo.get_latest_evidence_run(requirement_id)
-        if evidence_run:
-            if evidence_run.status == "completed":
-                evidence_runs_completed += 1
-            elif evidence_run.status == "failed":
-                evidence_runs_failed += 1
+            # Check evidence run
+            evidence_run = await drafting_repo.get_latest_evidence_run(requirement_id)
+            if evidence_run:
+                if evidence_run.status == "completed":
+                    evidence_runs_completed += 1
+                elif evidence_run.status == "failed":
+                    evidence_runs_failed += 1
 
-        # Check draft run
-        draft_run = await drafting_repo.get_latest_draft_run(requirement_id)
-        if draft_run:
-            if draft_run.status == "completed":
-                draft_runs_completed += 1
-            elif draft_run.status == "failed":
-                draft_runs_failed += 1
+            # Check draft run
+            draft_run = await drafting_repo.get_latest_draft_run(requirement_id)
+            if draft_run:
+                if draft_run.status == "completed":
+                    draft_runs_completed += 1
+                elif draft_run.status == "failed":
+                    draft_runs_failed += 1
 
     # Determine overall status
     if requirements_total == 0:
@@ -1016,21 +1067,71 @@ async def edit_answer_controller(
 ) -> EditAnswerResponse:
 
     req_repo = PostgresRequirementRepository()
-    try:
-        requirement = await req_repo.get_requirement(doc_id, requirement_key)
-    except Exception as exc:
-        logger.exception("Failed to get requirement %s for %s", requirement_key, doc_id)
-        raise HTTPException(status_code=500, detail=f"Failed to get requirement: {exc}") from exc
+    factory = get_async_session_factory()
+    async with factory() as session:
+        rfp_id = await _resolve_rfp_for_doc(session, doc_id)
 
-    if requirement is None:
-        raise HTTPException(status_code=404, detail=f"Requirement '{requirement_key}' not found for document '{doc_id}'")
+    requirement_set_id = None
+    requirement_set_version = None
+    requirement_set_item_id = None
+    requirement_id = None
 
-    requirement_id = await req_repo.get_requirement_id(doc_id, requirement_key)
-    if requirement_id is None:
-        raise HTTPException(status_code=404, detail=f"Requirement '{requirement_key}' not found in database")
+    if rfp_id is not None:
+        # RFP-associated document: resolve against the active RequirementSet.
+        active_set = await get_active_requirement_set(rfp_id, req_repo)
+        if active_set is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No active requirement set found for RFP '{rfp_id}'. "
+                "Save requirements first via POST /api/rfp/{rfp_id}/requirements:save.",
+            )
+        requirement_set_id = uuid.UUID(active_set["requirement_set_id"])
+        requirement_set_version = active_set["version"]
+
+        # Find the item by key (excluding soft-deleted items).
+        for item in active_set.get("items", []):
+            if item.get("is_deleted"):
+                continue
+            if item["requirement_key"] == requirement_key:
+                requirement_set_item_id = uuid.UUID(item["id"])
+                source_req_id = item.get("source_requirement_id")
+                requirement_id = (
+                    uuid.UUID(source_req_id) if source_req_id else None
+                )
+                break
+
+        if requirement_set_item_id is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Requirement '{requirement_key}' not found for document '{doc_id}'",
+            )
+    else:
+        # Legacy document without RFP: use document-scoped requirement lookup.
+        try:
+            requirement = await req_repo.get_requirement(doc_id, requirement_key)
+        except Exception as exc:
+            logger.exception("Failed to get requirement %s for %s", requirement_key, doc_id)
+            raise HTTPException(status_code=500, detail=f"Failed to get requirement: {exc}") from exc
+
+        if requirement is None:
+            raise HTTPException(status_code=404, detail=f"Requirement '{requirement_key}' not found for document '{doc_id}'")
+
+        requirement_id = await req_repo.get_requirement_id(doc_id, requirement_key)
+        if requirement_id is None:
+            raise HTTPException(status_code=404, detail=f"Requirement '{requirement_key}' not found in database")
 
     drafting_repo = PostgresDraftingRepository()
-    draft_run = await drafting_repo.get_latest_draft_run(requirement_id=requirement_id)
+
+    # Look up the draft using set-scoped fields first.  For RFP documents,
+    # this ensures we never match a draft from a different set version.
+    draft_run = await drafting_repo.get_latest_draft_run(
+        requirement_set_item_id=requirement_set_item_id,
+        requirement_set_id=requirement_set_id,
+        requirement_set_version=requirement_set_version,
+    )
+    if draft_run is None and requirement_id is not None:
+        # Fall back to legacy lookup for AI items in legacy (non-RFP) context.
+        draft_run = await drafting_repo.get_latest_draft_run(requirement_id=requirement_id)
     if draft_run is None or draft_run.draft_answer is None:
         raise HTTPException(status_code=404, detail=f"No completed draft found for requirement '{requirement_key}'")
 

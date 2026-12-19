@@ -27,6 +27,7 @@ from app.modules.drafting.controller import (
     list_drafts_controller,
     get_draft_controller,
     get_drafting_status_controller,
+    edit_answer_controller,
     _resolve_rfp_for_doc,
 )
 from app.modules.drafting.schema import (
@@ -183,7 +184,7 @@ def _setup_active_requirement_set(repo: InMemoryRequirementRepository, rfp_id: u
             "item_type": req.item_type,
             "source_references": [],
             "origin": "ai_extracted",
-            "source_requirement_id": None,
+            "source_requirement_id": str(uuid.uuid4()),
             "position": pos,
             "is_deleted": False,
         })
@@ -660,3 +661,432 @@ class TestGetDraftingStatusRunSelection:
 
         assert isinstance(result, DraftingStatusResponse)
         assert result.requirements_total == 3
+
+
+class TestGap2DraftingStatusUserAddedItems:
+    """Gap 2: drafting status counts mixed AI + user-added items via active set."""
+
+    def _setup_mixed_repo(self, repo: InMemoryRequirementRepository):
+        """Create active RequirementSet v1 with mixed AI + user-added items."""
+        ai_req = _requirement_record("REQ-001", doc_id=DOC_1, page=1)
+        user_added_item = {
+            "id": str(uuid.uuid4()),
+            "requirement_key": "USER-001",
+            "text": "User-added custom requirement.",
+            "modality": "mandatory",
+            "category": "functional",
+            "item_type": "requirement",
+            "source_references": [],
+            "origin": "user_added",
+            "source_requirement_id": None,
+            "position": 0,
+            "is_deleted": False,
+        }
+        ai_item = {
+            "id": str(uuid.uuid4()),
+            "requirement_key": "REQ-001",
+            "text": "Requirement REQ-001",
+            "modality": "mandatory",
+            "category": "functional",
+            "item_type": "requirement",
+            "source_references": [],
+            "origin": "ai_extracted",
+            "source_requirement_id": str(uuid.uuid4()),
+            "position": 1,
+            "is_deleted": False,
+        }
+        set_id = str(uuid.uuid4())
+        set_dict = {
+            "requirement_set_id": set_id,
+            "rfp_id": str(RFP_1),
+            "version": 1,
+            "is_active": True,
+            "item_count": 2,
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": [user_added_item, ai_item],
+        }
+        repo._requirement_sets[set_id] = set_dict
+        repo._requirement_set_items[set_id] = [user_added_item, ai_item]
+        repo._rfp_active_set_id[RFP_1] = set_id
+        repo._rfp_set_versions[RFP_1] = 1
+        return set_id
+
+    @pytest.mark.asyncio
+    async def test_status_counts_user_added_and_ai_items(self):
+        """Both user-added and AI items count toward requirements_total."""
+        repo = InMemoryRequirementRepository()
+        self._setup_mixed_repo(repo)
+
+        mock_draft_repo = MagicMock()
+        mock_draft_repo.get_latest_evidence_run = AsyncMock(return_value=None)
+        mock_draft_repo.get_latest_draft_run = AsyncMock(return_value=None)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch(
+                "app.modules.drafting.controller._resolve_rfp_for_doc",
+                new=AsyncMock(return_value=RFP_1),
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresRequirementRepository",
+                return_value=repo,
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresDraftingRepository",
+                return_value=mock_draft_repo,
+            ))
+            stack.enter_context(_gasf_patch())
+            result = await get_drafting_status_controller(DOC_1)
+
+        assert result.requirements_total == 2
+        assert result.evidence_runs_completed == 0
+        assert result.draft_runs_completed == 0
+        assert result.overall_status == "running"
+
+    @pytest.mark.asyncio
+    async def test_status_set_scoped_lookup_for_user_added_item(self):
+        """User-added item uses set-scoped lookup (no requirement_id fallback)."""
+        repo = InMemoryRequirementRepository()
+        self._setup_mixed_repo(repo)
+
+        captured_calls = []
+
+        async def fake_get_latest_evidence_run(**kwargs):
+            captured_calls.append(kwargs)
+            return None
+
+        async def fake_get_latest_draft_run(**kwargs):
+            captured_calls.append(kwargs)
+            return None
+
+        mock_draft_repo = MagicMock()
+        mock_draft_repo.get_latest_evidence_run = AsyncMock(side_effect=fake_get_latest_evidence_run)
+        mock_draft_repo.get_latest_draft_run = AsyncMock(side_effect=fake_get_latest_draft_run)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch(
+                "app.modules.drafting.controller._resolve_rfp_for_doc",
+                new=AsyncMock(return_value=RFP_1),
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresRequirementRepository",
+                return_value=repo,
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresDraftingRepository",
+                return_value=mock_draft_repo,
+            ))
+            stack.enter_context(_gasf_patch())
+            await get_drafting_status_controller(DOC_1)
+
+        # Both calls should include set-scoped fields (set_id, set_version).
+        for call_kwargs in captured_calls:
+            if call_kwargs.get("requirement_set_item_id") is not None:
+                assert "requirement_set_id" in call_kwargs
+                assert call_kwargs["requirement_set_id"] is not None
+
+    @pytest.mark.asyncio
+    async def test_status_legacy_fallback_for_ai_item_with_requirement_id(self):
+        """AI item falls back to requirement_id lookup when set-scoped returns None."""
+        repo = InMemoryRequirementRepository()
+        self._setup_mixed_repo(repo)
+
+        legacy_run = MagicMock()
+        legacy_run.status = "completed"
+
+        async def fake_get_latest_evidence_run(**kwargs):
+            # Return None for set-scoped calls, a completed run for legacy call.
+            if kwargs.get("requirement_id") is not None:
+                return legacy_run
+            return None
+
+        async def fake_get_latest_draft_run(**kwargs):
+            return None
+
+        mock_draft_repo = MagicMock()
+        mock_draft_repo.get_latest_evidence_run = AsyncMock(side_effect=fake_get_latest_evidence_run)
+        mock_draft_repo.get_latest_draft_run = AsyncMock(side_effect=fake_get_latest_draft_run)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch(
+                "app.modules.drafting.controller._resolve_rfp_for_doc",
+                new=AsyncMock(return_value=RFP_1),
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresRequirementRepository",
+                return_value=repo,
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresDraftingRepository",
+                return_value=mock_draft_repo,
+            ))
+            stack.enter_context(_gasf_patch())
+            result = await get_drafting_status_controller(DOC_1)
+
+        # AI item (REQ-001) should get legacy fallback → 1 completed evidence run.
+        assert result.evidence_runs_completed == 1
+
+    @pytest.mark.asyncio
+    async def test_status_excludes_deleted_items(self):
+        """Deleted RequirementSet items are excluded from requirements_total."""
+        repo = InMemoryRequirementRepository()
+        self._setup_mixed_repo(repo)
+
+        # Mark the user-added item as deleted.
+        set_id = repo._rfp_active_set_id[RFP_1]
+        set_dict = repo._requirement_sets[set_id]
+        for item in set_dict["items"]:
+            if item["requirement_key"] == "USER-001":
+                item["is_deleted"] = True
+                break
+
+        mock_draft_repo = MagicMock()
+        mock_draft_repo.get_latest_evidence_run = AsyncMock(return_value=None)
+        mock_draft_repo.get_latest_draft_run = AsyncMock(return_value=None)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch(
+                "app.modules.drafting.controller._resolve_rfp_for_doc",
+                new=AsyncMock(return_value=RFP_1),
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresRequirementRepository",
+                return_value=repo,
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresDraftingRepository",
+                return_value=mock_draft_repo,
+            ))
+            stack.enter_context(_gasf_patch())
+            result = await get_drafting_status_controller(DOC_1)
+
+        # Only the non-deleted AI item remains.
+        assert result.requirements_total == 1
+        assert result.overall_status == "running"
+
+
+class TestGap3EditAnswerController:
+    """Gap 3: edit_answer_controller resolves active set items by key."""
+
+    def _setup_mixed_repo(self, repo: InMemoryRequirementRepository):
+        """Create active RequirementSet v1 with mixed AI + user-added items."""
+        ai_req = _requirement_record("REQ-001", doc_id=DOC_1, page=1)
+        user_added_item = {
+            "id": str(uuid.uuid4()),
+            "requirement_key": "USER-001",
+            "text": "User-added custom requirement.",
+            "modality": "mandatory",
+            "category": "functional",
+            "item_type": "requirement",
+            "source_references": [],
+            "origin": "user_added",
+            "source_requirement_id": None,
+            "position": 0,
+            "is_deleted": False,
+        }
+        ai_item = {
+            "id": str(uuid.uuid4()),
+            "requirement_key": "REQ-001",
+            "text": "Requirement REQ-001",
+            "modality": "mandatory",
+            "category": "functional",
+            "item_type": "requirement",
+            "source_references": [],
+            "origin": "ai_extracted",
+            "source_requirement_id": str(uuid.uuid4()),
+            "position": 1,
+            "is_deleted": False,
+        }
+        set_id = str(uuid.uuid4())
+        set_dict = {
+            "requirement_set_id": set_id,
+            "rfp_id": str(RFP_1),
+            "version": 1,
+            "is_active": True,
+            "item_count": 2,
+            "source_extraction_run_id": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items": [user_added_item, ai_item],
+        }
+        repo._requirement_sets[set_id] = set_dict
+        repo._requirement_set_items[set_id] = [user_added_item, ai_item]
+        repo._rfp_active_set_id[RFP_1] = set_id
+        repo._rfp_set_versions[RFP_1] = 1
+        return set_id, user_added_item["id"], ai_item["id"]
+
+    @pytest.mark.asyncio
+    async def test_edit_answer_for_user_added_item(self):
+        """User-added item (source_requirement_id=None) can be edited via set-scoped lookup."""
+        repo = InMemoryRequirementRepository()
+        set_id, user_item_id, _ = self._setup_mixed_repo(repo)
+
+        mock_draft_run = MagicMock()
+        mock_draft_run.edited_answer = None
+        mock_draft_run.requirement_set_item_id = uuid.UUID(user_item_id)
+        mock_draft_run.run_id = uuid.uuid4()
+        mock_draft_run.draft_answer = "original draft"
+
+        mock_updated_run = MagicMock()
+        mock_updated_run.requirement_id = uuid.uuid4()
+        mock_updated_run.requirement_key = "USER-001"
+        mock_updated_run.edited_answer = "User edited answer"
+        mock_updated_run.updated_at = datetime.now(timezone.utc)
+        mock_updated_run.draft_answer = "original draft"
+        mock_updated_run.composed_answer = "composed answer"
+        mock_updated_run.composed_segments = []
+        mock_updated_run.integrity = "compliant"
+        mock_updated_run.excluded_claims = []
+        mock_updated_run.review_notes = []
+        mock_updated_run.claim_semantic_results = []
+
+        async def fake_get_latest_draft_run(**kwargs):
+            return mock_draft_run
+
+        async def fake_complete_draft_run(**kwargs):
+            return None
+
+        async def fake_update_edited_answer(**kwargs):
+            return mock_updated_run
+
+        mock_draft_repo = MagicMock()
+        mock_draft_repo.get_latest_draft_run = AsyncMock(side_effect=fake_get_latest_draft_run)
+        mock_draft_repo.complete_draft_run = AsyncMock(side_effect=fake_complete_draft_run)
+        mock_draft_repo.update_edited_answer = AsyncMock(side_effect=fake_update_edited_answer)
+
+        from app.modules.drafting.schema import EditAnswerRequest
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch(
+                "app.modules.drafting.controller._resolve_rfp_for_doc",
+                new=AsyncMock(return_value=RFP_1),
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresRequirementRepository",
+                return_value=repo,
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresDraftingRepository",
+                return_value=mock_draft_repo,
+            ))
+            stack.enter_context(_gasf_patch())
+            result = await edit_answer_controller(
+                DOC_1, "USER-001",
+                EditAnswerRequest(edited_answer="User edited answer"),
+            )
+
+        assert result.requirement_key == "USER-001"
+        assert result.edited_answer == "User edited answer"
+
+    @pytest.mark.asyncio
+    async def test_edit_answer_for_ai_item(self):
+        """AI item (source_requirement_id set) can be edited via set-scoped lookup."""
+        repo = InMemoryRequirementRepository()
+        set_id, _, ai_item_id = self._setup_mixed_repo(repo)
+
+        mock_draft_run = MagicMock()
+        mock_draft_run.edited_answer = None
+        mock_draft_run.requirement_set_item_id = uuid.UUID(ai_item_id)
+        mock_draft_run.run_id = uuid.uuid4()
+        mock_draft_run.draft_answer = "original draft"
+
+        mock_updated_run = MagicMock()
+        mock_updated_run.requirement_id = uuid.uuid4()
+        mock_updated_run.requirement_key = "REQ-001"
+        mock_updated_run.edited_answer = "AI edited answer"
+        mock_updated_run.updated_at = datetime.now(timezone.utc)
+        mock_updated_run.draft_answer = "original draft"
+        mock_updated_run.composed_answer = "composed answer"
+        mock_updated_run.composed_segments = []
+        mock_updated_run.integrity = "compliant"
+        mock_updated_run.excluded_claims = []
+        mock_updated_run.review_notes = []
+        mock_updated_run.claim_semantic_results = []
+
+        async def fake_get_latest_draft_run(**kwargs):
+            return mock_draft_run
+
+        async def fake_complete_draft_run(**kwargs):
+            return None
+
+        async def fake_update_edited_answer(**kwargs):
+            return mock_updated_run
+
+        mock_draft_repo = MagicMock()
+        mock_draft_repo.get_latest_draft_run = AsyncMock(side_effect=fake_get_latest_draft_run)
+        mock_draft_repo.complete_draft_run = AsyncMock(side_effect=fake_complete_draft_run)
+        mock_draft_repo.update_edited_answer = AsyncMock(side_effect=fake_update_edited_answer)
+
+        from app.modules.drafting.schema import EditAnswerRequest
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch(
+                "app.modules.drafting.controller._resolve_rfp_for_doc",
+                new=AsyncMock(return_value=RFP_1),
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresRequirementRepository",
+                return_value=repo,
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresDraftingRepository",
+                return_value=mock_draft_repo,
+            ))
+            stack.enter_context(_gasf_patch())
+            result = await edit_answer_controller(
+                DOC_1, "REQ-001",
+                EditAnswerRequest(edited_answer="AI edited answer"),
+            )
+
+        assert result.requirement_key == "REQ-001"
+        assert result.edited_answer == "AI edited answer"
+
+    @pytest.mark.asyncio
+    async def test_edit_answer_item_not_found_404(self):
+        """Nonexistent requirement key returns 404."""
+        repo = InMemoryRequirementRepository()
+        self._setup_mixed_repo(repo)
+
+        from app.modules.drafting.schema import EditAnswerRequest
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch(
+                "app.modules.drafting.controller._resolve_rfp_for_doc",
+                new=AsyncMock(return_value=RFP_1),
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresRequirementRepository",
+                return_value=repo,
+            ))
+            stack.enter_context(_gasf_patch())
+            with pytest.raises(HTTPException) as exc:
+                await edit_answer_controller(
+                    DOC_1, "NONEXISTENT",
+                    EditAnswerRequest(edited_answer="x"),
+                )
+
+        assert exc.value.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_edit_answer_no_active_set_404(self):
+        """No active requirement set returns 404."""
+        repo = InMemoryRequirementRepository()
+
+        from app.modules.drafting.schema import EditAnswerRequest
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch(
+                "app.modules.drafting.controller._resolve_rfp_for_doc",
+                new=AsyncMock(return_value=RFP_1),
+            ))
+            stack.enter_context(patch(
+                "app.modules.drafting.controller.PostgresRequirementRepository",
+                return_value=repo,
+            ))
+            stack.enter_context(_gasf_patch())
+            with pytest.raises(HTTPException) as exc:
+                await edit_answer_controller(
+                    DOC_1, "REQ-001",
+                    EditAnswerRequest(edited_answer="x"),
+                )
+
+        assert exc.value.status_code == 404

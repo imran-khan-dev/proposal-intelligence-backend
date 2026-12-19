@@ -152,6 +152,17 @@ class RequirementRepository(ABC):
         ...
 
     @abstractmethod
+    async def validate_source_requirement(
+        self, rfp_id: uuid.UUID, source_requirement_id: uuid.UUID
+    ) -> bool:
+        """Validate that source_requirement_id belongs to the same RFP and a completed extraction run.
+
+        Returns True if the requirement exists, belongs to rfp_id, and its
+        ExtractionRun status is "completed". Returns False otherwise.
+        """
+        ...
+
+    @abstractmethod
     async def bulk_save_requirements(
         self,
         rfp_id: uuid.UUID,
@@ -607,6 +618,23 @@ class PostgresRequirementRepository(RequirementRepository):
             ]
             return result_dict
 
+    async def validate_source_requirement(
+        self, rfp_id: uuid.UUID, source_requirement_id: uuid.UUID
+    ) -> bool:
+        async with self._session_factory() as session:
+            stmt = (
+                select(Requirement.id)
+                .join(ExtractionRun, Requirement.run_id == ExtractionRun.id)
+                .where(
+                    Requirement.id == source_requirement_id,
+                    Requirement.rfp_id == rfp_id,
+                    ExtractionRun.rfp_id == rfp_id,
+                    ExtractionRun.status == "completed",
+                )
+            )
+            result = await session.execute(stmt)
+            return result.scalar_one_or_none() is not None
+
     async def bulk_save_requirements(
         self,
         rfp_id: uuid.UUID,
@@ -938,6 +966,23 @@ class InMemoryRequirementRepository(RequirementRepository):
                 )
                 return result
         return None
+
+    async def validate_source_requirement(
+        self, rfp_id: uuid.UUID, source_requirement_id: uuid.UUID
+    ) -> bool:
+        for run_id, requirements in self._requirements.items():
+            run = self._runs.get(run_id)
+            if run is None:
+                continue
+            if run.rfp_id is None or uuid.UUID(run.rfp_id) != rfp_id:
+                continue
+            if run.status != "completed":
+                continue
+            for req in requirements:
+                req_id = uuid.uuid5(uuid.NAMESPACE_DNS, req.requirement_key)
+                if req_id == source_requirement_id:
+                    return True
+        return False
 
     async def bulk_save_requirements(
         self,
