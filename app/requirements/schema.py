@@ -117,11 +117,22 @@ class RequirementListResponse(BaseModel):
 
 
 class RfpRequirementsListResponse(BaseModel):
-    """Response body for GET /api/rfps/{rfp_id}/requirements."""
+    """Response body for GET /api/rfps/{rfp_id}/requirements.
+
+    Returns items from the active RequirementSet version, including set
+    metadata (requirement_set_id, version) needed for optimistic locking
+    on subsequent save requests.  Item fields (origin, id, position,
+    source_requirement_id, is_deleted) enable round-trip editing and saving.
+    """
 
     rfp_id: str = Field(..., description="RFP identifier")
-    requirements: List[RequirementRecord] = Field(
-        default_factory=list, description="Extracted requirements for the RFP"
+    requirement_set_id: Optional[UUID] = Field(
+        None, description="Active RequirementSet identifier (null if no active set)"
+    )
+    version: int = Field(..., description="Active RequirementSet version")
+    requirements: List[RequirementSetItemResponse] = Field(
+        default_factory=list,
+        description="Active RequirementSet items (non-deleted)",
     )
 
 

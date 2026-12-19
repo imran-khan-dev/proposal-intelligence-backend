@@ -8,6 +8,7 @@ validation rules, drafting provenance, empty-set rejection, and legacy path.
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -16,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 def _make_draft_mock(
@@ -61,6 +62,7 @@ from app.requirements.schema import (
     ExtractionRunRecord,
     RequirementRecord,
     RequirementSetItemInput,
+    RequirementSetItemResponse,
     SourceRef,
 )
 from app.requirements.service import (
@@ -70,6 +72,7 @@ from app.requirements.service import (
     create_requirement_set_from_items,
     get_active_requirement_set,
 )
+from app.modules.rfp.controller import list_rfps_requirements_controller
 from app.modules.drafting.repository import InMemoryDraftingRepository
 from app.modules.drafting.schema import (
     DraftGenerationRunRecord,
@@ -1726,3 +1729,337 @@ class TestSourceRequirementValidation:
             await bulk_save_requirements(
                 rfp_id=target_rfp, request=bulk_req, repo=repo
             )
+
+
+class TestRfpRequirementsListResponse:
+    """Tests for GET /api/rfp/{id}/requirements response schema.
+
+    Verifies the response includes requirement_set_id and version for
+    optimistic locking, and item fields (origin, id, position,
+    source_requirement_id, is_deleted) needed for round-trip editing
+    and saving.
+    """
+
+    def _setup_completed_run_with_requirement(
+        self, repo: InMemoryRequirementRepository, rfp_id: uuid.UUID,
+        run_id: str = "run-completed", requirement_key: str = "REQ-001",
+    ) -> str:
+        """Set up a completed extraction run with one requirement.
+        Returns the source_requirement_id for the requirement."""
+        source_req_id = uuid.uuid5(uuid.NAMESPACE_DNS, requirement_key)
+        repo._run_order.append(run_id)
+        repo._runs[run_id] = ExtractionRunRecord(
+            run_id=run_id,
+            doc_id=DOC_ID,
+            rfp_id=str(rfp_id),
+            status="completed",
+            requirement_count=1,
+            errors=[],
+        )
+        repo._run_rfp_ids[run_id] = rfp_id
+        repo._run_initiated_at[run_id] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        repo._requirements[run_id] = [
+            RequirementRecord(
+                requirement_key=requirement_key,
+                doc_id=DOC_ID,
+                text=f"Requirement {requirement_key}",
+                section_title=None,
+                section_path=None,
+                page_number=1,
+                character_start=0,
+                character_end=len(f"Requirement {requirement_key}"),
+                modality="mandatory",
+                category="security",
+                item_type="requirement",
+                cross_references=[],
+                source_references=[],
+                confidence=1.0,
+                uncertainty_notes=[],
+                extraction_method="llm",
+            )
+        ]
+        return str(source_req_id)
+
+    def _patch_controller_deps(
+        self, repo: InMemoryRequirementRepository, rfp_id: uuid.UUID
+    ):
+        """Return patch contexts for list_rfps_requirements_controller."""
+        async def _fake_validate(rfp_id_arg: str) -> uuid.UUID:
+            return rfp_id
+
+        return [
+            patch(
+                "app.modules.rfp.controller._validate_rfp_access",
+                new=_fake_validate,
+            ),
+            patch(
+                "app.modules.rfp.controller.PostgresRequirementRepository",
+                return_value=repo,
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_list_returns_requirement_set_id_and_version(self):
+        """GET response includes requirement_set_id and version."""
+        repo = InMemoryRequirementRepository()
+        source_req_id = self._setup_completed_run_with_requirement(repo, RFP_ID)
+        items = [
+            _make_item(
+                requirement_key="REQ-001",
+                text="Original text.",
+                origin="ai_extracted",
+                source_requirement_id=source_req_id,
+                position=0,
+            )
+        ]
+        await bulk_save_requirements(
+            rfp_id=RFP_ID,
+            request=BulkSaveRequest(expected_version=0, items=items),
+            repo=repo,
+        )
+
+        patches = self._patch_controller_deps(repo, RFP_ID)
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            response = await list_rfps_requirements_controller(str(RFP_ID))
+
+        assert response.requirement_set_id is not None
+        assert response.version == 1
+        assert response.rfp_id == str(RFP_ID)
+
+    @pytest.mark.asyncio
+    async def test_list_items_have_origin_and_id(self):
+        """GET response items include origin, id, position, source_requirement_id."""
+        repo = InMemoryRequirementRepository()
+        source_req_id = self._setup_completed_run_with_requirement(repo, RFP_ID)
+        items = [
+            _make_item(
+                requirement_key="REQ-001",
+                text="Original text.",
+                origin="ai_extracted",
+                source_requirement_id=source_req_id,
+                position=0,
+            ),
+            _make_item(
+                requirement_key="usr-001",
+                text="User-added text.",
+                origin="user_added",
+                source_requirement_id=None,
+                position=1,
+            ),
+        ]
+        await bulk_save_requirements(
+            rfp_id=RFP_ID,
+            request=BulkSaveRequest(expected_version=0, items=items),
+            repo=repo,
+        )
+
+        patches = self._patch_controller_deps(repo, RFP_ID)
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            response = await list_rfps_requirements_controller(str(RFP_ID))
+
+        assert len(response.requirements) == 2
+        req_items = {r.requirement_key: r for r in response.requirements}
+        assert req_items["REQ-001"].origin == "ai_extracted"
+        assert req_items["REQ-001"].source_requirement_id == uuid.UUID(source_req_id)
+        assert req_items["REQ-001"].position == 0
+        assert req_items["usr-001"].origin == "user_added"
+        assert req_items["usr-001"].source_requirement_id is None
+        assert req_items["usr-001"].position == 1
+        assert req_items["REQ-001"].id is not None
+        assert req_items["usr-001"].id is not None
+
+    @pytest.mark.asyncio
+    async def test_list_excludes_deleted_items(self):
+        """GET response excludes soft-deleted items."""
+        repo = InMemoryRequirementRepository()
+        source_req_id = self._setup_completed_run_with_requirement(repo, RFP_ID)
+        items = [
+            _make_item(
+                requirement_key="REQ-001",
+                text="Keep this.",
+                origin="ai_extracted",
+                source_requirement_id=source_req_id,
+                position=0,
+            ),
+            _make_item(
+                requirement_key="usr-002",
+                text="Delete this.",
+                origin="user_added",
+                source_requirement_id=None,
+                position=1,
+                is_deleted=True,
+            ),
+        ]
+        await bulk_save_requirements(
+            rfp_id=RFP_ID,
+            request=BulkSaveRequest(expected_version=0, items=items),
+            repo=repo,
+        )
+
+        patches = self._patch_controller_deps(repo, RFP_ID)
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            response = await list_rfps_requirements_controller(str(RFP_ID))
+
+        assert len(response.requirements) == 1
+        assert response.requirements[0].requirement_key == "REQ-001"
+
+    @pytest.mark.asyncio
+    async def test_round_trip_get_edit_save_get(self):
+        """Full workflow: get → edit → save → get sees changes."""
+        repo = InMemoryRequirementRepository()
+        source_req_id = self._setup_completed_run_with_requirement(repo, RFP_ID)
+        items = [
+            _make_item(
+                requirement_key="REQ-001",
+                text="Original text.",
+                origin="ai_extracted",
+                source_requirement_id=source_req_id,
+                position=0,
+            ),
+        ]
+        await bulk_save_requirements(
+            rfp_id=RFP_ID,
+            request=BulkSaveRequest(expected_version=0, items=items),
+            repo=repo,
+        )
+
+        # GET v1
+        patches = self._patch_controller_deps(repo, RFP_ID)
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            v1 = await list_rfps_requirements_controller(str(RFP_ID))
+        assert v1.version == 1
+        assert v1.requirements[0].text == "Original text."
+
+        # Edit and save v2
+        save_req = BulkSaveRequest(
+            expected_version=1,
+            items=[
+                RequirementSetItemInput(
+                    requirement_key="REQ-001",
+                    text="Edited text.",
+                    modality=v1.requirements[0].modality,
+                    category=v1.requirements[0].category,
+                    item_type=v1.requirements[0].item_type,
+                    source_references=v1.requirements[0].source_references,
+                    origin=v1.requirements[0].origin,
+                    source_requirement_id=v1.requirements[0].source_requirement_id,
+                    position=v1.requirements[0].position,
+                    is_deleted=v1.requirements[0].is_deleted,
+                )
+            ],
+        )
+        save_result = await bulk_save_requirements(
+            rfp_id=RFP_ID, request=save_req, repo=repo
+        )
+        assert save_result.version == 2
+        assert save_result.item_count == 1
+
+        # GET v2 sees edited text
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            v2 = await list_rfps_requirements_controller(str(RFP_ID))
+        assert v2.version == 2
+        assert len(v2.requirements) == 1
+        assert v2.requirements[0].text == "Edited text."
+        assert v2.requirements[0].requirement_key == "REQ-001"
+
+    @pytest.mark.asyncio
+    async def test_round_trip_add_user_added_item(self):
+        """Full workflow: add user-added item → save → get sees it."""
+        repo = InMemoryRequirementRepository()
+        source_req_id = self._setup_completed_run_with_requirement(repo, RFP_ID)
+        items = [
+            _make_item(
+                requirement_key="REQ-001",
+                text="Original.",
+                origin="ai_extracted",
+                source_requirement_id=source_req_id,
+                position=0,
+            ),
+        ]
+        await bulk_save_requirements(
+            rfp_id=RFP_ID,
+            request=BulkSaveRequest(expected_version=0, items=items),
+            repo=repo,
+        )
+
+        patches = self._patch_controller_deps(repo, RFP_ID)
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            v1 = await list_rfps_requirements_controller(str(RFP_ID))
+        assert v1.version == 1
+        assert len(v1.requirements) == 1
+
+        # Add user-added item and save v2
+        save_req = BulkSaveRequest(
+            expected_version=1,
+            items=[
+                RequirementSetItemInput(
+                    requirement_key="REQ-001",
+                    text="Original.",
+                    modality="mandatory",
+                    category="functional",
+                    item_type="requirement",
+                    source_references=[],
+                    origin="ai_extracted",
+                    source_requirement_id=v1.requirements[0].source_requirement_id,
+                    position=0,
+                    is_deleted=False,
+                ),
+                RequirementSetItemInput(
+                    requirement_key="usr-001",
+                    text="New user requirement.",
+                    modality="optional",
+                    category="compliance",
+                    item_type="requirement",
+                    source_references=[],
+                    origin="user_added",
+                    source_requirement_id=None,
+                    position=1,
+                    is_deleted=False,
+                ),
+            ],
+        )
+        save_result = await bulk_save_requirements(
+            rfp_id=RFP_ID, request=save_req, repo=repo
+        )
+        assert save_result.version == 2
+        assert save_result.item_count == 2
+
+        # GET v2 sees both items
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            v2 = await list_rfps_requirements_controller(str(RFP_ID))
+        assert v2.version == 2
+        assert len(v2.requirements) == 2
+        keys = {r.requirement_key for r in v2.requirements}
+        assert keys == {"REQ-001", "usr-001"}
+        usr_item = [r for r in v2.requirements if r.requirement_key == "usr-001"][0]
+        assert usr_item.origin == "user_added"
+        assert usr_item.source_requirement_id is None
+
+    @pytest.mark.asyncio
+    async def test_list_no_active_set_returns_empty_with_null_set_id(self):
+        """GET with no active set returns empty requirements and null set metadata."""
+        repo = InMemoryRequirementRepository()
+
+        patches = self._patch_controller_deps(repo, RFP_ID)
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            response = await list_rfps_requirements_controller(str(RFP_ID))
+
+        assert response.requirement_set_id is None
+        assert response.version == 0
+        assert response.requirements == []

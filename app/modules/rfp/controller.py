@@ -39,6 +39,7 @@ from app.requirements.schema import (
     NoOpSaveResponse,
     RequirementDetailResponse,
     RfpRequirementsListResponse,
+    RequirementSetItemResponse,
     RequirementSetResponse,
     SourceReference,
 )
@@ -386,39 +387,49 @@ async def _validate_rfp_access(rfp_id: str):
 async def list_rfps_requirements_controller(rfp_id: str):
     await _validate_rfp_access(rfp_id)
     # Return the active RequirementSet items, not the latest ExtractionRun
-    # requirements.  If no active set exists yet, return an empty list.
+    # requirements.  If no active set exists yet, return an empty list with
+    # null set metadata.
     active_set = await get_active_requirement_set(
         uuid.UUID(rfp_id), PostgresRequirementRepository()
     )
     if active_set is None:
-        from app.requirements.schema import RequirementListResponse
-        return RfpRequirementsListResponse(rfp_id=rfp_id, requirements=[])
+        return RfpRequirementsListResponse(
+            rfp_id=rfp_id,
+            requirement_set_id=None,
+            version=0,
+            requirements=[],
+        )
     items = active_set.get("items", [])
     requirements = []
     for item in items:
         if item.get("is_deleted"):
             continue
         requirements.append(
-            RequirementRecord(
+            RequirementSetItemResponse(
+                id=UUID(item["id"]),
                 requirement_key=item["requirement_key"],
-                doc_id="",  # doc_id not stored on set items; supplied by caller if needed
                 text=item["text"],
-                section_title=None,
-                section_path=None,
-                page_number=None,
-                character_start=None,
-                character_end=None,
                 modality=item["modality"],
                 category=item["category"],
                 item_type=item.get("item_type"),
-                cross_references=[],
                 source_references=item.get("source_references", []),
-                confidence=1.0 if item.get("origin") == "ai_extracted" else 0.0,
-                uncertainty_notes=[],
-                extraction_method="llm" if item.get("origin") == "ai_extracted" else "manual",
+                origin=item.get("origin", "ai_extracted"),
+                source_requirement_id=(
+                    UUID(str(item["source_requirement_id"]))
+                    if item.get("source_requirement_id")
+                    else None
+                ),
+                position=item.get("position", 0),
+                is_deleted=item.get("is_deleted", False),
+                created_at=item.get("created_at", ""),
             )
         )
-    return RfpRequirementsListResponse(rfp_id=rfp_id, requirements=requirements)
+    return RfpRequirementsListResponse(
+        rfp_id=rfp_id,
+        requirement_set_id=UUID(active_set["requirement_set_id"]),
+        version=active_set["version"],
+        requirements=requirements,
+    )
 
 
 async def bulk_save_requirements_controller(
