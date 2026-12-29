@@ -1,7 +1,40 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _is_blank(value: str) -> bool:
+    return not value or not value.strip()
+
+
+def _normalize_criterion(item: Any) -> str:
+    """Normalize a single evaluation-criteria entry to a string.
+
+    Accepts plain strings unchanged. Accepts dictionaries that contain a
+    valid string ``criterion`` key and extracts that string. Rejects any
+    other shape with a clear error so malformed provider responses are not
+    silently discarded. Blank strings (empty or whitespace-only) are
+    rejected because they carry no usable criterion information.
+    """
+    if isinstance(item, str):
+        if _is_blank(item):
+            raise ValueError(
+                "evaluation_criteria entries must be non-blank strings"
+            )
+        return item
+    if isinstance(item, dict):
+        criterion = item.get("criterion")
+        if not isinstance(criterion, str) or _is_blank(criterion):
+            raise ValueError(
+                "evaluation_criteria dictionary entries must contain a "
+                "non-blank string 'criterion' key"
+            )
+        return criterion
+    raise ValueError(
+        f"evaluation_criteria entries must be strings or criterion objects, "
+        f"got {type(item).__name__}"
+    )
 
 
 class RFPAnalysis(BaseModel):
@@ -13,6 +46,13 @@ class RFPAnalysis(BaseModel):
     deliverables: list[str] = []
     evaluation_criteria: list[str] = []
     submission_requirements: list[str] = []
+
+    @field_validator("evaluation_criteria", mode="before")
+    @classmethod
+    def _normalize_evaluation_criteria(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            raise ValueError("evaluation_criteria must be a list")
+        return [_normalize_criterion(item) for item in value]
 
 
 class RfpAnalyzeResponse(BaseModel):
