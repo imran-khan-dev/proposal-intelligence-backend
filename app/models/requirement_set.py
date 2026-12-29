@@ -17,11 +17,13 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
     func,
+    text as sa_text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -198,6 +200,13 @@ class RequirementSetItem(Base):
             "requirement_set_id",
             "requirement_key",
             name="uq_requirement_set_item_set_key",
+        ),
+        Index(
+            "uq_requirement_set_item_source_req",
+            "requirement_set_id",
+            "source_requirement_id",
+            unique=True,
+            postgresql_where=sa_text("source_requirement_id IS NOT NULL"),
         ),
         CheckConstraint(
             "origin IN ('ai_extracted', 'user_added')",

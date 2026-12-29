@@ -30,7 +30,6 @@ def upgrade() -> None:
             postgresql.UUID(as_uuid=True),
             sa.ForeignKey("rfps.id", ondelete="CASCADE"),
             nullable=False,
-            index=True,
         ),
         sa.Column("version", sa.Integer, nullable=False),
         sa.Column(
@@ -93,7 +92,6 @@ def upgrade() -> None:
             postgresql.UUID(as_uuid=True),
             sa.ForeignKey("requirement_sets.id", ondelete="CASCADE"),
             nullable=False,
-            index=True,
         ),
         sa.Column("requirement_key", sa.String(255), nullable=False),
         sa.Column("text", sa.Text, nullable=False),
