@@ -1,0 +1,26 @@
+{
+  "dataset_version": "rfp_benchmark_v1",
+  "source_files": {
+    "DeltaTech_Municipal_Permitting_RFP_Test.pdf": "d4f3aeb606aee36c755951498ac692a68fe1f6e43657f52dec9fce44e9296f06",
+    "Permitting and Inspection Software RFP - Final_202506301434478751.pdf": "f429416fa43c7bbdebea7fe307cbfd8ebc1b6b46240bfefd5b899cc276729524",
+    "RFP026-50_Cybersecurity_Services.pdf": "09239329af3f94200ca798e38743f146e79ade7a766e67177d29c81f97f7e903"
+  },
+  "counts": {
+    "core": 40,
+    "appendix_a": 78,
+    "total": 118,
+    "by_document_core": {
+      "DeltaTech": 12,
+      "Burke": 9,
+      "Meriden": 19
+    }
+  },
+  "generation_date": "2026-12-30",
+  "validation": {
+    "jsonl_parse": true,
+    "unique_record_ids": true,
+    "unique_source_occurrence_ids": true,
+    "b27_both_present": true,
+    "b27_shared_cluster": true
+  }
+}
