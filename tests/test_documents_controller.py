@@ -302,7 +302,7 @@ class TestListDocumentsController:
     def test_list_documents(self):
         store = MagicMock()
         expected = [
-            {"doc_id": "doc-a", "source_filename": "a.txt", "chunk_count": 2, "pages": [1]}
+            {"doc_id": "doc-a", "source_filename": "a.txt", "source_type": "company_knowledge", "chunk_count": 2, "pages": [1]}
         ]
         with patch(
             "app.modules.documents.controller.get_vector_store", return_value=store
@@ -314,6 +314,7 @@ class TestListDocumentsController:
 
         assert len(resp.documents) == 1
         assert resp.documents[0].doc_id == "doc-a"
+        assert resp.documents[0].source_type == "company_knowledge"
 
 
 class TestGetDocumentController:

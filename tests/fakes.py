@@ -162,6 +162,7 @@ class InMemoryVectorStore(VectorStore):
                 docs[doc_id] = {
                     "doc_id": doc_id,
                     "source_filename": record.metadata.get("source_filename"),
+                    "source_type": record.metadata.get("source_type"),
                     "title": record.metadata.get("title")
                     or record.metadata.get("source_filename"),
                     "chunk_count": 0,

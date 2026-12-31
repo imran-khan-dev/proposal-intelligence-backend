@@ -32,12 +32,15 @@ def _summarize_chunks(chunks: List[DocumentChunk]) -> List[dict]:
             if document is not None:
                 source_filename = document.source_filename
                 title = document.title
+                source_type = document.source_type
             else:
                 source_filename = metadata.get("source_filename")
                 title = metadata.get("title") or metadata.get("source_filename")
+                source_type = metadata.get("source_type")
             docs[doc_id] = {
                 "doc_id": doc_id,
                 "source_filename": source_filename,
+                "source_type": source_type,
                 "title": title,
                 "chunk_count": 0,
                 "pages": set(),
