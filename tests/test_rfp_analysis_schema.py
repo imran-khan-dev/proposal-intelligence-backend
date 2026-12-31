@@ -58,9 +58,20 @@ def test_evaluation_criteria_empty_list():
     assert analysis.evaluation_criteria == []
 
 
-def test_evaluation_criteria_missing_criterion_key_rejected():
-    with pytest.raises(ValueError, match="'criterion' key"):
-        RFPAnalysis(evaluation_criteria=[{"name": "Technical approach"}])
+def test_evaluation_criteria_name_key_accepted():
+    analysis = RFPAnalysis(
+        evaluation_criteria=[{"name": "Technical approach"}]
+    )
+    assert analysis.evaluation_criteria == ["Technical approach"]
+
+
+def test_evaluation_criteria_criterion_takes_precedence():
+    analysis = RFPAnalysis(
+        evaluation_criteria=[
+            {"criterion": "Criterion text", "name": "Name text"}
+        ]
+    )
+    assert analysis.evaluation_criteria == ["Criterion text"]
 
 
 def test_evaluation_criteria_non_string_criterion_rejected():

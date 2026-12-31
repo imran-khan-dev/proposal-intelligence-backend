@@ -70,6 +70,10 @@ class DocumentResponse(BaseModel):
     source_filename: Optional[str] = Field(
         None, description="Original filename of the source document"
     )
+    source_type: Optional[str] = Field(
+        None,
+        description="Document source type (e.g. 'rfp' or 'company_knowledge')",
+    )
     title: Optional[str] = Field(None, description="Document title")
     chunk_count: int = Field(..., description="Number of chunks stored")
     pages: List[int] = Field(

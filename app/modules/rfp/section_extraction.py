@@ -25,7 +25,7 @@ import re
 from enum import Enum
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.requirements.classification import RequirementCategory, RequirementModality
 from app.requirements.parsing import StructuredTextParser
@@ -56,6 +56,13 @@ class ExtractionCategory(str, Enum):
     DELIVERABLE = "deliverable"
     SUBMISSION_REQUIREMENT = "submission_requirement"
     EVALUATION_CRITERION = "evaluation_criterion"
+
+
+class Actionability(str, Enum):
+    """Whether an item imposes an actionable vendor obligation."""
+
+    ACTIONABLE = "actionable"
+    INFORMATIONAL = "informational"
 
 
 _ALLOWED_CATEGORIES = {c.value for c in ExtractionCategory}
@@ -132,13 +139,21 @@ class ExtractedItem(BaseModel):
     text represents.  ``category`` is the subject-area dimension (functional,
     technical, security, ...) — what the text is about.  They are independent:
     a requirement can be technical or security; a deliverable can be
-    implementation or support_and_maintenance.
+    implementation or support_and_maintenance.  ``actionability`` is a
+    transient classification deciding whether the text imposes an actionable
+    vendor obligation or is informational context; it is not persisted on
+    Requirement/RequirementSetItem.
     """
 
     text: str = Field(..., description="Item text, original wording preserved")
     item_type: ExtractionCategory = Field(
         ...,
         description="Item type: requirement | deliverable | submission_requirement | evaluation_criterion",
+    )
+    actionability: Actionability = Field(
+        default=Actionability.ACTIONABLE,
+        description="actionable | informational. Required in LLM responses; "
+        "the default is only for internal/test construction.",
     )
     category: Optional[RequirementCategory] = Field(
         None,
@@ -173,6 +188,26 @@ class SectionExtraction(BaseModel):
     items: List[ExtractedItem] = Field(
         default_factory=list, description="Extracted items for the section"
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_actionability(cls, values):
+        """Reject LLM responses that omit actionability (fail closed).
+
+        ExtractedItem has a default for internal/test construction, but the
+        provider response must explicitly carry the field so omission cannot
+        silently become actionable.
+        """
+        if isinstance(values, dict):
+            items = values.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and "actionability" not in item:
+                        raise ValueError(
+                            "Each extracted item must include 'actionability'; "
+                            "omission is rejected."
+                        )
+        return values
 
 
 # ---------------------------------------------------------------------------
@@ -238,11 +273,21 @@ Your task is to identify the actual vendor requirements, deliverables, submissio
 
 Two independent dimensions must be assigned:
 
-Item type (what kind of artifact the text represents):
-- requirement: a functional or technical need the responder must satisfy.
-- deliverable: a tangible output, document, or work product the responder must produce.
-- submission_requirement: a procedural requirement for submitting the proposal (format, file types, contact, portal, deadline).
+Item type (what kind of artifact the text represents). Apply these decision rules strictly:
+- requirement: a functional or technical need/capability the responder must satisfy or provide. Includes scope statements of needs ("The scope includes X"), compliance obligations, and vendor capabilities. NOT a tangible output.
+- deliverable: a tangible output, document, or work product the responder must produce and hand over (reports, plans, training, artifacts). Only use when the text names a concrete artifact to be delivered.
+- submission_requirement: a procedural requirement for submitting the proposal (format, file types, contact, portal, deadline, references, evidence to include). Use when the vendor is asked to state/describe/identify something in the proposal.
 - evaluation_criterion: a scoring factor or rubric the evaluator will use to grade submissions.
+
+Decision boundaries:
+- "Vendor shall describe/state/identify/provide evidence of X in the proposal" -> submission_requirement, not deliverable.
+- A deliverable must name a concrete artifact; if only an activity/capability is mentioned, use requirement.
+- Do not treat a scope summary as a requirement merely because it lists project activities.
+
+Actionability (does the text impose an actionable vendor obligation?):
+- actionable: vendor obligations, required system capabilities, required services and activities, requested deliverables, proposal submission instructions, and evaluation criteria.
+- informational: buyer intentions and objectives, procurement invitations, general project background, descriptions of existing problems, explanatory scope summaries that do not independently impose an obligation, and statements about the City's procurement rights or internal processes.
+Do not rely exclusively on words such as must, shall or will. Evaluate who is acting and whether an obligation is imposed. Buyer intentions can sometimes communicate genuine desired capabilities; judge the surrounding context. A compound passage containing context and an actual obligation is actionable — extract only the obligation. Do not split every capability sentence into a separate item.
 
 Subject-area category (what the text is about):
 - functional: features, capabilities, user-facing behavior.
@@ -258,9 +303,16 @@ Subject-area category (what the text is about):
 - uncertain: the subject area cannot be determined from the text.
 
 Item type and subject area are different dimensions. Examples:
-- "The system must support SAML 2.0 single sign-on." → item_type=requirement, category=security
-- "The vendor shall provide administrator training." → item_type=deliverable, category=implementation
-- "Proposals must include three vendor references." → item_type=submission_requirement, category=submission
+- "The system shall support role-based access control." → item_type=requirement, actionability=actionable, category=security
+- "Vendor shall provide a delivery plan." → item_type=deliverable, actionability=actionable, category=implementation
+- "Proposals must include three vendor references." → item_type=submission_requirement, actionability=actionable, category=submission
+- "Vendor shall describe code review and dependency review practices." → item_type=submission_requirement, actionability=actionable, category=submission
+- "Vendor shall identify any current FedRAMP authorization applicable to proposed service." → item_type=requirement, actionability=actionable, category=compliance
+- "The City intends to replace fragmented permit-tracking processes with a secure, accessible service." → item_type=requirement, actionability=informational (buyer intention/objective)
+- "The City of Riverton invites qualified vendors to propose a solution." → item_type=requirement, actionability=informational (procurement invitation)
+- "The City seeks a browser-based platform centralizing workflow." → item_type=requirement, actionability=informational (buyer intention; may signal a genuine capability if context imposes it)
+- "Scope includes discovery, UX/app development, APIs/database, integration, migration and deployment." → item_type=requirement, actionability=informational when this is only a scope summary
+- "The City currently uses legacy software; the vendor shall migrate all historical records into the new system." → actionable=actionable, extract only the obligation sentence
 
 Allowed modalities:
 - mandatory: the responder must comply (must/shall/required).
@@ -268,7 +320,7 @@ Allowed modalities:
 - informational: background or context stated as fact, not binding.
 - uncertain: the bindingness cannot be determined from the text.
 
-For each item provide: text, item_type, category, modality, confidence (0..1), and optionally source_section and source_page.
+For each item provide: text, item_type, actionability, category, modality, confidence (0..1), and optionally source_section and source_page.
 
 Use category=uncertain or omit category when the subject area is genuinely unclear; do not invent a subject area.
 
@@ -279,6 +331,8 @@ Extraction rules:
 - Do not extract present-tense factual statements about the buyer's history, current state, or existing systems (e.g., "The department has used...", "The organization currently uses...", "The agency operates..."). These are background context, not vendor obligations or deliverables.
 - Do not reject an entire passage merely because it mentions the buyer's history, current state, or existing systems. If the passage also contains an explicit vendor obligation, extract the obligation while excluding the background information.
 - Do not turn disclaimers or statements describing what the buyer does not require into vendor obligations.
+- Extract every candidate item, including informational context, and assign its actionability explicitly. Do not omit informational items from the response; consolidation filters them from the actionable result.
+- For compound passages, extract only the actionable obligation and classify it actionable; do not include the informational context as a separate item.
 - Preserve the original meaning and wording as closely as possible; do not paraphrase.
 - Do not invent requirements.
 - Use the section heading and surrounding context when interpreting statements.
@@ -474,19 +528,140 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip().lower()
 
 
+_MIN_CONTAINMENT_CHARS = 40
+_MAX_CONTAINMENT_RATIO = 10
+_MAX_CONTAINMENT_ABS_EXTRA = 200
+
+
+def _is_valid_page(page_number: Optional[int]) -> bool:
+    """True for a positive integer page number (1-based)."""
+    return (
+        isinstance(page_number, int)
+        and not isinstance(page_number, bool)
+        and page_number >= 1
+    )
+
+
+def _containment_candidates(
+    item_text: str, elements: List[_ElementRef]
+) -> List[_ElementRef]:
+    """Return elements whose normalized text contains the extracted item.
+
+    Only the supported direction (element contains item) is considered. A
+    long item must never be attributed because a short element is contained
+    inside it. Candidates must be substantial (>= ``_MIN_CONTAINMENT_CHARS``)
+    and bounded in size relative to the item: the element must not exceed
+    ``_MAX_CONTAINMENT_RATIO`` times the item length plus
+    ``_MAX_CONTAINMENT_ABS_EXTRA`` characters. Exact matches are excluded
+    and handled separately.
+    """
+    item_n = _normalize_text(item_text)
+    item_len = len(item_n)
+    if item_len < _MIN_CONTAINMENT_CHARS:
+        return []
+
+    candidates: List[_ElementRef] = []
+    for el in elements:
+        el_n = _normalize_text(el.text)
+        el_len = len(el_n)
+        if el_len < _MIN_CONTAINMENT_CHARS:
+            continue
+        if item_n not in el_n:
+            continue
+        if el_len > _MAX_CONTAINMENT_RATIO * item_len + _MAX_CONTAINMENT_ABS_EXTRA:
+            continue
+        candidates.append(el)
+    return candidates
+
+
+def _resolve_exact_matches(
+    matches: List[_ElementRef],
+) -> Optional[tuple[int, _ElementRef]]:
+    """Resolve exact matches, returning (page, chosen element) or None.
+
+    - All matches must share one valid 1-based page; otherwise None.
+    - Invalid/missing page metadata invalidates the group.
+    - Among same-page matches, deterministically choose the earliest offset.
+    """
+    if not matches:
+        return None
+    if any(not _is_valid_page(el.page_number) for el in matches):
+        return None
+    pages = {el.page_number for el in matches}
+    if len(pages) != 1:
+        return None
+    page = pages.pop()
+    matched = min(
+        matches, key=lambda el: (el.character_start, el.character_end)
+    )
+    return page, matched
+
+
+def _resolve_containment_matches(
+    candidates: List[_ElementRef],
+) -> Optional[tuple[int, _ElementRef]]:
+    """Resolve containment candidates to one page and the most specific element.
+
+    All candidates must share one valid page. On that page, prefer the
+    shortest containing element. If several equally short candidates have
+    materially different provenance (offsets/text), return None.
+    """
+    if not candidates:
+        return None
+    if any(not _is_valid_page(el.page_number) for el in candidates):
+        return None
+    pages = {el.page_number for el in candidates}
+    if len(pages) != 1:
+        return None
+    page = pages.pop()
+    same_page = [el for el in candidates if el.page_number == page]
+    lengths = [len(_normalize_text(el.text)) for el in same_page]
+    min_len = min(lengths)
+    best = [el for el, length in zip(same_page, lengths) if length == min_len]
+    if len(best) > 1:
+        signatures = {
+            (el.character_start, el.character_end, _normalize_text(el.text))
+            for el in best
+        }
+        if len(signatures) > 1:
+            return None
+    return page, best[0]
+
+
+def _section_fallback_page(section: Section) -> Optional[int]:
+    """Return a validated single-page fallback, or None.
+
+    Requires exactly one valid 1-based page number. If element page metadata
+    is present, it must agree with that page (no contradiction).
+    """
+    if len(section.page_numbers) != 1:
+        return None
+    page = section.page_numbers[0]
+    if not _is_valid_page(page):
+        return None
+    element_pages = {el.page_number for el in section.elements}
+    if element_pages and any(not _is_valid_page(p) for p in element_pages):
+        return None
+    if element_pages and element_pages != {page}:
+        return None
+    return page
+
+
 def _attribute_page(
     item: ExtractedItem, section: Section, warnings: List[str]
 ) -> None:
     """Resolve ``source_page`` and source references for an item.
 
-    - An LLM-provided page is validated against the unit's own pages.
-    - A missing page is resolved by matching the item text against the unit's
-      original elements; a unique element match yields that element's page
-      number and character offsets.
-    - No reliable match leaves ``source_page=None`` with a warning.
-    - An item from a multi-page section is never defaulted to the section's
-      first page.
-    - LLM-generated character offsets are never trusted as authoritative.
+    Resolution order:
+    1. An LLM-provided page is validated against the unit's own pages.
+    2. An exact normalized text match (preserved behavior) yields the element
+       page and offsets when exactly one element matches.
+    3. A unique containment match (item contained in an element, or element
+       contained in item) resolves to a single page when candidates are
+       unambiguous and substantial.
+    4. A section-level fallback applies only when the section spans exactly
+       one physical page.
+    5. Otherwise attribution is null (no guessing).
     """
     if item.source_section is None:
         item.source_section = section.title
@@ -499,7 +674,7 @@ def _attribute_page(
 
     if item.source_page is not None:
         # Validate an LLM-provided page against this unit's available pages.
-        if item.source_page in section.page_numbers:
+        if _is_valid_page(item.source_page) and item.source_page in section.page_numbers:
             pass  # LLM-provided page is valid; character offsets remain None.
         else:
             item.source_page = None
@@ -510,28 +685,57 @@ def _attribute_page(
             )
     else:
         # No page provided: match against original elements.
-        matches = [
+        exact_matches = [
             el
             for el in section.elements
             if _normalize_text(el.text) == _normalize_text(item.text)
         ]
-        if len(matches) == 1:
-            matched = matches[0]
-            item.source_page = matched.page_number
-            item.character_start = matched.character_start
-            item.character_end = matched.character_end
-            ref.page_number = matched.page_number
-            ref.character_start = matched.character_start
-            ref.character_end = matched.character_end
-            ref.element_text = matched.text
-        else:
-            item.source_page = None
-            ref.page_number = None
-            if len(section.page_numbers) > 1:
+        if exact_matches:
+            resolved = _resolve_exact_matches(exact_matches)
+            if resolved is None:
+                item.source_page = None
+                ref.page_number = None
                 warnings.append(
                     f"Could not attribute page for item '{item.text}' in "
-                    f"section '{section.title}'; no unique element match."
+                    f"section '{section.title}'; exact matches are ambiguous "
+                    f"or have invalid page metadata."
                 )
+            else:
+                page, matched = resolved
+                item.source_page = page
+                item.character_start = matched.character_start
+                item.character_end = matched.character_end
+                ref.page_number = page
+                ref.character_start = matched.character_start
+                ref.character_end = matched.character_end
+                ref.element_text = matched.text
+        else:
+            candidates = _containment_candidates(item.text, section.elements)
+            resolved = _resolve_containment_matches(candidates)
+            if resolved is not None:
+                page, matched = resolved
+                item.source_page = page
+                item.character_start = matched.character_start
+                item.character_end = matched.character_end
+                ref.page_number = page
+                ref.character_start = matched.character_start
+                ref.character_end = matched.character_end
+                ref.element_text = matched.text
+            else:
+                page = _section_fallback_page(section)
+                if page is not None and len(_normalize_text(item.text)) >= _MIN_CONTAINMENT_CHARS:
+                    # Section-level fallback: section occupies exactly one page.
+                    item.source_page = page
+                    ref.page_number = page
+                else:
+                    item.source_page = None
+                    ref.page_number = None
+                    if len(section.page_numbers) > 1:
+                        warnings.append(
+                            f"Could not attribute page for item '{item.text}' in "
+                            f"section '{section.title}'; no unique element match "
+                            f"or ambiguous."
+                        )
 
     if ref not in item.source_references:
         item.source_references.append(ref)
@@ -612,6 +816,7 @@ def consolidate(
     Behavior:
     - Skip failed sections (error preserved in the outcome).
     - Reject items with empty text or disallowed category/modality.
+    - Exclude informational items; only actionable items reach the result.
     - Validate source page references against ``page_count`` (out-of-range
       refs are cleared, not failed).
     - Normalize whitespace in item text.
@@ -670,12 +875,22 @@ def consolidate(
             item.source_page = None
         validated.append(item)
 
+    # Stage 1b: drop informational context; only actionable items survive.
+    actionable_items: List[ExtractedItem] = []
+    for item in validated:
+        if item.actionability is not Actionability.ACTIONABLE:
+            warnings.append(
+                f"Excluded informational item: {item.text[:120]!r}"
+            )
+            continue
+        actionable_items.append(item)
+
     # Stage 2: exact-deduplication (normalized text, first occurrence wins).
     # All source references from duplicates are merged into the kept item.
     final_items: List[ExtractedItem] = []
     seen_index: dict[str, int] = {}
     exact_dups = 0
-    for item in validated:
+    for item in actionable_items:
         key = _normalize_text(item.text)
         if key in seen_index:
             exact_dups += 1
