@@ -1,0 +1,14 @@
+[
+  {"id": "REQ-1", "text": "The system must support SAML 2.0 single sign-on.", "context": "Security section", "item_type": "requirement", "rationale": "Functional/technical need"},
+  {"id": "REQ-3", "text": "The scope includes deployment.", "context": "Scope section", "item_type": "requirement", "rationale": "Capability need"},
+  {"id": "DEL-1", "text": "The vendor shall provide administrator training.", "context": "Implementation section", "item_type": "deliverable", "rationale": "Tangible output"},
+  {"id": "DEL-2", "text": "Vendor shall deliver a migration plan.", "context": "Implementation section", "item_type": "deliverable", "rationale": "Concrete artifact"},
+  {"id": "DEL-3", "text": "Vendor must submit a final test report.", "context": "Testing section", "item_type": "deliverable", "rationale": "Concrete artifact"},
+  {"id": "SUB-1", "text": "Proposals must include three vendor references.", "context": "Submission section", "item_type": "submission_requirement", "rationale": "Procedural proposal content"},
+  {"id": "SUB-2", "text": "Vendor shall describe code review and dependency review practices.", "context": "Submission section", "item_type": "submission_requirement", "rationale": "Requested in proposal"},
+  {"id": "SUB-3", "text": "Vendor shall identify any current FedRAMP authorization applicable to proposed service.", "context": "Security/compliance section", "item_type": "requirement", "rationale": "Authorization obligation (context-dependent)"},
+  {"id": "SUB-4", "text": "The proposal must include a section describing the implementation approach.", "context": "Submission section", "item_type": "submission_requirement", "rationale": "Proposal content request"},
+  {"id": "EVAL-1", "text": "Proposals will be scored on technical approach.", "context": "Evaluation section", "item_type": "evaluation_criterion", "rationale": "Scoring factor"},
+  {"id": "EVAL-2", "text": "Cost will be evaluated as 30% of total score.", "context": "Evaluation section", "item_type": "evaluation_criterion", "rationale": "Rubric"},
+  {"id": "EVAL-3", "text": "Past performance is a key evaluation factor.", "context": "Evaluation section", "item_type": "evaluation_criterion", "rationale": "Scoring factor"}
+]
