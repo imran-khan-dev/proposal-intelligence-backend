@@ -1,4 +1,5 @@
 import json
+import logging
 from typing import Any, Optional, Type, TypeVar
 
 import litellm
@@ -6,7 +7,35 @@ from pydantic import BaseModel, ValidationError
 
 from app.ai.provider import AIProvider
 
+logger = logging.getLogger(__name__)
+
 T = TypeVar("T", bound=BaseModel)
+
+
+def _log_diagnostic(response_model, validation_error, json_error, content):
+    try:
+        errors = []
+        if validation_error is not None:
+            for err in getattr(validation_error, "errors", lambda: [])():
+                errors.append(
+                    {
+                        "loc": list(err.get("loc", ())),
+                        "type": err.get("type"),
+                        "msg": err.get("msg"),
+                    }
+                )
+        logger.warning(
+            "litellm_response_validation_failed",
+            extra={
+                "response_model": getattr(response_model, "__name__", str(response_model)),
+                "validation_errors": errors,
+                "json_error": str(json_error) if json_error is not None else None,
+                "raw_response_available": content is not None,
+                "response_content_length": len(content) if content is not None else 0,
+            },
+        )
+    except Exception:
+        logger.exception("litellm_diagnostic_capture_failed")
 
 
 class LiteLLMProvider(AIProvider):
@@ -52,7 +81,43 @@ class LiteLLMProvider(AIProvider):
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_text},
         ]
-        kwargs = self._request_kwargs(messages=messages, response_format={"type": "json_object"})
+        json_schema = response_model.model_json_schema()
+        # Schema-constrained generation is the primary enforcement mechanism.
+        # Pydantic's JSON schema omits a field from `required` whenever it
+        # carries a Python default (e.g. ExtractedItem.actionability). To
+        # ensure the provider cannot omit the field, explicitly require
+        # `actionability` in the transmitted schema wherever it appears as a
+        # property. The Python model default and fail-closed Pydantic
+        # validation (_require_actionability) are preserved unchanged.
+        for definition in (json_schema.get("$defs") or {}).values():
+            if (
+                isinstance(definition, dict)
+                and "properties" in definition
+                and isinstance(definition["properties"], dict)
+                and "actionability" in definition["properties"]
+            ):
+                required = definition.setdefault("required", [])
+                if "actionability" not in required:
+                    required.append("actionability")
+        if (
+            isinstance(json_schema, dict)
+            and "properties" in json_schema
+            and isinstance(json_schema["properties"], dict)
+            and "actionability" in json_schema["properties"]
+        ):
+            required = json_schema.setdefault("required", [])
+            if "actionability" not in required:
+                required.append("actionability")
+        kwargs = self._request_kwargs(
+            messages=messages,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": response_model.__name__,
+                    "schema": json_schema,
+                },
+            },
+        )
         try:
             response = litellm.completion(**kwargs)
         except Exception as exc:  # noqa: BLE001
@@ -69,11 +134,23 @@ class LiteLLMProvider(AIProvider):
         try:
             parsed = json.loads(content)
         except json.JSONDecodeError as exc:
+            _log_diagnostic(
+                response_model=response_model,
+                validation_error=None,
+                json_error=exc,
+                content=content,
+            )
             raise RuntimeError(f"LiteLLM returned invalid JSON: {exc}") from exc
 
         try:
             return response_model.model_validate(parsed)
         except ValidationError as exc:
+            _log_diagnostic(
+                response_model=response_model,
+                validation_error=exc,
+                json_error=None,
+                content=content,
+            )
             raise RuntimeError(
                 f"Failed to validate LiteLLM response as {response_model.__name__}: {exc}"
             ) from exc
