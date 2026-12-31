@@ -12,6 +12,7 @@ from app.core.database import get_async_session_factory
 from app.models.document import Document
 from app.models.evaluation_run import EvaluationRun
 from app.models.extraction_run import ExtractionRun
+from app.models.requirement import Requirement
 from app.models.rfp import Rfp
 from app.modules.rfp.schema import RFPAnalysis
 from app.modules.rfp.section_extraction import (
@@ -56,7 +57,7 @@ Rules:
 - Distinguish between the following categories:
   - requirements: Functional or technical needs that the responder must satisfy.
   - deliverables: Tangible outputs, documents, or work products the responder must produce.
-  - evaluation_criteria: Specific scoring factors, rubrics, or criteria the evaluator will use to grade submissions.
+  - evaluation_criteria: Specific scoring factors, rubrics, or criteria the evaluator will use to grade submissions. Return a list of strings, or a list of objects using a non-blank "criterion" string key.
   - submission_requirements: Procedural requirements for submitting the proposal (format, file types, contact information, submission portal, etc.).
 - Return only a single json object matching the requested schema. No additional commentary or explanation."""
 

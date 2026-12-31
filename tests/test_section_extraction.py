@@ -21,6 +21,7 @@ from fixtures import rfp_fixtures as fx
 
 from app.modules.rfp.section_extraction import (
     ExtractedItem,
+    Actionability,
     ExtractionCategory,
     SectionExtraction,
     SectionExtractionOutcome,
@@ -75,6 +76,7 @@ def _item(
     item_type: ExtractionCategory = ExtractionCategory.REQUIREMENT,
     category: RequirementCategory | None = None,
     modality: RequirementModality = RequirementModality.MANDATORY,
+    actionability: Actionability = Actionability.ACTIONABLE,
     confidence: float = 0.9,
     source_section: str | None = None,
     source_page: int | None = None,
@@ -89,6 +91,7 @@ def _item(
     return ExtractedItem(
         text=text,
         item_type=item_type,
+        actionability=actionability,
         category=category,
         modality=modality,
         confidence=confidence,

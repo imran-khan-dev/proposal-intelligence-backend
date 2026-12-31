@@ -12,10 +12,12 @@ def _normalize_criterion(item: Any) -> str:
     """Normalize a single evaluation-criteria entry to a string.
 
     Accepts plain strings unchanged. Accepts dictionaries that contain a
-    valid string ``criterion`` key and extracts that string. Rejects any
-    other shape with a clear error so malformed provider responses are not
-    silently discarded. Blank strings (empty or whitespace-only) are
-    rejected because they carry no usable criterion information.
+    valid string ``criterion`` key (or, as a compatibility fallback, a
+    valid string ``name`` key) and extracts that string. ``criterion``
+    takes precedence when both are present. Rejects any other shape with a
+    clear error so malformed provider responses are not silently discarded.
+    Blank strings (empty or whitespace-only) are rejected because they
+    carry no usable criterion information.
     """
     if isinstance(item, str):
         if _is_blank(item):
@@ -25,10 +27,12 @@ def _normalize_criterion(item: Any) -> str:
         return item
     if isinstance(item, dict):
         criterion = item.get("criterion")
+        if criterion is None:
+            criterion = item.get("name")
         if not isinstance(criterion, str) or _is_blank(criterion):
             raise ValueError(
                 "evaluation_criteria dictionary entries must contain a "
-                "non-blank string 'criterion' key"
+                "non-blank string 'criterion' key (or 'name' key)"
             )
         return criterion
     raise ValueError(
